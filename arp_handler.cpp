@@ -16,6 +16,15 @@
 #include <bitset>
 #include <shared_mutex>
 #include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+#include <dirent.h>
+#include <linux/if_vlan.h>
+#include <linux/sockios.h>
 
 #ifdef __AVX2__
 #include <immintrin.h>
@@ -139,6 +148,7 @@ constexpr size_t kMaxArpFrame  = 9018;
 constexpr size_t kChunkBytes   = 8u * 1024 * 1024;
 
 static_assert(sizeof(arp_header) == 28, "arp_header must match the 28-byte wire format");
+
 enum class CqeKind : uint64_t { Send = 0xA1, Recv = 0xA2, Retransmit = 0xA3, Cancel = 0xA4 };
 
 std::atomic<uint64_t> g_arp_epoch{0};
@@ -150,10 +160,48 @@ uint64_t next_epoch() {
 constexpr uint64_t make_tag(CqeKind kind, uint64_t epoch, uint64_t index = 0) {
     return (static_cast<uint64_t>(kind) << 56) | (epoch << 16) | (index & 0xFFFFULL);
 }
+
 constexpr bool tag_is(uint64_t ud, CqeKind kind, uint64_t epoch) {
     return (ud >> 16) == (make_tag(kind, epoch) >> 16);
 }
-thread_local std::chrono::steady_clock::time_point tl_last_send_start{};
+
+using SteadyPoint = std::chrono::steady_clock::time_point;
+
+thread_local std::unordered_map<uint32_t, SteadyPoint> tl_arp_sent_at;
+
+std::vector<int> collect_rx_ifindexes(int sock, const char* ifname, unsigned ifindex,
+                                      const std::vector<uint16_t>& vlan_ids) {
+    constexpr size_t kMaxRxInterfaces = 64;
+    std::vector<int> accepted{static_cast<int>(ifindex)};
+    std::vector<std::string> pending{ifname};
+
+    for (size_t q = 0; q < pending.size(); ++q) {
+        const std::string path = "/sys/class/net/" + pending[q];
+        DIR* dir = opendir(path.c_str());
+        if (!dir) continue;
+        while (const dirent* entry = readdir(dir)) {
+            if (accepted.size() >= kMaxRxInterfaces) break;
+            if (std::strncmp(entry->d_name, "upper_", 6) != 0) continue;
+            const char* upper = entry->d_name + 6;
+            if (strnlen(upper, IFNAMSIZ) >= IFNAMSIZ) continue;
+            const int idx = static_cast<int>(if_nametoindex(upper));
+            if (idx == 0 || std::find(accepted.begin(), accepted.end(), idx) != accepted.end()) continue;
+
+            struct vlan_ioctl_args vlan{};
+            vlan.cmd = GET_VLAN_VID_CMD;
+            std::strncpy(vlan.device1, upper, sizeof(vlan.device1) - 1);
+            if (ioctl(sock, SIOCGIFVLAN, &vlan) == 0 &&
+                std::none_of(vlan_ids.begin(), vlan_ids.end(),
+                             [&](uint16_t id) { return (id & 0x0FFF) == vlan.u.VID; }))
+                continue;
+
+            accepted.push_back(idx);
+            pending.emplace_back(upper);
+        }
+        closedir(dir);
+    }
+    return accepted;
+}
 
 void neutralise_unsubmitted(struct io_uring* ring) {
     if (!ring) return;
@@ -186,6 +234,7 @@ int submit_or_neutralise(struct io_uring* ring) {
     neutralise_unsubmitted(ring);
     return accepted;
 }
+
 size_t retransmit_arp_requests_uring(struct io_uring* ring, int sock,
                                       const sockaddr_ll& sa,
                                       const ArpPacketLayout& layout,
@@ -214,7 +263,7 @@ size_t retransmit_arp_requests_uring(struct io_uring* ring, int sock,
         }
 
         uint8_t* data = pkt.get();
-        pkt_pool.push_back(std::move(pkt));  
+        pkt_pool.push_back(std::move(pkt));
 
         io_uring_prep_sendto(sqe, sock, data, layout.packet_size, 0,
                               reinterpret_cast<const sockaddr*>(&sa), sizeof(sa));
@@ -301,6 +350,7 @@ bool send_arp_request(int sock, struct io_uring* ring, const char* ifname,
     std::vector<uint8_t> packets(per_chunk * layout.packet_size);
 
     size_t total_ok = 0;
+
     auto drain = [&](uint64_t tag, size_t expected) -> bool {
         size_t processed = 0;
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
@@ -327,20 +377,29 @@ bool send_arp_request(int sock, struct io_uring* ring, const char* ifname,
                 if (cqe->res < 0)
                     std::cerr << "send_arp_request: ARP send failed: " << strerror(-cqe->res) << "\n";
                 else if (cqe->res > 0)
-                    ++total_ok;         
+                    ++total_ok;
             }
             io_uring_cq_advance(ring, n);
         }
         return true;
     };
 
-    tl_last_send_start = std::chrono::steady_clock::now();
+    tl_arp_sent_at.clear();
 
     bool stop = false;
     for (size_t base = 0; base < total_packets && !terminate_flag && !stop; base += per_chunk) {
         const size_t n = std::min(per_chunk, total_packets - base);
         const uint64_t tag = make_tag(CqeKind::Send, next_epoch());
         size_t prepared = 0;
+        std::vector<uint32_t> unstamped;
+        unstamped.reserve(n);
+
+        auto flush = [&]() {
+            const auto stamp = std::chrono::steady_clock::now();
+            for (uint32_t ip : unstamped) tl_arp_sent_at[ip] = stamp;
+            unstamped.clear();
+            submit_or_neutralise(ring);
+        };
 
         for (size_t k = 0; k < n && !terminate_flag; ++k) {
             const uint8_t* tip = target_IPs[base + k];
@@ -351,7 +410,7 @@ bool send_arp_request(int sock, struct io_uring* ring, const char* ifname,
 
             struct io_uring_sqe* sqe = io_uring_get_sqe(ring);
             if (!sqe) {
-                submit_or_neutralise(ring);
+                flush();
                 sqe = io_uring_get_sqe(ring);
                 if (!sqe) {
                     std::cerr << "send_arp_request: SQE ring saturated, "
@@ -374,9 +433,14 @@ bool send_arp_request(int sock, struct io_uring* ring, const char* ifname,
                                  reinterpret_cast<const sockaddr*>(&sa), sizeof(sa));
             io_uring_sqe_set_data64(sqe, tag);
             ++prepared;
+
+            uint32_t ip;
+            memcpy(&ip, tip, 4);
+            unstamped.push_back(ip);
         }
 
-        submit_or_neutralise(ring);
+        flush();
+
         const size_t unsent   = std::min<size_t>(io_uring_sq_ready(ring), prepared);
         const size_t expected = prepared - unsent;
 
@@ -404,6 +468,8 @@ bool receive_arp_reply(int sock, struct io_uring* ring,
         return false;
     const unsigned ifindex = if_nametoindex(ifname);
     if (ifindex == 0) return false;
+    const std::vector<int> rx_ifindexes =
+        collect_rx_ifindexes(sock, ifname, ifindex, eth_opts.vlan_ids);
     for (size_t i = 0; i < macs.size(); ++i) {
         if (!macs[i]) return false;
         memset(macs[i], 0, 6);
@@ -422,6 +488,7 @@ bool receive_arp_reply(int sock, struct io_uring* ring,
     if (out_rtt_ms) out_rtt_ms->assign(total_targets, 0.0);
     std::vector<bool> resolved(total_targets, false);
     std::vector<bool> conflict_reported(total_targets, false);
+    std::vector<bool> retransmitted(total_targets, false);
     size_t total_resolved = 0;
     if (initial_rtt_ms <= 0) initial_rtt_ms = 100;
     if (max_retries < 0) max_retries = 0;
@@ -436,6 +503,9 @@ bool receive_arp_reply(int sock, struct io_uring* ring,
         return static_cast<int>(t);
     };
 
+    const SteadyPoint call_start = std::chrono::steady_clock::now();
+    std::vector<SteadyPoint> first_sent(total_targets, call_start);
+
     std::unordered_map<uint32_t, size_t> ip_to_index;
     ip_to_index.reserve(total_targets);
     std::vector<size_t> dup_of(total_targets, SIZE_MAX);
@@ -446,7 +516,10 @@ bool receive_arp_reply(int sock, struct io_uring* ring,
         auto ins = ip_to_index.emplace(ip_val, i);
         if (ins.second) ++unique_targets;
         else            dup_of[i] = ins.first->second;
+        const auto sent = tl_arp_sent_at.find(ip_val);
+        if (sent != tl_arp_sent_at.end()) first_sent[i] = sent->second;
     }
+    tl_arp_sent_at.clear();
 
     uint32_t our_ip_val;
     memcpy(&our_ip_val, src_ip, 4);
@@ -518,9 +591,6 @@ bool receive_arp_reply(int sock, struct io_uring* ring,
     int attempts_used = 0;
     auto round_start = std::chrono::steady_clock::now();
     int  round_timeout_ms = compute_round_timeout();
-    const auto first_send = (tl_last_send_start != std::chrono::steady_clock::time_point{})
-                          ? tl_last_send_start : round_start;
-    tl_last_send_start = {};
 
     constexpr int kConflictGraceMs = 40;
     bool in_grace = false;
@@ -541,7 +611,10 @@ bool receive_arp_reply(int sock, struct io_uring* ring,
                 std::vector<uint8_t*> unresolved_ips;
                 unresolved_ips.reserve(unique_targets - total_resolved);
                 for (size_t i = 0; i < total_targets; ++i) {
-                    if (dup_of[i] == SIZE_MAX && !resolved[i]) unresolved_ips.push_back(target_IPs[i]);
+                    if (dup_of[i] == SIZE_MAX && !resolved[i]) {
+                        unresolved_ips.push_back(target_IPs[i]);
+                        retransmitted[i] = true;
+                    }
                 }
                 pending_retransmit_sends += retransmit_arp_requests_uring(
                     ring, sock, retransmit_sa, retransmit_layout, retransmit_template,
@@ -579,7 +652,7 @@ bool receive_arp_reply(int sock, struct io_uring* ring,
                 if (pending_retransmit_sends > 0) pending_retransmit_sends--;
                 continue;
             }
-            if (!tag_is(ud, CqeKind::Recv, epoch)) continue;   
+            if (!tag_is(ud, CqeKind::Recv, epoch)) continue;
             const size_t slot_idx = static_cast<size_t>(ud & 0xFFFFULL);
             if (slot_idx >= pool.size() || !pool[slot_idx].in_flight) continue;
             RecvSlot& s = pool[slot_idx];
@@ -587,7 +660,8 @@ bool receive_arp_reply(int sock, struct io_uring* ring,
 
             const bool from_our_iface =
                 s.msg.msg_namelen >= offsetof(sockaddr_ll, sll_addr) &&
-                s.from.sll_ifindex == static_cast<int>(ifindex) &&
+                std::find(rx_ifindexes.begin(), rx_ifindexes.end(),
+                          s.from.sll_ifindex) != rx_ifindexes.end() &&
                 s.from.sll_pkttype != PACKET_OUTGOING;
 
             if (from_our_iface
@@ -609,7 +683,7 @@ bool receive_arp_reply(int sock, struct io_uring* ring,
                 rx_off += 2;
                 if (rx_ethertype == ETH_P_ARP &&
                     rx_off + sizeof(arp_header) <= static_cast<size_t>(bytes_received)) {
-                    arp_header arp_copy;  
+                    arp_header arp_copy;
                     memcpy(&arp_copy, received_buffer + rx_off, sizeof(arp_copy));
                     const arp_header* arp = &arp_copy;
 
@@ -637,9 +711,9 @@ bool receive_arp_reply(int sock, struct io_uring* ring,
                                     total_resolved++;
                                     double sample_ms = static_cast<double>(
                                         std::chrono::duration_cast<std::chrono::microseconds>(
-                                            rx_time - first_send).count()) / 1000.0;
+                                            rx_time - first_sent[it->second]).count()) / 1000.0;
                                     if (sample_ms < 0.0) sample_ms = 0.0;
-                                    if (attempts_used == 0)
+                                    if (!retransmitted[it->second])
                                         ewma_rtt_ms = (ewma_rtt_ms * 0.75) + (sample_ms * 0.25);
                                     if (out_rtt_ms) (*out_rtt_ms)[it->second] = sample_ms;
                                 } else if (!conflict_reported[it->second] &&
