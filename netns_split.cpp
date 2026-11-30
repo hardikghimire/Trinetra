@@ -26,7 +26,6 @@
 #include <atomic>
 #include <chrono>
 
-
 std::atomic<bool> g_in_split_ns{false};
 std::atomic<uint64_t> g_split_ns_entered_at_ms{0};
 
@@ -97,7 +96,7 @@ bool run_iptables(const std::vector<std::string>& args, std::string& err) {
         int devnull = open("/dev/null", O_WRONLY);
         if (devnull >= 0) { dup2(devnull, STDOUT_FILENO); dup2(devnull, STDERR_FILENO); close(devnull); }
         execvp("iptables", argv.data());
-        _exit(127); // only reached if execvp failed
+        _exit(127);
     }
     int status = 0;
     if (waitpid(pid, &status, 0) < 0) { err = std::string("waitpid() failed: ") + strerror(errno); return false; }
@@ -131,15 +130,15 @@ int nl_talk(int fd, struct nlmsghdr* nlh, uint32_t seq) {
     if (n < 0) return -errno;
 
     if (src.nl_family != AF_NETLINK || src.nl_pid != 0) {
-        return -EIO; // not actually from the kernel -- ignore
+        return -EIO;
     }
 
     for (auto* rh = reinterpret_cast<struct nlmsghdr*>(rbuf);
          NLMSG_OK(rh, static_cast<size_t>(n)); rh = NLMSG_NEXT(rh, n)) {
-        if (rh->nlmsg_seq != seq) continue; // not a reply to this request
+        if (rh->nlmsg_seq != seq) continue;
         if (rh->nlmsg_type == NLMSG_ERROR) {
             auto* e = reinterpret_cast<struct nlmsgerr*>(NLMSG_DATA(rh));
-            return e->error; // 0 == success ack
+            return e->error;
         }
     }
     return -EIO;
@@ -149,7 +148,7 @@ bool detect_default_iface(std::string& iface_out) {
     std::ifstream f("/proc/net/route");
     if (!f) return false;
     std::string line;
-    std::getline(f, line); // header
+    std::getline(f, line);
     while (std::getline(f, line)) {
         std::istringstream iss(line);
         std::string ifn, dest, gw, flags, refcnt, use, metric, mask;
@@ -174,7 +173,7 @@ bool dotted_mask_to_prefix(const std::string& mask, uint8_t& prefix_out) {
     if (inet_pton(AF_INET, mask.c_str(), &addr) != 1) return false;
     uint32_t m = ntohl(addr.s_addr);
     uint32_t inv = ~m;
-    if ((inv & (inv + 1)) != 0) return false; // bits must be a contiguous run from the MSB
+    if ((inv & (inv + 1)) != 0) return false;
     uint8_t p = 0;
     for (int i = 31; i >= 0; --i) {
         if (m & (1u << i)) p++;
@@ -187,23 +186,23 @@ bool dotted_mask_to_prefix(const std::string& mask, uint8_t& prefix_out) {
 
 bool is_unusable_v4(const struct in_addr& a) {
     uint32_t h = ntohl(a.s_addr);
-    if (h == 0u)          return true; // 0.0.0.0 (unspecified)
-    if (h == 0xFFFFFFFFu) return true; // 255.255.255.255 (broadcast)
-    if ((h >> 28) == 0xEu) return true; // 224.0.0.0/4 (multicast)
-    if ((h >> 24) == 0x7Fu) return true; // 127.0.0.0/8 (loopback)
+    if (h == 0u)          return true;
+    if (h == 0xFFFFFFFFu) return true;
+    if ((h >> 28) == 0xEu) return true;
+    if ((h >> 24) == 0x7Fu) return true;
     return false;
 }
 
 bool is_unusable_v6(const struct in6_addr& a) {
-    if (IN6_IS_ADDR_UNSPECIFIED(&a)) return true; // ::
-    if (IN6_IS_ADDR_MULTICAST(&a))   return true; // ff00::/8
-    if (IN6_IS_ADDR_LOOPBACK(&a))    return true; // ::1
+    if (IN6_IS_ADDR_UNSPECIFIED(&a)) return true;
+    if (IN6_IS_ADDR_MULTICAST(&a))   return true;
+    if (IN6_IS_ADDR_LOOPBACK(&a))    return true;
     return false;
 }
 
 bool delete_link_if_exists(int nl_fd, const std::string& name, std::string& err) {
     unsigned idx = if_nametoindex(name.c_str());
-    if (idx == 0) return true; // nothing to clean up
+    if (idx == 0) return true;
 
     NlMsg m;
     m.nlh->nlmsg_len   = NLMSG_LENGTH(sizeof(struct ifinfomsg));
@@ -268,7 +267,7 @@ bool ioctl_iface_ipv4(const std::string& name, const std::string& ip, uint8_t pr
 
 bool ioctl_iface_mac(const std::string& name, const std::string& mac, std::string& err) {
     uint8_t b[6];
-    if (!parse_mac(mac, b)) { err = "invalid MAC address: " + mac; return false; } // utils.hpp
+    if (!parse_mac(mac, b)) { err = "invalid MAC address: " + mac; return false; }
     int s = socket(AF_INET, SOCK_DGRAM, 0);
     if (s < 0) { err = std::string("socket(AF_INET) failed: ") + strerror(errno); return false; }
     struct ifreq ifr{};
@@ -293,7 +292,7 @@ bool nl_add_addr6(int nl_fd, unsigned ifindex, const struct in6_addr& addr,
     ifa->ifa_family    = AF_INET6;
     ifa->ifa_prefixlen = prefix;
     ifa->ifa_flags     = IFA_F_NODAD;
-    ifa->ifa_scope     = 0; // global
+    ifa->ifa_scope     = 0;
     ifa->ifa_index     = ifindex;
 
     nl_put(m.nlh, IFA_LOCAL,   &addr, sizeof(addr));

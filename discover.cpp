@@ -3056,7 +3056,6 @@ int main() {
         CHECK(json_find_string("{\"k\": \"\\ud800x\"}", "k", s) && s == "?x");
     }
 
-
     {
         const std::string html =
             "<html><table><thead><tr><th>ASN</th><th>Org</th></tr></thead><tbody class=\"x\">"

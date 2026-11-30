@@ -21,6 +21,9 @@
 #include <netinet/ip6.h>
 #include <netinet/icmp6.h>
 #include <sys/socket.h>
+#include <algorithm>
+#include <random>
+#include "termscan.hpp"
 
 extern std::atomic<bool> terminate_flag;
 
@@ -54,14 +57,15 @@ constexpr uint8_t ICMP_EXT_CTYPE_MPLS_STACK = 1;
 
 std::vector<MplsLabelEntry> parse_mpls_extensions(const uint8_t* icmp_payload,
                                                     size_t payload_len,
-                                                    uint8_t icmp_length_field)
+                                                    uint8_t icmp_length_field,
+                                                    size_t length_unit)
 {
     std::vector<MplsLabelEntry> out;
 
     if (icmp_length_field == 0) return out;
 
-    const size_t quoted_len = static_cast<size_t>(icmp_length_field) * 4;
-    if (quoted_len == 0 || quoted_len >= payload_len) return out;
+    const size_t quoted_len = 8u + static_cast<size_t>(icmp_length_field) * length_unit;
+    if (quoted_len >= payload_len) return out;
 
     const uint8_t* ext       = icmp_payload + quoted_len;
     const size_t   ext_avail = payload_len - quoted_len;
@@ -69,7 +73,7 @@ std::vector<MplsLabelEntry> parse_mpls_extensions(const uint8_t* icmp_payload,
 
     IcmpExtHdr hdr;
     std::memcpy(&hdr, ext, sizeof(hdr));
-    if ((hdr.version_flags >> 4) != 2) return out;   // not RFC 4884 v2
+    if ((hdr.version_flags >> 4) != 2) return out;
 
     size_t off = sizeof(IcmpExtHdr);
     while (off + sizeof(IcmpExtObjHdr) <= ext_avail) {
@@ -87,10 +91,10 @@ std::vector<MplsLabelEntry> parse_mpls_extensions(const uint8_t* icmp_payload,
                 std::memcpy(&word, ext + stack_off + s, 4);
                 word = ntohl(word);
                 MplsLabelEntry e;
-                e.label = (word >> 12) & 0xFFFFFu;  // top 20 bits
-                e.exp   = (word >> 9)  & 0x7u;       // 3-bit EXP / CoS
-                e.bos   = (word >> 8)  & 0x1u;       // bottom-of-stack
-                e.ttl   =  word        & 0xFFu;      // MPLS shim TTL
+                e.label = (word >> 12) & 0xFFFFFu;
+                e.exp   = (word >> 9)  & 0x7u;
+                e.bos   = (word >> 8)  & 0x1u;
+                e.ttl   =  word        & 0xFFu;
                 out.push_back(e);
             }
         }
@@ -128,7 +132,14 @@ GeoIspInfo geoip_lookup(const std::string& ip) {
     }
 
     GeoIspInfo info;
-    thread_local CURL* curl = curl_easy_init();
+    static std::once_flag curl_once;
+    std::call_once(curl_once, [] { curl_global_init(CURL_GLOBAL_DEFAULT); });
+    struct CurlHandle {
+        CURL* h = curl_easy_init();
+        ~CurlHandle() { if (h) curl_easy_cleanup(h); }
+    };
+    thread_local CurlHandle tl_curl;
+    CURL* curl = tl_curl.h;
     if (!curl) return info;
     curl_easy_reset(curl);
 
@@ -142,7 +153,7 @@ GeoIspInfo geoip_lookup(const std::string& ip) {
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
     curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, 1500L);
     curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT_MS, 800L);
-    curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
+    curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 0L);
     #if CURL_AT_LEAST_VERSION(7, 85, 0)
         curl_easy_setopt(curl, CURLOPT_PROTOCOLS_STR, "http,https");
         curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS_STR, "http,https");
@@ -174,11 +185,30 @@ GeoIspInfo geoip_lookup(const std::string& ip) {
 
 bool is_private_v4(const struct in_addr& a) {
     const uint32_t ip = ntohl(a.s_addr);
-    return ((ip >> 24) == 10) ||                              // 10.0.0.0/8
-           ((ip >> 20) == ((172u << 4) | 1)) ||                // 172.16.0.0/12
-           ((ip >> 16) == ((192u << 8) | 168)) ||               // 192.168.0.0/16
-           ((ip >> 24) == 127) ||                                // loopback
-           ((ip >> 16) == ((169u << 8) | 254));                  // link-local
+    return ((ip >> 24) == 10) ||
+           ((ip >> 20) == ((172u << 4) | 1)) ||
+           ((ip >> 16) == ((192u << 8) | 168)) ||
+           ((ip >> 24) == 127) ||
+           ((ip >> 16) == ((169u << 8) | 254));
+}
+
+TracerouteOptions clamp_options(TracerouteOptions o) {
+    o.max_hops       = std::clamp(o.max_hops, 1, 255);
+    o.probes_per_hop = std::clamp(o.probes_per_hop, 1, 99);
+    o.timeout_ms     = std::clamp(o.timeout_ms, 1, 60000);
+    return o;
+}
+
+bool is_private_addr(const std::string& ip) {
+    struct in_addr a4{};
+    if (::inet_pton(AF_INET, ip.c_str(), &a4) == 1) return is_private_v4(a4);
+    struct in6_addr a6{};
+    if (::inet_pton(AF_INET6, ip.c_str(), &a6) == 1) {
+        return IN6_IS_ADDR_LOOPBACK(&a6) ||
+               (a6.s6_addr[0] & 0xFE) == 0xFC ||
+               (a6.s6_addr[0] == 0xFE && (a6.s6_addr[1] & 0xC0) == 0x80);
+    }
+    return false;
 }
 
 void enrich_hop(TracerouteHop& hop, const TracerouteOptions& opts, bool skip_public_lookups) {
@@ -192,20 +222,27 @@ void enrich_hop(TracerouteHop& hop, const TracerouteOptions& opts, bool skip_pub
             hop.hostname = reverse_dns_lookup(hop.ip);
             if (!hop.hostname.empty()) ptr_cache_store(hop.ip, hop.hostname);
         }
+        hop.hostname = ts::sanitized(hop.hostname);
     }
     if (opts.resolve_geoip) {
         hop.geo = geoip_lookup(hop.ip);
+        hop.geo.asn     = ts::sanitized(hop.geo.asn);
+        hop.geo.isp     = ts::sanitized(hop.geo.isp);
+        hop.geo.org     = ts::sanitized(hop.geo.org);
+        hop.geo.country = ts::sanitized(hop.geo.country);
+        hop.geo.region  = ts::sanitized(hop.geo.region);
+        hop.geo.city    = ts::sanitized(hop.geo.city);
     }
 }
 
 } 
 
-// ─── IPv4 traceroute ─────────────────────────────────────────────────────
 std::vector<TracerouteHop> run_traceroute(const std::string& target_ip,
-                                           const TracerouteOptions& opts)
+                                           const TracerouteOptions& opts_in)
 {
     using namespace icmp_detail;
     std::vector<TracerouteHop> hops;
+    const TracerouteOptions opts = clamp_options(opts_in);
 
     struct in_addr dst{};
     if (::inet_pton(AF_INET, target_ip.c_str(), &dst) != 1) return hops;
@@ -222,7 +259,9 @@ std::vector<TracerouteHop> run_traceroute(const std::string& target_ip,
     dst_addr.sin_family = AF_INET;
     dst_addr.sin_addr   = dst;
 
-    const uint16_t ident = static_cast<uint16_t>(::getpid() & 0xFFFFu);
+    std::random_device rd;
+    const uint16_t ident    = static_cast<uint16_t>(rd() & 0xFFFFu);
+    const uint16_t seq_base = static_cast<uint16_t>(rd() & 0xFFFFu);
     bool done = false;
 
     for (int ttl = 1; ttl <= opts.max_hops && !done && !terminate_flag; ++ttl) {
@@ -239,7 +278,7 @@ std::vector<TracerouteHop> run_traceroute(const std::string& target_ip,
             pkt.hdr.type             = ICMP_ECHO;
             pkt.hdr.code             = 0;
             pkt.hdr.un.echo.id       = htons(ident);
-            pkt.hdr.un.echo.sequence = htons(static_cast<uint16_t>(ttl * 100 + p));
+            pkt.hdr.un.echo.sequence = htons(static_cast<uint16_t>(seq_base + ttl * 100 + p));
             pkt.hdr.checksum         = 0;
             pkt.hdr.checksum         = icmp_checksum(&pkt, sizeof(pkt));
 
@@ -280,39 +319,37 @@ std::vector<TracerouteHop> run_traceroute(const std::string& target_ip,
             const uint8_t* icmp_payload     = buf + iphlen;
             const size_t   icmp_payload_len = static_cast<size_t>(n) - static_cast<size_t>(iphlen);
 
-            if (ih->type == ICMP_ECHOREPLY && ntohs(ih->un.echo.id) == ident) {
-                is_reply_to_us = true;
-                done           = true;
-                matched_p      = ntohs(ih->un.echo.sequence) % 100;
+            if (ih->type == ICMP_ECHOREPLY) {
+                if (ntohs(ih->un.echo.id) == ident) {
+                    const int rel = static_cast<int>(static_cast<uint16_t>(ntohs(ih->un.echo.sequence) - seq_base)) - ttl * 100;
+                    if (rel >= 0 && rel < opts.probes_per_hop) { is_reply_to_us = true; matched_p = rel; }
+                }
             } else if ((ih->type == ICMP_TIME_EXCEEDED && ih->code == 0) ||
                        ih->type == ICMP_DEST_UNREACH) {
-                // RFC 4884 length field: byte offset 1 of the 4-byte
-                // "unused" block, i.e. buf+iphlen+5.
-                if (n >= iphlen + 8) icmp_len_field = buf[iphlen + 5];
+                icmp_len_field = buf[iphlen + 5];
 
                 const size_t off_inner = static_cast<size_t>(iphlen) + 8u;
                 if (n >= static_cast<ssize_t>(off_inner + 20)) {
                     const auto* iip = reinterpret_cast<const struct ip*>(buf + off_inner);
-                    if (iip->ip_v == 4u) {
-                        const int    iiphlen   = iip->ip_hl * 4;
-                        const size_t off_iicmp = off_inner + static_cast<size_t>(iiphlen);
-                        if (n >= static_cast<ssize_t>(off_iicmp + 8)) {
-                            const auto* iicmp = reinterpret_cast<const struct icmphdr*>(buf + off_iicmp);
-                            if (ntohs(iicmp->un.echo.id) == ident) {
-                                is_reply_to_us = true;
-                                matched_p      = ntohs(iicmp->un.echo.sequence) % 100;
-                            }
+                    const size_t iiphlen = static_cast<size_t>(iip->ip_hl) * 4u;
+                    if (iip->ip_v == 4u && iiphlen >= 20 && iip->ip_p == IPPROTO_ICMP &&
+                        iip->ip_dst.s_addr == dst.s_addr &&
+                        n >= static_cast<ssize_t>(off_inner + iiphlen + 8)) {
+                        const auto* iicmp = reinterpret_cast<const struct icmphdr*>(buf + off_inner + iiphlen);
+                        if (iicmp->type == ICMP_ECHO && ntohs(iicmp->un.echo.id) == ident) {
+                            const int rel = static_cast<int>(static_cast<uint16_t>(ntohs(iicmp->un.echo.sequence) - seq_base)) - ttl * 100;
+                            if (rel >= 0 && rel < opts.probes_per_hop) { is_reply_to_us = true; matched_p = rel; }
                         }
                     }
                 }
-                if (ih->type == ICMP_DEST_UNREACH) { unreachable = true; done = true; }
+                if (is_reply_to_us && ih->type == ICMP_DEST_UNREACH) unreachable = true;
             }
 
             if (!is_reply_to_us || matched_p < 0 ||
-                matched_p >= opts.probes_per_hop ||
                 hop.probes[static_cast<size_t>(matched_p)].responded) {
-                continue; // not ours, an unrecognized slot, or a duplicate we already logged
+                continue;
             }
+            if (ih->type == ICMP_ECHOREPLY || unreachable) done = true;
 
             const double rtt_ms = std::chrono::duration<double, std::milli>(
                 std::chrono::steady_clock::now() - sent_at[static_cast<size_t>(matched_p)]).count();
@@ -327,7 +364,7 @@ std::vector<TracerouteHop> run_traceroute(const std::string& target_ip,
             if (hop.ip.empty()) hop.ip = ipstr;
 
             if (hop.mpls_labels.empty()) {
-                auto labels = parse_mpls_extensions(icmp_payload, icmp_payload_len, icmp_len_field);
+                auto labels = parse_mpls_extensions(icmp_payload, icmp_payload_len, icmp_len_field, 4);
                 if (!labels.empty()) hop.mpls_labels = std::move(labels);
             }
         }
@@ -347,9 +384,10 @@ std::vector<TracerouteHop> run_traceroute(const std::string& target_ip,
 }
 
 std::vector<TracerouteHop> run_traceroute6(const std::string& target_ip6,
-                                            const TracerouteOptions& opts)
+                                            const TracerouteOptions& opts_in)
 {
     std::vector<TracerouteHop> hops;
+    const TracerouteOptions opts = clamp_options(opts_in);
 
     struct in6_addr dst6{};
     if (::inet_pton(AF_INET6, target_ip6.c_str(), &dst6) != 1) return hops;
@@ -369,7 +407,9 @@ std::vector<TracerouteHop> run_traceroute6(const std::string& target_ip6,
     dst_addr.sin6_family = AF_INET6;
     dst_addr.sin6_addr   = dst6;
 
-    const uint16_t ident = static_cast<uint16_t>(::getpid() & 0xFFFFu);
+    std::random_device rd;
+    const uint16_t ident    = static_cast<uint16_t>(rd() & 0xFFFFu);
+    const uint16_t seq_base = static_cast<uint16_t>(rd() & 0xFFFFu);
     bool done = false;
 
     for (int ttl = 1; ttl <= opts.max_hops && !done && !terminate_flag; ++ttl) {
@@ -386,10 +426,10 @@ std::vector<TracerouteHop> run_traceroute6(const std::string& target_ip6,
             pkt.hdr.icmp6_type              = ICMP6_ECHO_REQUEST;
             pkt.hdr.icmp6_code              = 0;
             pkt.hdr.icmp6_id                = htons(ident);
-            pkt.hdr.icmp6_seq               = htons(static_cast<uint16_t>(ttl * 100 + p));
-            pkt.hdr.icmp6_cksum             = 0; // kernel fills via IPV6_CHECKSUM
+            pkt.hdr.icmp6_seq               = htons(static_cast<uint16_t>(seq_base + ttl * 100 + p));
+            pkt.hdr.icmp6_cksum             = 0;
 
-            int on = 2; // offset of icmp6_cksum within the packet
+            int on = 2;
             ::setsockopt(fd, IPPROTO_IPV6, IPV6_CHECKSUM, &on, sizeof(on));
 
             sent_at[static_cast<size_t>(p)] = std::chrono::steady_clock::now();
@@ -424,33 +464,36 @@ std::vector<TracerouteHop> run_traceroute6(const std::string& target_ip6,
             const uint8_t* icmp_payload     = buf;
             const size_t   icmp_payload_len = static_cast<size_t>(n);
 
-            if (ih->icmp6_type == ICMP6_ECHO_REPLY && ntohs(ih->icmp6_id) == ident) {
-                is_reply_to_us = true;
-                done           = true;
-                matched_p      = ntohs(ih->icmp6_seq) % 100;
+            if (ih->icmp6_type == ICMP6_ECHO_REPLY) {
+                if (ntohs(ih->icmp6_id) == ident) {
+                    const int rel = static_cast<int>(static_cast<uint16_t>(ntohs(ih->icmp6_seq) - seq_base)) - ttl * 100;
+                    if (rel >= 0 && rel < opts.probes_per_hop) { is_reply_to_us = true; matched_p = rel; }
+                }
             } else if ((ih->icmp6_type == ICMP6_TIME_EXCEEDED && ih->icmp6_code == 0) ||
                        ih->icmp6_type == ICMP6_DST_UNREACH) {
-                if (n >= 8) icmp_len_field = buf[5];
+                if (n >= 8) icmp_len_field = buf[4];
 
-                const size_t off_inner = 8u; // icmp6_hdr size
+                const size_t off_inner = 8u;
                 if (n >= static_cast<ssize_t>(off_inner + sizeof(struct ip6_hdr) + 8)) {
                     const auto* iip6 = reinterpret_cast<const struct ip6_hdr*>(buf + off_inner);
                     const size_t off_iicmp = off_inner + sizeof(struct ip6_hdr);
                     const auto* iicmp = reinterpret_cast<const struct icmp6_hdr*>(buf + off_iicmp);
-                    (void)iip6;
-                    if (ntohs(iicmp->icmp6_id) == ident) {
-                        is_reply_to_us = true;
-                        matched_p      = ntohs(iicmp->icmp6_seq) % 100;
+                    if (iip6->ip6_nxt == IPPROTO_ICMPV6 &&
+                        IN6_ARE_ADDR_EQUAL(&iip6->ip6_dst, &dst6) &&
+                        iicmp->icmp6_type == ICMP6_ECHO_REQUEST &&
+                        ntohs(iicmp->icmp6_id) == ident) {
+                        const int rel = static_cast<int>(static_cast<uint16_t>(ntohs(iicmp->icmp6_seq) - seq_base)) - ttl * 100;
+                        if (rel >= 0 && rel < opts.probes_per_hop) { is_reply_to_us = true; matched_p = rel; }
                     }
                 }
-                if (ih->icmp6_type == ICMP6_DST_UNREACH) { unreachable = true; done = true; }
+                if (is_reply_to_us && ih->icmp6_type == ICMP6_DST_UNREACH) unreachable = true;
             }
 
             if (!is_reply_to_us || matched_p < 0 ||
-                matched_p >= opts.probes_per_hop ||
                 hop.probes[static_cast<size_t>(matched_p)].responded) {
                 continue;
             }
+            if (ih->icmp6_type == ICMP6_ECHO_REPLY || unreachable) done = true;
 
             const double rtt_ms = std::chrono::duration<double, std::milli>(
                 std::chrono::steady_clock::now() - sent_at[static_cast<size_t>(matched_p)]).count();
@@ -465,14 +508,14 @@ std::vector<TracerouteHop> run_traceroute6(const std::string& target_ip6,
             if (hop.ip.empty()) hop.ip = ipstr;
 
             if (hop.mpls_labels.empty()) {
-                auto labels = parse_mpls_extensions(icmp_payload, icmp_payload_len, icmp_len_field);
+                auto labels = parse_mpls_extensions(icmp_payload, icmp_payload_len, icmp_len_field, 8);
                 if (!labels.empty()) hop.mpls_labels = std::move(labels);
             }
         }
 
         if (!hop.ip.empty()) {
-            const bool link_local = hop.ip.rfind("fe80", 0) == 0;
-            enrich_hop(hop, opts, link_local);
+            const bool priv = is_private_addr(hop.ip);
+            enrich_hop(hop, opts, priv);
             if (hop.ip == target_ip6) { hop.is_destination = true; done = true; }
         }
 
@@ -502,15 +545,7 @@ void print_traceroute_results(const std::string& target_display,
     constexpr int TOTAL_W = HOP_W + IP_W + HOST_W + RTT_W + ASN_W + LOC_W;
 
     const int probes_per_hop = hops.empty() ? 0 : static_cast<int>(hops.front().probes.size());
-    auto is_private_ip = [](const std::string& ip) {
-        return ip.rfind("192.168.", 0) == 0 || ip.rfind("10.", 0) == 0 ||
-               ip.rfind("172.16.", 0) == 0 || ip.rfind("172.17.", 0) == 0 ||
-               ip.rfind("172.18.", 0) == 0 || ip.rfind("172.19.", 0) == 0 ||
-               ip.rfind("172.2", 0) == 0  || ip.rfind("172.30.", 0) == 0 ||
-               ip.rfind("172.31.", 0) == 0 || ip.rfind("169.254.", 0) == 0 ||
-               ip.rfind("fe80", 0) == 0 || ip.rfind("fc00", 0) == 0 ||
-               ip.rfind("fd", 0) == 0;
-    };
+    auto is_private_ip = [](const std::string& ip) { return is_private_addr(ip); };
     auto truncate = [](const std::string& text, size_t max_len) -> std::string {
         if (text.size() <= max_len) return text;
         if (max_len <= 3) return text.substr(0, max_len);

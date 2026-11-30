@@ -1,6 +1,5 @@
 SHELL := /bin/bash
 
-# Normal build output: one short line per step (CC / LD). V=1 shows full commands.
 ifeq ($(V),1)
   Q :=
   say = @:
@@ -122,10 +121,7 @@ else ifeq ($(PGO),use)
                -Wno-missing-profile -Wno-coverage-mismatch
 endif
 
-# No -Wall/-Wextra, so style noise (unused vars, enum/ternary mixes, dangling-ref
-# heuristics, snprintf truncation...) stays silent. Only diagnostics that point at
-# real memory-safety / format-string bugs are on. (Optimizer-based ones fire at -O1+.)
-# V_WARN=1 restores the original full warning set.
+
 WARN := -Wformat -Wformat-security -Wformat-overflow -Wno-format-truncation \
         -Warray-bounds -Wstringop-overflow -Wstringop-overread \
         -Wuse-after-free -Wfree-nonheap-object -Wreturn-local-addr \
@@ -162,7 +158,7 @@ LIBS := -luring -lcurl -lssl -lcrypto -lz -lpcre2-8 -lpthread
 CXXFLAGS := $(CODEGEN) $(WARN) -MMD -MP $(INCLUDES) $(EXTRA_CXXFLAGS)
 LDFLAGS  := $(CODEGEN) $(LD_HARDEN) $(LD_OPT) $(LIB_DIRS) $(EXTRA_LDFLAGS)
 
-SRCS := scan.cpp main.cpp utils.cpp public_db.cpp anomaly_analysis.cpp probe.cpp control.cpp async_io.cpp netns_split.cpp traceroute.cpp parser.cpp handler.cpp arp_handler.cpp debug.cpp dns_enum.cpp server.cpp ssl_enum.cpp simulations.cpp net_capture.cpp discover.cpp os_detect.cpp
+SRCS := scan.cpp main.cpp utils.cpp public_db.cpp anomaly_analysis.cpp probe.cpp control.cpp async_io.cpp netns_split.cpp traceroute.cpp parser.cpp handler.cpp arp_handler.cpp debug.cpp dns_enum.cpp server.cpp ssl_enum.cpp simulations.cpp net_capture.cpp discover.cpp os_detect.cpp ndp.cpp lan.cpp firewalk.cpp
 OBJ_DIR := object
 TARGET := shiv
 

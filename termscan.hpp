@@ -827,7 +827,7 @@ public:
                     const Region r = classify(start);
                     if (tr.w[r] <= 0) continue;
                     const size_t slot = (size_t)t * R_COUNT + (size_t)r;
-                    if (counts[slot] >= lim.max_hits_per_term) continue;
+                    if (counts[slot] >= std::min<size_t>(lim.max_hits_per_term, 255)) continue;
                     size_t &budget = (start < priority_end) ? hdr_hits : body_hits;
                     if (budget >= lim.max_hits) { if (stats) stats->truncated = true; continue; }
                     if (counts[slot]++ == 0) touched.push_back(slot);
@@ -1356,9 +1356,9 @@ inline void scan_impl(const TermSet &set, const uint8_t *data, size_t n, const S
         auto get_acc = [&](uint32_t product) -> size_t {
             int32_t &sl = sc.slot[product];
             if (sl < 0) {
-                sl = (int32_t)sc.accs.size();
                 sc.accs.emplace_back();
                 sc.accs.back().product = product;
+                sl = (int32_t)sc.accs.size() - 1;
             }
             return (size_t)sl;
         };

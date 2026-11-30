@@ -6,6 +6,7 @@
 #include <netinet/tcp.h>
 #include <unordered_map>
 #include <unordered_set>
+#include "scan.hpp"
 
 namespace color {
     const std::string reset   = "\033[0m";
@@ -38,7 +39,6 @@ void print_rtt_debug(const std::vector<std::pair<int,double>>& entries) {
                       << entries[i].second << "ms  int=" << rtt_int << "ms\n";
         }
     } else {
-        // stats logic unchanged — only output lines change
         double min_rtt = entries[0].second, max_rtt = entries[0].second, sum_rtt = 0.0;
         int min_port = entries[0].first, max_port = entries[0].first;
 
@@ -82,7 +82,8 @@ static std::string demux_render_flags(uint8_t flags) {
     if (flags & TH_RST) s += "RST,";
     if (flags & TH_FIN) s += "FIN,";
     if (!s.empty()) s.pop_back();
-    return s.empty() ? "none" : s;
+    if (s.empty()) return g_udp_mode.load(std::memory_order_relaxed) ? "n/a (udp)" : "none";
+    return s;
 }
 
 void print_demux_debug(const std::string& target_ip,
@@ -121,12 +122,12 @@ void print_demux_debug(const std::string& target_ip,
     for (const auto* ep : match_open) {
         const auto& e = *ep;
         oss << "    " << color::green << std::left << std::setw(7) << "open" << color::reset
-                   << " " << std::setw(10) << (std::to_string(e.port) + "/tcp")
-                   << ": attempt=" << e.attempt
-                   << " src_port=" << e.src_port
-                   << " flags=" << demux_render_flags(e.flags)
-                   << " ttl=" << static_cast<int>(e.ttl)
-                   << (e.is_icmp ? " (icmp)" : "") << "\n";
+           << " " << std::setw(10) << (std::to_string(e.port) + l4_suffix())
+           << ": attempt=" << e.attempt
+           << " src_port=" << e.src_port
+           << " flags=" << demux_render_flags(e.flags)
+           << " ttl=" << static_cast<int>(e.ttl)
+           << (e.is_icmp ? " (icmp)" : "") << "\n";
     }
 
     const size_t INLINE_THRESHOLD = 10;
@@ -135,12 +136,12 @@ void print_demux_debug(const std::string& target_ip,
             for (const auto* ep : match_other) {
                 const auto& e = *ep;
                 oss << "    " << color::red << std::left << std::setw(7) << "closed" << color::reset
-                           << " " << std::setw(10) << (std::to_string(e.port) + "/tcp")
-                           << ": attempt=" << e.attempt
-                           << " src_port=" << e.src_port
-                           << " flags=" << demux_render_flags(e.flags)
-                           << " ttl=" << static_cast<int>(e.ttl)
-                           << (e.is_icmp ? " (icmp)" : "") << "\n";
+		   << " " << std::setw(10) << (std::to_string(e.port) + l4_suffix())
+		   << ": attempt=" << e.attempt
+		   << " src_port=" << e.src_port
+		   << " flags=" << demux_render_flags(e.flags)
+		   << " ttl=" << static_cast<int>(e.ttl)
+		   << (e.is_icmp ? " (icmp)" : "") << "\n";
             }
         } else {
             std::unordered_map<uint64_t, std::vector<uint16_t>> groups;
@@ -263,7 +264,7 @@ void print_strack_debug(const std::string& target_ip,
 
             oss << "        " << line_color << std::left << std::setw(9)
                        << state_str(e.final_state) << color::reset
-                       << std::setw(10) << (std::to_string(e.port) + "/tcp") << " ";
+                       << std::setw(10) << (std::to_string(e.port) + l4_suffix()) << " ";
             for (uint8_t i = 0; i < e.attempt_src_port_count; ++i) {
                 oss << e.attempt_src_ports[i];
                 if (i + 1 < e.attempt_src_port_count) oss << " -> ";

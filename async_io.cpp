@@ -18,7 +18,10 @@
 #include <openssl/err.h>
 #include <openssl/x509.h>
 #include <openssl/x509v3.h>
+#include <openssl/evp.h>
+#include <openssl/objects.h>
 #include "utils.hpp"
+#include <csignal>
 
 extern std::atomic<bool> terminate_flag;
 
@@ -31,10 +34,6 @@ constexpr int    kChunk                   = 4096;
 constexpr int    kMaxEvents               = 256;
 constexpr int    kMaxWaitMs               = 250;
 constexpr int    kMinWaitMs               = 1;
-// Floor of the adaptive connect budget. A floor that is too low produces false
-// "connect failed" results on slow links once the sample window is filled by
-// fast targets, so it is deliberately generous; callers can override it through
-// Timeouts::min_connect_ms.
 constexpr int    kDefaultMinConnectMs     = 1000;
 constexpr int    kAdaptiveRttMultiplier   = 4;
 constexpr size_t kMinRttSamplesForAdaptive = 5;
@@ -194,9 +193,6 @@ SSL_CTX* build_ssl_ctx(const TlsOptions& tls) {
             fprintf(stderr, "[async_io] failed to load CA locations (file='%s' path='%s')\n",
                     tls.ca_file.c_str(), tls.ca_path.c_str());
             ERR_clear_error();
-            // With verification on, silently continuing with an empty trust store
-            // would turn every handshake into a failure that looks like a network
-            // problem. Refuse to build the context instead.
             if (tls.verify_peer) { SSL_CTX_free(ctx); return nullptr; }
         }
     } else {
@@ -218,9 +214,6 @@ SSL_CTX* build_ssl_ctx(const TlsOptions& tls) {
     return ctx;
 }
 
-// The cache frees its contexts on destruction. It is first touched from the
-// Reactor constructor, so it is constructed before (and therefore destroyed
-// after) any static Reactor instance and its worker threads.
 struct SslCtxCache {
     std::mutex mu;
     std::unordered_map<std::string, SSL_CTX*> map;
@@ -268,7 +261,98 @@ void init_openssl_once() {
 std::atomic<unsigned> g_shared_reactor_threads{0};
 std::atomic<bool>     g_shared_reactor_built{false};
 
-} // namespace
+}
+
+static void tls_msg_cb(int write_p, int, int content_type,
+                       const void* buf, size_t len, SSL*, void* arg) {
+    auto* t = static_cast<TlsTrace*>(arg);
+    if (!t || !buf || len == 0) return;
+    const u8* p = static_cast<const u8*>(buf);
+
+    if (content_type == SSL3_RT_ALERT) {
+        if (len >= 2) {
+            if (write_p) t->alert_sent = p[1];
+            else { t->alert_recv_level = p[0]; t->alert_recv = p[1]; }
+        }
+        return;
+    }
+    if (content_type != SSL3_RT_HANDSHAKE) return;
+
+    auto& list = write_p ? t->hs_sent : t->hs_recv;
+    if (list.size() < 32) list.push_back(p[0]);
+    if (!write_p && p[0] == 2 && len >= 39) {
+        const size_t sid = p[38];
+        if (len >= 39 + sid + 2)
+            t->cipher_id = static_cast<uint16_t>((p[39 + sid] << 8) | p[40 + sid]);
+    }
+}
+
+void tls_trace_attach(SSL* ssl, TlsTrace* trace) {
+    if (!ssl || !trace) return;
+    SSL_set_msg_callback(ssl, tls_msg_cb);
+    SSL_set_msg_callback_arg(ssl, trace);
+}
+
+void tls_trace_snapshot(SSL* ssl, TlsTrace& t, int ssl_error, int sys_errno) {
+    t.valid     = true;
+    t.ssl_error = ssl_error;
+    t.sys_errno = sys_errno;
+
+    for (unsigned long e; (e = ERR_get_error()) != 0; ) {
+        if (t.alert_recv < 0 && ERR_GET_LIB(e) == ERR_LIB_SSL) {
+            const int r = ERR_GET_REASON(e);
+            if (r >= 1000 && r < 1256) t.alert_recv = r - 1000;
+        }
+        char eb[256];
+        ERR_error_string_n(e, eb, sizeof(eb));
+        if (t.err_queue.size() < 8) t.err_queue.emplace_back(eb);
+    }
+    if (!ssl) return;
+
+    if (const char* v = SSL_get_version(ssl)) t.version = v;
+    if (t.cipher_id) {
+        const unsigned char id[2] = { static_cast<unsigned char>(t.cipher_id >> 8),
+                                      static_cast<unsigned char>(t.cipher_id & 0xff) };
+        if (const SSL_CIPHER* c = SSL_CIPHER_find(ssl, id)) t.cipher_name = SSL_CIPHER_get_name(c);
+        else { char b[8]; snprintf(b, sizeof(b), "0x%04X", t.cipher_id); t.cipher_name = b; }
+    }
+    if (BIO* rb = SSL_get_rbio(ssl)) t.bytes_in  = static_cast<long>(BIO_number_read(rb));
+    if (BIO* wb = SSL_get_wbio(ssl)) t.bytes_out = static_cast<long>(BIO_number_written(wb));
+
+    if (X509* cert = SSL_get_peer_certificate(ssl)) {
+        t.cert_seen = true;
+        auto clean = [](std::string s) -> std::string {
+            for (char& ch : s) {
+                const unsigned char u = static_cast<unsigned char>(ch);
+                if (u < 0x20 || u == 0x7f) ch = '?';
+            }
+            if (s.size() > 128) s.resize(128);
+            return s;
+        };
+        auto cn = [&clean](X509_NAME* n) -> std::string {
+            if (!n) return "";
+            char b[256] = {};
+            if (X509_NAME_get_text_by_NID(n, NID_commonName, b, sizeof(b)) > 0) return clean(b);
+            char* o = X509_NAME_oneline(n, nullptr, 0);
+            std::string s = o ? o : "";
+            if (o) OPENSSL_free(o);
+            return clean(std::move(s));
+        };
+        X509_NAME* subj = X509_get_subject_name(cert);
+        X509_NAME* iss  = X509_get_issuer_name(cert);
+        t.cert_subject = cn(subj);
+        t.cert_issuer  = cn(iss);
+        t.cert_self_signed = subj && iss && X509_NAME_cmp(subj, iss) == 0;
+        if (EVP_PKEY* pk = X509_get0_pubkey(cert)) {
+            const int id = EVP_PKEY_base_id(pk);
+            const char* kt = id == EVP_PKEY_RSA ? "RSA" : id == EVP_PKEY_EC ? "EC"
+                           : id == EVP_PKEY_ED25519 ? "Ed25519" : "key";
+            t.cert_key = std::string(kt) + "-" + std::to_string(EVP_PKEY_bits(pk));
+        }
+        if (const char* sn = OBJ_nid2sn(X509_get_signature_nid(cert))) t.cert_sigalg = sn;
+        X509_free(cert);
+    }
+}
 
 Reactor::Reactor(unsigned num_threads) {
     if (num_threads == 0) {
@@ -276,7 +360,13 @@ Reactor::Reactor(unsigned num_threads) {
         num_threads = hw == 0 ? 2 : std::clamp(hw, 2u, 8u);
     }
     init_openssl_once();
-    (void)ssl_ctx_cache();   // fix static destruction order (see SslCtxCache)
+    (void)ssl_ctx_cache();
+    {
+        struct sigaction sa{};
+        sa.sa_handler = SIG_IGN;
+        sigemptyset(&sa.sa_mask);
+        sigaction(SIGPIPE, &sa, nullptr);
+    }
 
     shards_.reserve(num_threads);
     for (unsigned i = 0; i < num_threads; ++i) {
@@ -313,7 +403,6 @@ void Reactor::wake(EpollShard& shard) {
     uint64_t one = 1;
     ssize_t rc;
     do { rc = ::write(shard.wake_fd, &one, sizeof(one)); } while (rc < 0 && errno == EINTR);
-    // EAGAIN means the counter is saturated, i.e. a wake-up is already pending.
 }
 
 void Reactor::shutdown() {
@@ -322,8 +411,6 @@ void Reactor::shutdown() {
     for (auto& t : threads_) {
         if (t.joinable()) t.join();
     }
-    // Workers are gone. Anything submitted after a worker's final drain is
-    // completed here so that no caller is ever left waiting.
     for (auto& shard : shards_) {
         std::deque<OperationPtr> leftovers;
         {
@@ -352,7 +439,6 @@ void Reactor::submit(OperationPtr op) {
             goto queued;
         }
     }
-    // Reactor already shut down: complete synchronously, nothing else owns this op.
     finish(shard, op, OpResult::CANCELLED);
     return;
 queued:
@@ -409,7 +495,6 @@ Clock::duration Reactor::adaptive_connect_budget(const EpollShard& shard, const 
     int64_t median = sorted[sorted.size() / 2];
 
     int64_t adaptive_ms = median * kAdaptiveRttMultiplier;
-    // never exceed the caller's ceiling, even if the floor is larger than it
     int64_t hi = fixed_ms;
     int64_t lo = std::min<int64_t>(floor_ms, hi);
     adaptive_ms = std::clamp<int64_t>(adaptive_ms, lo, hi);
@@ -497,12 +582,14 @@ void Reactor::arm(EpollShard& shard, OperationPtr op, bool want_write) {
 
 void Reactor::worker_loop(EpollShard& shard) {
     std::vector<struct epoll_event> events(kMaxEvents);
+    bool worker_failed = false;
     while (!stop_.load(std::memory_order_acquire)) {
         int wait_ms = next_wait_ms(shard);
         int n = epoll_wait(shard.epoll_fd, events.data(), kMaxEvents, wait_ms);
         if (n < 0) {
             if (errno == EINTR) continue;
             fprintf(stderr, "[async_io] epoll_wait failed: %s -- worker exiting\n", strerror(errno));
+            worker_failed = true;
             break;
         }
         bool woke = false;
@@ -526,11 +613,11 @@ void Reactor::worker_loop(EpollShard& shard) {
         sweep_timeouts(shard);
     }
 
-    // Final cleanup on this worker's own shard: nothing may be left PENDING.
     std::deque<OperationPtr> pend;
     {
         std::lock_guard<std::mutex> lock(shard.mu);
         pend.swap(shard.pending);
+        if (worker_failed) shard.closed = true;
     }
     for (auto& op : pend) finish(shard, op, OpResult::CANCELLED);
     std::vector<OperationPtr> remaining;
@@ -544,8 +631,6 @@ void Reactor::sweep_timeouts(EpollShard& shard) {
     auto it = shard.deadlines.begin();
     while (it != shard.deadlines.end() && it->first <= now) {
         auto op_it = shard.ops.find(it->second);
-        // Only expire the op if this entry is really its current deadline (guards
-        // against a reused fd number picking up a stale entry).
         if (op_it != shard.ops.end() && op_it->second->stage_deadline_ == it->first)
             expired.push_back(op_it->second);
         it = shard.deadlines.erase(it);
@@ -557,6 +642,8 @@ void Reactor::sweep_timeouts(EpollShard& shard) {
                 finish(shard, op, OpResult::CONNECT_FAILED);
                 break;
             case Operation::Stage::TLS_HANDSHAKE:
+                op->last_errno = ETIMEDOUT;
+                tls_trace_snapshot(op->ssl_, op->trace, op->last_ssl_error, ETIMEDOUT);
                 finish(shard, op, OpResult::TLS_FAILED);
                 break;
             case Operation::Stage::SENDING:
@@ -588,14 +675,11 @@ void Reactor::advance(EpollShard& shard, OperationPtr op, uint32_t events) {
                 finish(shard, op, OpResult::CONNECT_FAILED);
                 return;
             }
-            // Only trust a writable event: a bare readiness report must never be
-            // mistaken for a completed connect().
             if (events & EPOLLOUT) step_connecting(shard, op);
             return;
 
         case Operation::Stage::TLS_HANDSHAKE:
             if (failed) {
-                // let OpenSSL see the alert/close if bytes are pending
                 step_tls_handshake(shard, op);
                 return;
             }
@@ -615,9 +699,6 @@ void Reactor::advance(EpollShard& shard, OperationPtr op, uint32_t events) {
 
         case Operation::Stage::RECV_FIRST:
         case Operation::Stage::RECV_IDLE:
-            // A server that replies and closes (Connection: close) reports
-            // EPOLLIN together with EPOLLHUP. Always drain what is buffered
-            // instead of discarding the response.
             step_recv(shard, op);
             return;
 
@@ -644,10 +725,10 @@ void Reactor::step_connecting(EpollShard& shard, OperationPtr op) {
         op->ssl_ = SSL_new(op->ssl_ctx_);
         if (!op->ssl_) { ERR_clear_error(); finish(shard, op, OpResult::TLS_FAILED); return; }
         SSL_set_fd(op->ssl_, op->fd_);
+        tls_trace_attach(op->ssl_, &op->trace);
 
         const std::string& host = op->tls.sni.empty() ? op->ip : op->tls.sni;
         const bool host_is_ip = is_ip_literal(host);
-        // RFC 6066: SNI carries a hostname, never an IP literal.
         if (!host_is_ip) SSL_set_tlsext_host_name(op->ssl_, host.c_str());
         if (op->tls.verify_peer) {
             X509_VERIFY_PARAM* param = SSL_get0_param(op->ssl_);
@@ -671,7 +752,9 @@ void Reactor::step_connecting(EpollShard& shard, OperationPtr op) {
 
 void Reactor::step_tls_handshake(EpollShard& shard, OperationPtr op) {
     ERR_clear_error();
+    errno = 0;
     int rc = SSL_connect(op->ssl_);
+    const int saved_errno = errno;
     if (rc == 1) {
         op->stage_ = Operation::Stage::SENDING;
         set_deadline(shard, *op, std::chrono::seconds(std::max(1, op->timeouts.first_byte_sec)));
@@ -682,6 +765,10 @@ void Reactor::step_tls_handshake(EpollShard& shard, OperationPtr op) {
     op->last_ssl_error = sslerr;
     if (sslerr == SSL_ERROR_WANT_READ)  { arm(shard, op, false); return; }
     if (sslerr == SSL_ERROR_WANT_WRITE) { arm(shard, op, true);  return; }
+
+    const int sys_errno = (sslerr == SSL_ERROR_SYSCALL) ? saved_errno : 0;
+    if (sys_errno) op->last_errno = sys_errno;
+    tls_trace_snapshot(op->ssl_, op->trace, sslerr, sys_errno);
     ERR_clear_error();
     finish(shard, op, OpResult::TLS_FAILED);
 }
@@ -754,7 +841,6 @@ void Reactor::step_recv(EpollShard& shard, OperationPtr op) {
             if (sslerr == SSL_ERROR_WANT_READ)  { arm(shard, op, false); return; }
             if (sslerr == SSL_ERROR_WANT_WRITE) { arm(shard, op, true);  return; }
             ERR_clear_error();
-            // clean close / peer reset after (possibly zero) data: report what we have
             finish(shard, op, OpResult::SUCCESS);
             return;
         } else {
@@ -764,7 +850,7 @@ void Reactor::step_recv(EpollShard& shard, OperationPtr op) {
                 on_first_data();
                 continue;
             }
-            if (n == 0) { finish(shard, op, OpResult::SUCCESS); return; }   // peer closed
+            if (n == 0) { finish(shard, op, OpResult::SUCCESS); return; }
             if (errno == EINTR) continue;
             if (errno == EAGAIN || errno == EWOULDBLOCK) { arm(shard, op, false); return; }
             op->last_errno = errno;
@@ -776,7 +862,7 @@ void Reactor::step_recv(EpollShard& shard, OperationPtr op) {
 
 void Reactor::close_and_free_tls(OperationPtr op, bool graceful) {
     if (op->ssl_) {
-        if (graceful) SSL_shutdown(op->ssl_);   // single non-blocking close_notify attempt
+        if (graceful) SSL_shutdown(op->ssl_);
         SSL_free(op->ssl_);
         op->ssl_ = nullptr;
         ERR_clear_error();
@@ -785,8 +871,6 @@ void Reactor::close_and_free_tls(OperationPtr op, bool graceful) {
 }
 
 void Reactor::finish(EpollShard& shard, OperationPtr op, OpResult r) {
-    // Idempotent: a timeout, an event and a cancel may all race to finish the
-    // same op; exactly one wins and closes the fd exactly once.
     if (op->finished_.exchange(true, std::memory_order_acq_rel)) return;
 
     if (op->fd_ >= 0) {
@@ -803,7 +887,7 @@ void Reactor::finish(EpollShard& shard, OperationPtr op, OpResult r) {
     }
 
     op->stage_ = Operation::Stage::DONE;
-    op->ssl_handle = (r == OpResult::SUCCESS) ? op->ssl_ : nullptr;
+    op->ssl_handle = (op->ssl_ && SSL_is_init_finished(op->ssl_)) ? op->ssl_ : nullptr;
     op->result.store(r, std::memory_order_release);
 
     if (op->on_complete) {
@@ -850,13 +934,12 @@ Bytes run_blocking(Reactor& reactor, OperationPtr op) {
                 cancel_deadline = Clock::now() + std::chrono::seconds(2);
                 reactor.cancel(op);
             } else if (Clock::now() >= cancel_deadline) {
-                return {};   // the reactor still owns op through its shared_ptr
+                return {};
             }
         }
         w->cv.wait_for(lk, std::chrono::milliseconds(100));
     }
     if (cancel_sent) return {};
-    // done is set after the worker has finished writing recv_data (same mutex)
     return op->recv_data;
 }
 
@@ -879,8 +962,6 @@ unsigned claim_shared_reactor_threads() {
 }
 
 Reactor& shared_reactor() {
-    // The flag is raised before construction, so a configure call racing with
-    // the first use is either honoured or reported, never silently lost.
     static Reactor instance(claim_shared_reactor_threads());
     return instance;
 }

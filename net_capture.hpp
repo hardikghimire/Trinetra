@@ -44,15 +44,15 @@ struct Finding {
 };
 
 struct Options {
-    std::string iface;                 // e.g. "eth0"; empty = pick first non-loopback up interface
-    int  pending_timeout_ms = 4000;     // how long a bare SYN/QUIC-Initial waits for a reply before being dropped
-    int  sweep_interval_ms  = 1000;     // how often the expiry sweep runs
+    std::string iface;
+    int  pending_timeout_ms = 4000;
+    int  sweep_interval_ms  = 1000;
     bool verbose            = false;
-    bool report_closed      = false;    // also emit CLOSED (SYN->RST) findings, not just OPEN
-    uint16_t quic_port      = 443;      // UDP port watched for QUIC long-header Initial packets
-    bool detect_quic        = true;     // set false to fall back to TCP-only capture
-    uint16_t dns_port       = 53;       // UDP port watched for DNS query/response traffic
-    bool detect_dns         = true;     // set false to disable DNS query/response correlation
+    bool report_closed      = false;
+    uint16_t quic_port      = 443;
+    bool detect_quic        = true;
+    uint16_t dns_port       = 53;
+    bool detect_dns         = true;
     ColorMode color         = ColorMode::Auto;
     bool detect_established_traffic = true;
     int dedup_window_ms = 5000;
@@ -66,13 +66,13 @@ struct Stats {
     uint64_t syn_seen            = 0;
     uint64_t synack_seen         = 0;
     uint64_t rst_seen            = 0;
-    uint64_t matched_open        = 0;   // OPEN via an actually-observed SYN -> SYN-ACK
+    uint64_t matched_open        = 0;
     uint64_t matched_closed      = 0;
     uint64_t pending_expired     = 0;
-    uint64_t ack_seen               = 0; // bare ACK (no SYN/RST/PSH/FIN)
-    uint64_t finack_seen            = 0; // FIN+ACK
-    uint64_t pshack_seen            = 0; // PSH+ACK
-    uint64_t psh_seen               = 0; // bare PSH (no ACK -- unusual but still evidence)
+    uint64_t ack_seen               = 0;
+    uint64_t finack_seen            = 0;
+    uint64_t pshack_seen            = 0;
+    uint64_t psh_seen               = 0;
     uint64_t matched_open_established = 0;
 
     uint64_t quic_initial_seen    = 0;

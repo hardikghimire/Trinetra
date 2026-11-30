@@ -22,8 +22,6 @@ using u8    = uint8_t;
 using Bytes = std::vector<u8>;
 using Clock = std::chrono::steady_clock;
 
-// UDP is intentionally not a reactor protocol: UDP probing is done by the
-// blocking capture_udp() path in control.cpp.
 enum class Proto { TCP, TLS };
 
 enum class OpResult {
@@ -42,16 +40,16 @@ struct TlsOptions {
     std::string ca_path;
     std::string client_cert;
     std::string client_key;
-    std::string sni;                 // empty => derived from the target (never an IP literal on the wire)
-    std::string cipher_list_tls12;   // empty => built-in default list
-    std::string ciphersuites_tls13;  // empty => built-in default list
+    std::string sni;
+    std::string cipher_list_tls12;
+    std::string ciphersuites_tls13;
 };
 
 struct Timeouts {
-    int connect_sec    = 3;   // ceiling for the connect stage
-    int first_byte_sec = 5;   // send stage + wait for first response byte
-    int idle_sec       = 0;   // 0 => max(2, first_byte_sec / 2)
-    int min_connect_ms = 0;   // floor of the adaptive connect budget; 0 => library default
+    int connect_sec    = 3;
+    int first_byte_sec = 5;
+    int idle_sec       = 0;
+    int min_connect_ms = 0;
 };
 
 struct SourcePort {
@@ -60,11 +58,34 @@ struct SourcePort {
     uint16_t port = 0;
 };
 
+struct TlsTrace {
+    std::vector<u8> hs_recv;
+    std::vector<u8> hs_sent;
+    int      alert_recv       = -1;
+    int      alert_recv_level = 0;
+    int      alert_sent       = -1;
+    uint16_t cipher_id        = 0;
+    std::string cipher_name;
+    std::string version;
+    int      ssl_error  = 0;
+    int      sys_errno  = 0;
+    long     bytes_in   = 0, bytes_out = 0;
+    std::vector<std::string> err_queue;
+    bool     cert_seen = false;
+    bool     cert_self_signed = false;
+    std::string cert_subject, cert_issuer, cert_key, cert_sigalg;
+    bool     valid = false;
+
+    bool saw(u8 t) const {
+        for (u8 m : hs_recv) if (m == t) return true;
+        return false;
+    }
+};
+
 class Reactor;
 
 class Operation {
 public:
-    // ---- inputs (set before submit) ----
     std::string ip;
     int         port = 0;
     Proto       proto = Proto::TCP;
@@ -72,17 +93,16 @@ public:
     Timeouts    timeouts;
     TlsOptions  tls;
     SourcePort  src_port;
-    size_t      max_response_bytes = 0;   // 0 => library default (64 KiB)
+    size_t      max_response_bytes = 0;
 
-    // ---- outputs (valid once on_complete has run / result != PENDING) ----
     std::atomic<OpResult> result{OpResult::PENDING};
     Bytes       recv_data;
     int         last_errno     = 0;
     int         last_ssl_error = 0;
-    std::chrono::milliseconds connect_rtt{0};   // TCP connect latency (reactor-measured)
-    SSL*        ssl_handle = nullptr;           // only valid inside on_complete, SUCCESS + TLS only
+    std::chrono::milliseconds connect_rtt{0};
+    SSL*        ssl_handle = nullptr;
+    TlsTrace    trace;
 
-    // Runs on a reactor thread. Must not block and must not throw.
     std::function<void(Operation&)> on_complete;
 
     Operation() = default;
@@ -109,9 +129,6 @@ private:
 
 using OperationPtr = std::shared_ptr<Operation>;
 
-// All per-operation state is owned by exactly one worker thread. submit() and
-// cancel() only enqueue work and wake that worker, so no operation is ever
-// touched from two threads at once.
 class Reactor {
 public:
     explicit Reactor(unsigned num_threads = 0);
@@ -120,9 +137,7 @@ public:
     Reactor(const Reactor&) = delete;
     Reactor& operator=(const Reactor&) = delete;
 
-    // Always results in exactly one on_complete call (CANCELLED if the reactor is shut down).
     void submit(OperationPtr op);
-    // Asks the owning worker to finish the op with CANCELLED. Safe to call at any time.
     void cancel(const OperationPtr& op);
     void shutdown();
 
@@ -130,12 +145,12 @@ private:
     struct EpollShard {
         int epoll_fd = -1;
         int wake_fd  = -1;
-        std::mutex mu;                                   // guards pending / closed (and ops/deadlines for sweep)
+        std::mutex mu;
         std::deque<OperationPtr> pending;
         bool closed = false;
-        std::unordered_map<int, OperationPtr> ops;       // worker-thread only after submit
-        std::multimap<Clock::time_point, int> deadlines; // worker-thread only
-        std::deque<int64_t> rtt_samples_ms;              // worker-thread only
+        std::unordered_map<int, OperationPtr> ops;
+        std::multimap<Clock::time_point, int> deadlines;
+        std::deque<int64_t> rtt_samples_ms;
     };
 
     void worker_loop(EpollShard& shard);
@@ -165,8 +180,9 @@ private:
 
 Bytes run_blocking(Reactor& reactor, OperationPtr op);
 
-// Returns true if the thread count was recorded. Returns false (and logs) if the
-// shared reactor was already built, because its thread count can no longer change.
+void tls_trace_attach(SSL* ssl, TlsTrace* trace);
+void tls_trace_snapshot(SSL* ssl, TlsTrace& trace, int ssl_error, int sys_errno);
+
 bool configure_shared_reactor(unsigned num_threads);
 Reactor& shared_reactor();
 

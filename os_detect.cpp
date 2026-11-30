@@ -50,10 +50,10 @@ struct Sample {
     bool     has_ts = false;   uint32_t tsval = 0, tsecr = 0;
     uint16_t urg = 0;
     uint16_t payload = 0;
-    uint8_t  rsvd = 0;         // NS + 3 reserved bits of TCP header byte 12
-    bool     rsvd_ok = false;  // false when the raw packet could not be located
-    bool     unk_opts = false; // unrecognised TCP option kinds present
-    uint32_t sent_seq = 0;     // our ISN for this port (0 = unknown)
+    uint8_t  rsvd = 0;
+    bool     rsvd_ok = false;
+    bool     unk_opts = false;
+    uint32_t sent_seq = 0;
     int64_t  t_us = 0;
 };
 
@@ -301,12 +301,12 @@ IsnClass classify_isn(std::vector<std::pair<int64_t, uint32_t>> v) {
 }
 
 struct TsInfo {
-    bool     ok = false;          // enough data for a rate estimate
-    bool     consistent = true;   // single linear clock fits the samples
-    bool     constant = false;    // TSval never changes although time passed
+    bool     ok = false;
+    bool     consistent = true;
+    bool     constant = false;
     double   hz = 0.0;
-    double   span = 0.0;          // seconds covered
-    double   rel_err = 1.0;       // expected relative error of `hz` (jitter model)
+    double   span = 0.0;
+    double   rel_err = 1.0;
     int      n = 0;
     uint32_t last_tsval = 0;
 };
@@ -466,27 +466,27 @@ struct Profile {
     const char* name;
     const char* family;
     double prior;
-    std::vector<int> ttl;               // plausible initial TTLs
+    std::vector<int> ttl;
     Style style;
-    bool sup_ws, sup_sack, sup_ts;      // options this stack answers with by default
-    std::vector<uint16_t> win;          // characteristic SYN-ACK windows
-    std::vector<uint16_t> win_soft;     // occasionally seen
-    bool win_mss_mult;                  // window is a multiple of MSS (Linux)
-    std::vector<int> win_k;             // preferred multipliers
-    double win_unknown_p;               // P(any other window)
-    int ws_lo, ws_hi;                   // SYN-ACK window-scale range
-    double df_p;                        // P(DF set on SYN-ACK)
+    bool sup_ws, sup_sack, sup_ts;
+    std::vector<uint16_t> win;
+    std::vector<uint16_t> win_soft;
+    bool win_mss_mult;
+    std::vector<int> win_k;
+    double win_unknown_p;
+    int ws_lo, ws_hi;
+    double df_p;
     std::array<double, 6> ipid;
     std::array<double, 4> isn;
     std::array<double, 5> ts;
-    double ecn_p;                       // P(ECE in SYN-ACK | ECN-setup SYN)
-    double rst_win0_p;                  // P(RST window == 0)
-    bool ts_uptime_ok;                  // TS clock starts at boot (uptime guess valid)
+    double ecn_p;
+    double rst_win0_p;
+    bool ts_uptime_ok;
 };
 
 const std::vector<Profile>& profiles() {
     static const std::vector<Profile> P = {
-        {   // 0
+        {
             "Linux 5.x - 6.x (incl. Android, containers, most cloud VMs)", "Linux", 0.26,
             {64}, Style::Linux, true, true, true,
             {}, {65535}, true, {45, 44}, 0.05, 4, 11, 0.97,
@@ -494,7 +494,7 @@ const std::vector<Profile>& profiles() {
             {0.95, 0.02, 0.01, 0.02},
             {0.02, 0.02, 0.05, 0.86, 0.05},
             0.88, 0.97, false },
-        {   // 1
+        {
             "Linux 4.x (incl. RHEL 8, Ubuntu 16.04 / 18.04)", "Linux", 0.08,
             {64}, Style::Linux, true, true, true,
             {}, {65535}, true, {20, 22}, 0.05, 4, 11, 0.97,
@@ -502,7 +502,7 @@ const std::vector<Profile>& profiles() {
             {0.95, 0.02, 0.01, 0.02},
             {0.02, 0.04, 0.28, 0.60, 0.06},
             0.88, 0.97, false },
-        {   // 2
+        {
             "Linux 2.6 - 3.x", "Linux", 0.04,
             {64}, Style::Linux, true, true, true,
             {}, {65535}, true, {4, 10, 20, 22}, 0.05, 3, 9, 0.95,
@@ -510,7 +510,7 @@ const std::vector<Profile>& profiles() {
             {0.90, 0.05, 0.02, 0.03},
             {0.02, 0.28, 0.35, 0.30, 0.05},
             0.85, 0.95, true },
-        {   // 3
+        {
             "Windows 10 / 11 / Server 2016 - 2025", "Windows", 0.16,
             {128}, Style::Windows, true, true, false,
             {65535, 64240}, {8192}, false, {}, 0.04, 8, 8, 0.98,
@@ -518,7 +518,7 @@ const std::vector<Profile>& profiles() {
             {0.90, 0.05, 0.02, 0.03},
             {0.20, 0.20, 0.20, 0.20, 0.20},
             0.08, 0.97, false },
-        {   // 4
+        {
             "Windows Vista / 7 / 8 / Server 2008 - 2012 R2", "Windows", 0.05,
             {128}, Style::Windows, true, true, false,
             {8192}, {65535, 64240}, false, {}, 0.04, 8, 8, 0.98,
@@ -526,7 +526,7 @@ const std::vector<Profile>& profiles() {
             {0.88, 0.07, 0.02, 0.03},
             {0.20, 0.20, 0.20, 0.20, 0.20},
             0.06, 0.97, false },
-        {   // 5
+        {
             "Windows XP / 2003 / 2000", "Windows", 0.005,
             {128}, Style::Windows, false, true, false,
             {64240, 65535, 17520, 16384, 8760}, {}, false, {}, 0.05, 0, 0, 0.98,
@@ -534,7 +534,7 @@ const std::vector<Profile>& profiles() {
             {0.45, 0.40, 0.10, 0.05},
             {0.20, 0.20, 0.20, 0.20, 0.20},
             0.02, 0.95, false },
-        {   // 6
+        {
             "macOS / iOS / iPadOS / tvOS (Darwin)", "Apple", 0.06,
             {64}, Style::Darwin, true, true, true,
             {65535}, {}, false, {}, 0.03, 3, 7, 0.97,
@@ -542,7 +542,7 @@ const std::vector<Profile>& profiles() {
             {0.95, 0.02, 0.01, 0.02},
             {0.02, 0.30, 0.05, 0.60, 0.03},
             0.50, 0.98, false },
-        {   // 7
+        {
             "FreeBSD (incl. pfSense, OPNsense, TrueNAS, NetApp)", "BSD", 0.035,
             {64}, Style::FreeBSD, true, true, true,
             {65535}, {16384}, false, {}, 0.04, 5, 9, 0.96,
@@ -550,7 +550,7 @@ const std::vector<Profile>& profiles() {
             {0.93, 0.03, 0.02, 0.02},
             {0.02, 0.25, 0.03, 0.68, 0.02},
             0.12, 0.97, false },
-        {   // 8
+        {
             "OpenBSD", "BSD", 0.01,
             {64}, Style::OpenBSD, true, true, true,
             {16384}, {65535}, false, {}, 0.04, 3, 7, 0.95,
@@ -558,7 +558,7 @@ const std::vector<Profile>& profiles() {
             {0.97, 0.01, 0.01, 0.01},
             {0.05, 0.35, 0.05, 0.50, 0.05},
             0.08, 0.98, false },
-        {   // 9
+        {
             "Solaris / illumos / OpenIndiana", "Solaris", 0.01,
             {255, 64}, Style::Solaris, true, true, true,
             {}, {}, false, {}, 0.25, 0, 5, 0.90,
@@ -566,7 +566,7 @@ const std::vector<Profile>& profiles() {
             {0.40, 0.35, 0.20, 0.05},
             {0.05, 0.45, 0.05, 0.40, 0.05},
             0.60, 0.85, true },
-        {   // 10
+        {
             "Cisco IOS / IOS-XE / ASA (network device)", "Network device", 0.02,
             {255}, Style::MssOnly, false, false, false,
             {4128, 16384, 8192}, {65535}, false, {}, 0.15, 0, 0, 0.35,
@@ -574,7 +574,7 @@ const std::vector<Profile>& profiles() {
             {0.45, 0.25, 0.15, 0.15},
             {0.20, 0.20, 0.20, 0.20, 0.20},
             0.05, 0.60, true },
-        {   // 11
+        {
             "Embedded / RTOS (lwIP, uIP, VxWorks, printers, IoT firmware)", "Embedded", 0.03,
             {64, 255, 128, 32}, Style::MssOnly, false, false, false,
             {5744, 2144, 4096, 8192, 5840, 2920, 1024, 4380, 8760, 16384}, {}, false, {}, 0.30, 0, 0, 0.40,
@@ -582,7 +582,7 @@ const std::vector<Profile>& profiles() {
             {0.30, 0.15, 0.35, 0.20},
             {0.30, 0.25, 0.15, 0.15, 0.15},
             0.03, 0.40, true },
-        {   // 12
+        {
             "Juniper JunOS / older FreeBSD-based appliance", "BSD", 0.005,
             {64}, Style::FreeBSD, true, true, true,
             {16384}, {}, false, {}, 0.05, 0, 6, 0.90,
@@ -643,8 +643,8 @@ const PortHint kPortHints[] = {
 };
 
 struct PortPrior {
-    std::map<std::string, double>                nats;    // family -> boost (nats)
-    std::map<std::string, std::vector<uint16_t>> ports;   // family -> ports that contributed
+    std::map<std::string, double>                nats;
+    std::map<std::string, std::vector<uint16_t>> ports;
 };
 
 PortPrior port_prior(const std::vector<SPtr>& sa) {
@@ -669,7 +669,7 @@ PortPrior port_prior(const std::vector<SPtr>& sa) {
 struct Feat {
     bool have_ttl = false;    int init_ttl = 0, ttl_obs = 0, hops = 0;  bool ttl_ok = true;
     bool have_layout = false; std::string layout, order;  double layout_frac = 1.0;
-    bool layout_known = true;   // some profile (under some option subset) produces this layout
+    bool layout_known = true;
     bool have_win = false;    uint16_t win = 0;  int win_k = 0;  int mss = 0;  double win_frac = 1.0;
     bool ws_present = false;  int ws = 0;
     bool have_df = false;     bool df = false;
@@ -700,7 +700,6 @@ Feat extract_features(const std::vector<SPtr>& sa, const std::vector<SPtr>& rst,
     fp.n_synack = static_cast<int>(sa.size());
     fp.n_rst    = static_cast<int>(rst.size());
 
-    // TTL
     const std::vector<SPtr>& base = sa.empty() ? rst : sa;
     if (!base.empty()) {
         f.have_ttl = true;
@@ -713,7 +712,6 @@ Feat extract_features(const std::vector<SPtr>& sa, const std::vector<SPtr>& rst,
         fp.ttl_observed = f.ttl_obs; fp.ttl_init = f.init_ttl; fp.hops = f.hops; fp.ttl_plausible = f.ttl_ok;
     }
 
-    // SYN-ACK static features
     if (!sa.empty()) {
         f.have_layout = true;
         f.layout = mode_of<std::string>(sa, [](const Sample& s) { return s.layout; }, &f.layout_frac);
@@ -873,8 +871,8 @@ LayoutFit layout_fit(const Profile& p, const ProfLayout& pl, const Feat& f, unsi
         double fac = 1.0;
         for (unsigned bit : {OPT_WS, OPT_SACK, OPT_TS}) {
             const bool d = (def & bit) != 0, pr = (m & bit) != 0;
-            if (d && !pr)      fac *= bit == OPT_WS ? 0.20 : 0.30;   // switched off (sysctl / hardening)
-            else if (!d && pr) fac *= 0.08;                          // switched on (non-default)
+            if (d && !pr)      fac *= bit == OPT_WS ? 0.20 : 0.30;
+            else if (!d && pr) fac *= 0.08;
         }
         double prob = 0.0;
         bool exact = false;
@@ -912,7 +910,6 @@ double score_hypothesis(const Profile* p, const ProfLayout* pl, const Feat& f, c
     };
     const unsigned offered = (ctx.offered_ws ? OPT_WS : 0u) | (ctx.offered_sack ? OPT_SACK : 0u) | (ctx.offered_ts ? OPT_TS : 0u);
 
-    // 1. initial TTL
     if (f.have_ttl) {
         const bool match = !nul && contains(p->ttl, f.init_ttl);
         put(S_TTL, f.ttl_ok ? 1.0 : 0.5, nul ? 0.25 : (match ? 0.90 : 0.04), D([&] {
@@ -920,7 +917,6 @@ double score_hypothesis(const Profile* p, const ProfLayout* pl, const Feat& f, c
                    ", ~" + std::to_string(f.hops) + " hops) " + (nul ? "" : (match ? "fits" : "does not fit")); }));
     }
 
-    // 2. option layout (all option subsets we offered)
     if (f.have_layout) {
         if (nul) {
             put(S_LAYOUT, 1.3, f.layout_known ? 0.05 : 0.40, D([&] {
@@ -933,7 +929,6 @@ double score_hypothesis(const Profile* p, const ProfLayout* pl, const Feat& f, c
         }
     }
 
-    // 3. window
     if (f.have_win) {
         double prob = 0.05; std::string how = "not typical for any known stack";
         if (!nul) {
@@ -947,7 +942,6 @@ double score_hypothesis(const Profile* p, const ProfLayout* pl, const Feat& f, c
         put(S_WINDOW, 1.0, prob, D([&] { return "SYN-ACK window " + std::to_string(f.win) + ": " + how; }));
     }
 
-    // 4. window scale
     if (f.ws_present) {
         double prob; std::string how;
         if (nul)           { prob = 0.15; how = "no known stack fits"; }
@@ -958,13 +952,11 @@ double score_hypothesis(const Profile* p, const ProfLayout* pl, const Feat& f, c
         put(S_WSCALE, 0.6, prob, D([&] { return "window scale " + std::to_string(f.ws) + how; }));
     }
 
-    // 5. DF
     if (f.have_df) {
         const double pr = nul ? 0.5 : (f.df ? p->df_p : 1.0 - p->df_p);
         put(S_DF, 0.5, std::clamp(pr, 0.02, 0.98), D([&] { return std::string("DF ") + (f.df ? "set" : "clear"); }));
     }
 
-    // 6. IP-ID class
     if (f.ipid != IpIdClass::Unknown) {
         const double rel = f.ipid == IpIdClass::Zero ? (f.ipid_n >= 2 ? 0.9 : 0.8)
                                                      : std::min(1.0, std::max(0.4, f.ipid_n / 4.0));
@@ -972,14 +964,12 @@ double score_hypothesis(const Profile* p, const ProfLayout* pl, const Feat& f, c
             D([&] { return std::string("IP-ID ") + ipid_name(f.ipid); }));
     }
 
-    // 7. ISN class
     if (f.isn != IsnClass::Unknown) {
         const double rel = f.isn_n >= 3 ? 1.0 : 0.5;
         put(S_ISN, 0.7 * rel, nul ? 0.25 : p->isn[static_cast<size_t>(f.isn)],
             D([&] { return std::string("ISN ") + isn_name(f.isn); }));
     }
 
-    // 8. TCP timestamp clock (soft class membership)
     if (f.tsc != TsClass::Unknown && (nul || p->sup_ts)) {
         double prob = 0.30;
         if (!nul) {
@@ -991,21 +981,18 @@ double score_hypothesis(const Profile* p, const ProfLayout* pl, const Feat& f, c
             return "TS clock " + (f.hz_snap > 0 ? fmt_num(f.hz_snap, 0) : fmt_num(f.tsi.hz, 0)) + " Hz"; }));
     }
 
-    // 9. ECN
     if (f.have_ecn) {
         const double pr = nul ? 0.5 : (f.ecn_yes ? p->ecn_p : 1.0 - p->ecn_p);
         put(S_ECN, 1.0, std::clamp(pr, 0.03, 0.97), D([&] {
             return std::string(f.ecn_yes ? "ECN negotiated" : "ECN not negotiated"); }));
     }
 
-    // 10. RST window
     if (f.have_rst) {
         const double pr = nul ? 0.5 : f.rst_win0 * p->rst_win0_p + (1.0 - f.rst_win0) * (1.0 - p->rst_win0_p);
         put(S_RST, 0.4, std::clamp(pr, 0.05, 0.98), D([&] {
             return std::string(f.rst_win0 >= 0.5 ? "RST window 0" : "RST window non-zero"); }));
     }
 
-    // 11. open-port prior (log-boost applies to the matching family only)
     if (!nul) {
         auto it = pp.nats.find(p->family);
         if (it != pp.nats.end() && it->second > 0) {
@@ -1024,7 +1011,7 @@ double score_hypothesis(const Profile* p, const ProfLayout* pl, const Feat& f, c
         for (size_t r = 0; r < blk.size(); ++r) T[blk[r]].lp *= mult[r];
     }
 
-    double total = std::log(nul ? 0.06 : p->prior);   // P(stack is in none of the profiles)
+    double total = std::log(nul ? 0.06 : p->prior);
     for (const Term& t : T) total += t.lp;
     return total;
 }
@@ -1042,7 +1029,7 @@ Group analyze_group(const std::string& label, const std::vector<SPtr>& sa,
     const PortPrior pp = port_prior(sa);
     const auto& P  = profiles();
     const auto& PL = profile_layouts();
-    const size_t N = P.size() + 1;            // last index = "unrecognised stack"
+    const size_t N = P.size() + 1;
     const size_t UNK = P.size();
 
     constexpr double kTemp = 1.5;
@@ -1087,7 +1074,7 @@ Group analyze_group(const std::string& label, const std::vector<SPtr>& sa,
         score_hypothesis(a < UNK ? &P[a] : nullptr, a < UNK ? &PL[a] : nullptr, f, ctx, pp, t1, true);
         score_hypothesis(b < UNK ? &P[b] : nullptr, b < UNK ? &PL[b] : nullptr, f, ctx, pp, t2, true);
         for (size_t k = 0; k < S_COUNT; ++k) {
-            const double delta = t1[k].lp - t2[k].lp;   // weighted nats, unscaled
+            const double delta = t1[k].lp - t2[k].lp;
             if (std::fabs(delta) >= 0.4 && !t1[k].detail.empty()) g.evidence.push_back({t1[k].detail, delta});
         }
         std::sort(g.evidence.begin(), g.evidence.end(),

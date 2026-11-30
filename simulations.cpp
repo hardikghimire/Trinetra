@@ -7,18 +7,14 @@
 namespace simulations {
 
 bool is_wildcard_target_spec(const std::string& token, std::string& out_domain) {
-    // Must start with exactly "*."
-    if (token.size() < 4) return false;           // "*.a.b" minimum-ish
+    if (token.size() < 4) return false;
     if (token[0] != '*' || token[1] != '.') return false;
 
     std::string domain = token.substr(2);
     if (domain.empty()) return false;
 
-    // Not a general glob -- only the single leading "*." is recognized.
     if (domain.find('*') != std::string::npos) return false;
 
-    // Must look like an actual domain: at least one further '.', and
-    // only sane hostname characters.
     if (domain.find('.') == std::string::npos) return false;
 
     for (unsigned char c : domain) {
@@ -46,10 +42,6 @@ SimulationResult run_wildcard_enum_simulation(const std::string& base_domain,
         return sim;
     }
 
-    // Configure the shared dns_enum engine to focus purely on discovery +
-    // resolution -- the posture/security-finding features it also does
-    // (DNSSEC, SRV, TLSA, takeovers, dorking, ASN lookups...) aren't what
-    // this simulation is for, so skip them to keep the run fast.
     DnsEnumOptions opts;
     opts.enabled            = true;
     opts.do_active          = true;
@@ -90,7 +82,7 @@ SimulationResult run_wildcard_enum_simulation(const std::string& base_domain,
     sim.resolved_hosts.reserve(result.hosts.size());
 
     for (const auto& [hostname, host] : result.hosts) {
-        if (host.wildcard_suspect) continue;   // skip catch-all DNS noise
+        if (host.wildcard_suspect) continue;
 
         SimHostResolution entry;
         entry.hostname = hostname;
@@ -109,9 +101,6 @@ SimulationResult run_wildcard_enum_simulation(const std::string& base_domain,
         sim.resolved_hosts.push_back(std::move(entry));
     }
 
-    // Belt-and-suspenders: pick up any stage2 hostname that for some
-    // reason wasn't folded into result.hosts, so nothing discovered gets
-    // silently dropped from the simulation.
     for (const auto& hostname : result.stage2.hostnames) {
         if (result.hosts.find(hostname) != result.hosts.end()) continue;
 
@@ -137,11 +126,11 @@ SimulationResult run_wildcard_enum_simulation(const std::string& base_domain,
 
     if (sim.unique_ips.empty()) {
         sim.error = "no resolvable hosts found under *." + base_domain;
-        return sim;   // ok stays false
+        return sim;
     }
 
     sim.ok = true;
     return sim;
 }
 
-} // namespace simulations
+}

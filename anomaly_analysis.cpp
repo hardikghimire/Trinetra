@@ -134,13 +134,12 @@ inline void push_capped(Container& v, T x, size_t cap) {
     if (v.size() > cap) v.pop_front();
 }
 
-
 bool is_private_v4_addr(uint32_t host_order_addr) {
     uint32_t x = host_order_addr;
-    return ((x & 0xFF000000u) == 0x0A000000u) ||   // 10/8
-           ((x & 0xFFF00000u) == 0xAC100000u) ||   // 172.16/12
-           ((x & 0xFFFF0000u) == 0xC0A80000u) ||   // 192.168/16
-           ((x & 0xFF000000u) == 0x7F000000u);     // 127/8
+    return ((x & 0xFF000000u) == 0x0A000000u) ||
+           ((x & 0xFFF00000u) == 0xAC100000u) ||
+           ((x & 0xFFFF0000u) == 0xC0A80000u) ||
+           ((x & 0xFF000000u) == 0x7F000000u);
 }
 
 bool is_private_ip(const std::string& ip) {
@@ -162,15 +161,12 @@ bool is_private_ip(const std::string& ip) {
             return is_private_v4_addr(v4);
         }
 
-        // ::1 loopback
         bool all_zero_but_last = true;
         for (int i = 0; i < 15; ++i) if (b[i] != 0) { all_zero_but_last = false; break; }
         if (all_zero_but_last && b[15] == 1) return true;
 
-        // fc00::/7 -- unique local addresses
         if ((b[0] & 0xFEu) == 0xFCu) return true;
 
-        // fe80::/10 -- link-local
         if (b[0] == 0xFEu && (b[1] & 0xC0u) == 0x80u) return true;
 
         return false;
@@ -181,11 +177,11 @@ bool is_private_ip(const std::string& ip) {
 struct TtlPrior { uint16_t value; double weight; };
 
 constexpr TtlPrior kTtlPriors[] = {
-    {64,  1.00},  // Linux, macOS/BSD, Android, most embedded stacks
-    {128, 1.00},  // Windows
-    {255, 0.90},  // Solaris, Cisco/network gear, many routers and appliances
-    {60,  0.55},  // some older macOS/AIX/load-balancer stacks
-    {254, 0.40},  // some Cisco/network-gear variants
+    {64,  1.00},
+    {128, 1.00},
+    {255, 0.90},
+    {60,  0.55},
+    {254, 0.40},
 };
 
 uint16_t infer_initial(uint8_t recv, int& hop, bool& valid, double& conf) {
@@ -313,8 +309,8 @@ double bounded_adaptive_threshold(double base_threshold,
 struct Sig {
     std::string name;
     std::string detail;
-    int sev;            // 1..3
-    double evidence;    // 0..1
+    int sev;
+    double evidence;
 };
 
 bool anomaly_gate(double score, double threshold, const std::vector<Sig>& sigs) {
@@ -447,7 +443,6 @@ bool mahalanobis_sq(const Vec& v, const Vec& mean, const Mat& cov, double& out_d
 
 }
 
-
 void display_ttl_analysis(const std::vector<std::pair<int,double>>& rtt_entries,
                           uint8_t sent_ttl,
                           uint8_t received_ttl,
@@ -459,7 +454,7 @@ void display_ttl_analysis(const std::vector<std::pair<int,double>>& rtt_entries,
         std::deque<double> rtt_med_hist;
         std::deque<double> score_hist;
         std::deque<double> ttl_conf_hist;
-        std::mutex data_mu;   // per-target lock; different targets no longer contend
+        std::mutex data_mu;
     };
 
     static constexpr size_t MAXH = 300;
@@ -529,7 +524,6 @@ void display_ttl_analysis(const std::vector<std::pair<int,double>>& rtt_entries,
         z_rtt = (rtt_med > 0.0) ? robust_z_from_stats(rtt_med, rtt_stats, h.rtt_med_hist.size(), 8) : 0.0;
         z_ttl_conf = robust_z(ttl_conf, h.ttl_conf_hist, 8);
 
-        // Plausibility terms
         const double h0 = private_target ? 8.0 : 22.0;
         const double sh = private_target ? 2.0 : 4.5;
         const double r0 = private_target ? 3.0 : 12.0;
@@ -543,7 +537,6 @@ void display_ttl_analysis(const std::vector<std::pair<int,double>>& rtt_entries,
             ? sigmoid((static_cast<double>(hop) / (rtt_med + 1e-6)) - (private_target ? 8.0 : 3.0))
             : 0.5;
 
-        // Overlap/order/action against learned manifold
         if (hop_valid && hop_stats.valid && rtt_stats.valid) {
             const double hm = hop_stats.median, ha_scale = hop_stats.scale;
             const double rm = rtt_stats.median, ra_scale = rtt_stats.scale;
@@ -570,8 +563,8 @@ void display_ttl_analysis(const std::vector<std::pair<int,double>>& rtt_entries,
         }
 
         if (rtts.size() >= 4 && rtt_med > 0.0) {
-            double tail_excess = rtt_q90 - rtt_med;              // always >= 0
-            double scale = robust_scale(rtt_mad) * 6.0 + 1e-9;   // 6 robust-sigma -> score=1.0
+            double tail_excess = rtt_q90 - rtt_med;
+            double scale = robust_scale(rtt_mad) * 6.0 + 1e-9;
             c_tail = clamp01(tail_excess / scale);
         }
 
@@ -697,7 +690,7 @@ void display_wsn_analysis(const std::unordered_map<uint16_t, PacketDetails>& pac
         std::deque<double> imp_hist;
         std::deque<double> seg_hist;
         std::deque<Vec> feat_hist;
-        std::mutex data_mu;   // per-target lock; different targets no longer contend
+        std::mutex data_mu;
     };
     struct Obs {
         uint16_t port;
@@ -846,7 +839,7 @@ void display_wsn_analysis(const std::unordered_map<uint16_t, PacketDetails>& pac
             double similarity = 1.0 - clamp01(0.28*d_ws + 0.22*d_ts + 0.18*d_sack + 0.20*d_mws + 0.12*d_win);
 
             double a_pol = A.p_ws - 0.5, b_pol = B.p_ws - 0.5;
-            double flip = sigmoid(-10.0 * (a_pol * b_pol)); // high when sign flips
+            double flip = sigmoid(-10.0 * (a_pol * b_pol));
             ov += similarity * flip;
 
             double permissive_jump = std::max(0.0, B.p_ws - A.p_ws);
@@ -885,7 +878,6 @@ void display_wsn_analysis(const std::unordered_map<uint16_t, PacketDetails>& pac
     }
 
     if (segs.size() >= 2) {
-        // bimodality proxy from spread between segment medians
         std::vector<double> meds;
         meds.reserve(segs.size());
         for (const auto& s : segs) meds.push_back(s.med_ws);
@@ -893,7 +885,6 @@ void display_wsn_analysis(const std::unordered_map<uint16_t, PacketDetails>& pac
         profile_bimodal = clamp01(std::tanh((a) / (std::fabs(m)+1e-9)));
     }
 
-    // WS absence clustering: long contiguous no-WS runs
     {
         size_t best_run = 0, cur = 0;
         for (const auto& e : open) {

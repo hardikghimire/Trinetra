@@ -15,9 +15,10 @@
 #include <cerrno>
 
 unsigned short checksum(void *b, int len);
-const std::unordered_map<uint16_t, std::string>& read_services_from_file(const std::string &filename);
+const std::unordered_map<uint16_t, std::string>& read_services_from_file(const std::string &filename, bool udp = false);
 std::vector<int> parse_ports(const std::string &port_spec);
-std::vector<int> read_ports_from_file(const std::string &filename);
+std::vector<int> read_ports_from_file(const std::string& filename, bool trusted_system_file = false);
+bool read_file_fully(int fd, size_t max_bytes, std::string& out);
 int get_ip_version(const char* ip);
 int make_sockaddr_from_ip(const std::string& ip, uint16_t port,struct sockaddr_storage& out, socklen_t& out_len);
 std::string autodetect_interface(uint32_t local_ip);
@@ -38,12 +39,6 @@ bool parse_mac(const std::string& mac_str, uint8_t* out_mac);
 size_t WriteCallback(void* contents, size_t size, size_t nmemb, std::string* s);
 std::string reverse_dns_lookup(const std::string& ip_address);
 
-// Vectorized reverse resolution (IP -> hostname). Resolves the whole
-// batch concurrently over a bounded socket pool instead of one blocking
-// call per IP -- suitable for 1000+ IPs in a single call.
-// out_hostnames only contains entries for IPs that resolved to a name;
-// an IP with a definitive "no PTR" answer or that never answered is
-// simply absent from the map (mirrors reverse_dns_lookup() returning "").
 void reverse_dns_lookup_batch(const std::vector<std::string>& ips,
                                std::unordered_map<std::string, std::string>& out_hostnames,
                                int timeout_ms = 2000,
@@ -62,10 +57,6 @@ bool route_lookup(const std::string& target_ip, int family,
                    std::string& out_iface, bool& out_is_onlink,
                    std::string* out_gateway = nullptr);
 
-// Option B: reads the actual default route (prefix length 0) from the
-// kernel's routing table directly, via a netlink route dump -- no probe
-// address involved, so it can't be fooled by any address (0.0.0.0 or a
-// real IP) resolving unexpectedly.
 bool get_default_route(int family, std::string& out_iface, std::string& out_gateway);
 
 bool neighbor_cache_has_entry(int family, const std::string& target_ip);

@@ -6,6 +6,9 @@
 #include <unordered_map>
 #include <utility>
 #include <vector>
+#include <fstream>
+#include <new>
+#include <sys/resource.h>
 
 extern bool g_os_detect;
 

@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include "scan.hpp"
 #include "icmp_ping.hpp"
+#include "ndp.hpp"
 #include "traceroute.hpp"
 #include "probe.hpp"
 #include "async_io.hpp"
@@ -32,6 +33,8 @@
 #include <charconv>
 #include <array>
 #include <sys/select.h>
+#include <poll.h>
+#include <string_view>
 #include <openssl/ssl.h>
 #include <openssl/err.h>
 #include <openssl/x509.h>
@@ -102,6 +105,7 @@ std::unordered_map<std::string, std::string> mac_vendor_map;
 std::unordered_map<std::string, std::string> ip_to_domain_map;
 std::vector<std::string> g_dns_bypassed_targets;
 std::unordered_map<std::string, std::vector<std::string>> g_not_scanned_map;
+static std::mutex g_not_scanned_mutex;
 std::vector<std::string> g_dns_servers;
 std::vector<std::string> g_dns_tls_servers;
 std::unordered_set<std::string> g_seen_target_ips;
@@ -119,7 +123,6 @@ void restore_terminal_echo() {
     }
 }
 
-
 inline void trim_in_place(std::string& s) {
     size_t b = 0, e = s.size();
     while (b < e && std::isspace(static_cast<unsigned char>(s[b]))) ++b;
@@ -133,6 +136,14 @@ inline bool has_bad_control_char(const std::string& s) {
         if ((c < 0x20 && c != '\t') || c == 0x7F) return true;
     }
     return false;
+}
+
+static std::string sanitize_for_echo(const std::string& s) {
+    std::string out;
+    out.reserve(s.size());
+    for (unsigned char c : s)
+        out += (c < 0x20 || c == 0x7F) ? '?' : static_cast<char>(c);
+    return out;
 }
 
 bool normalize_ip_string(const std::string& in, std::string& out) {
@@ -178,7 +189,7 @@ bool get_local_ip6(const char* remote_ip6, uint8_t out_ip6[16]) {
     return true;
 }
 
-namespace { // reopen for the remaining TU-local helpers
+namespace {
 inline bool add_unique_ip(std::vector<std::string>& dst,
                           std::unordered_set<std::string>& seen,
                           std::string ip) {
@@ -192,7 +203,6 @@ struct ParseContext {
     std::string source_label; 
     bool is_file;             
 
-    // Formats a position string for error messages
     std::string pos(size_t idx) const {
         if (is_file)
             return source_label + ":" + std::to_string(idx);
@@ -204,10 +214,6 @@ void expand_cidr(const std::string& cidr, std::vector<std::string>& ips);
 bool resolve_domain_to_ip(const std::string& domain, std::string& resolved_ip);
 bool custom_dns_configured();
 
-// Vectorized forward resolution (hostname -> IP). Resolves the whole batch
-// concurrently instead of one blocking getaddrinfo()/thread per name --
-// suitable for 1000+ hostnames in a single call. See definition below for
-// the exact server-selection and fallback rules.
 bool resolve_domain_to_ip_batch(const std::vector<std::string>& domains,
                                  std::unordered_map<std::string, std::string>& out_ip,
                                  std::unordered_map<std::string, std::vector<std::string>>& out_all_ips,
@@ -217,11 +223,10 @@ bool resolve_domain_to_ip_batch(const std::vector<std::string>& domains,
                                  int concurrency = 500);
 
 static bool parse_targets(
-    std::vector<std::string>& tokens_in,   // caller pre-splits into tokens
-    std::vector<std::string>& ips,         // output accumulator
+    std::vector<std::string>& tokens_in,
+    std::vector<std::string>& ips,
     const ParseContext& ctx)
 {
-    // Reserve sizes scaled to expected input volume
     const size_t bulk_reserve  = ctx.is_file ? 4096  : 512;
     const size_t seen_reserve  = ctx.is_file ? 8192  : 1024;
     const size_t dns_reserve   = ctx.is_file ? 512   : 128;
@@ -232,8 +237,8 @@ static bool parse_targets(
     std::unordered_set<std::string>& seen = g_seen_target_ips;
     seen.reserve(seen.size() + seen_reserve);
 
-    std::vector<std::string> pending_hostnames;      // domains seen this call, in order
-    std::unordered_set<std::string> pending_seen;    // de-dupe before the batch resolve
+    std::vector<std::string> pending_hostnames;
+    std::unordered_set<std::string> pending_seen;
     pending_hostnames.reserve(dns_reserve);
     pending_seen.reserve(dns_reserve);
 
@@ -241,13 +246,11 @@ static bool parse_targets(
     for (std::string& token : tokens_in) {
         ++idx;
 
-        // ── Step A: length guard ────────────────────────────────────────
         if (token.size() > MAX_INPUT_TOKEN_LEN) {
             std::cerr << "Token too long at " << ctx.pos(idx) << "\n";
             return false;
         }
 
-        // ── Step B: comment strip + trim ────────────────────────────────
         if (size_t hash = token.find('#'); hash != std::string::npos)
             token.erase(hash);
         trim_in_place(token);
@@ -262,8 +265,8 @@ static bool parse_targets(
                     simulations::run_wildcard_enum_simulation(base_domain);
 
                 if (!sim.ok) {
-                    std::cerr << "Simulation failed for *." << base_domain
-                              << ": " << sim.error << "\n";
+                    std::cerr << "Simulation failed for *." << sanitize_for_echo(base_domain)
+                              << ": " << sanitize_for_echo(sim.error) << "\n";
                     return false;
                 }
 
@@ -289,29 +292,26 @@ static bool parse_targets(
         if (token.find('/') != std::string::npos) {
             g_saw_literal_target = true;
             if (token.find(':') != std::string::npos) {
-                std::cerr << "IPv6 CIDR ranges are not supported at " << ctx.pos(idx)
-                          << " -> " << token
+                std::cerr << "IPv6 CIDR ranges are not supported at " << ctx.pos(idx) 
+                          << " -> " << sanitize_for_echo(token)
                           << " (specify individual IPv6 addresses instead)\n";
                 return false;
             }
 
             const size_t before = bulk_ips.size();
             
-            // Expand the CIDR into bulk_ips
             expand_cidr(token, bulk_ips);
             
             if (bulk_ips.size() == before) {
                 std::cerr << "Invalid CIDR at " << ctx.pos(idx)
-                          << " -> " << token << "\n";
+                          << " -> " << sanitize_for_echo(token) << "\n";
                 return false;
             }
             
-            // ── FIXED: Deduplicate newly expanded entries using temporary vector ──
             std::vector<std::string> unique_new_ips;
             unique_new_ips.reserve(bulk_ips.size() - before);
             
             for (size_t i = before; i < bulk_ips.size(); ++i) {
-                // Skip empty strings and check for duplicates
                 if (!bulk_ips[i].empty()) {
                     if (seen.insert(bulk_ips[i]).second) {
                         unique_new_ips.push_back(std::move(bulk_ips[i]));
@@ -319,20 +319,16 @@ static bool parse_targets(
                 }
             }
             
-            // Resize bulk_ips back to before expansion and insert deduplicated IPs
             bulk_ips.resize(before);
             bulk_ips.insert(bulk_ips.end(),
                            std::make_move_iterator(unique_new_ips.begin()),
                            std::make_move_iterator(unique_new_ips.end()));
 
-        // ── Step E: single IP / domain branch ───────────────────────────
         } else {
             std::string out_ip;
 
-            // Guard: reject bare integers — they look like forgotten port numbers.
-            // A valid hostname must contain at least one letter or a dot.
             bool looks_like_bare_number = !token.empty() &&
-                std::all_of(token.begin(), token.end(), ::isdigit);
+                std::all_of(token.begin(), token.end(), [](unsigned char c) { return std::isdigit(c) != 0; });
             if (looks_like_bare_number) {
                 long v = 0;
                 try {
@@ -351,10 +347,8 @@ static bool parse_targets(
             }
 
             if (!normalize_ip_string(token, out_ip)) {
-                // Not a literal IP — defer to the single batch DNS pass
-                // after this loop instead of resolving one name at a time.
                 if (pending_seen.insert(token).second) pending_hostnames.push_back(token);
-                continue; // Step F's limit check runs after the batch resolve instead
+                continue;
             } else {
                 g_saw_literal_target = true;
                 if (custom_dns_configured()) {
@@ -368,7 +362,6 @@ static bool parse_targets(
             }
         }
 
-        // ── Step F: global limit check ──────────────────────────────────
         if (ips.size() + bulk_ips.size() > MAX_TOTAL_IPS) {
             std::cerr << "Too many IPs after expansion (limit "
                       << MAX_TOTAL_IPS << ")\n";
@@ -382,7 +375,7 @@ static bool parse_targets(
         resolve_domain_to_ip_batch(pending_hostnames, resolved_ip, resolved_all_ips, unresolved);
 
         if (!unresolved.empty()) {
-            std::cerr << "Cannot resolve '" << unresolved.front() << "'\n";
+            std::cerr << "Cannot resolve '" << sanitize_for_echo(unresolved.front()) << "'\n";
             return false;
         }
 
@@ -402,7 +395,6 @@ static bool parse_targets(
         }
     }
 
-    // Move all collected IPs to the output
     ips.insert(ips.end(),
                std::make_move_iterator(bulk_ips.begin()),
                std::make_move_iterator(bulk_ips.end()));
@@ -418,16 +410,12 @@ void load_mac_vendors(const std::string &filename) {
     if (fstat(fd, &st) < 0 || st.st_size == 0) { close(fd); return; }
     size_t file_size = st.st_size;
 
-    void* raw = mmap(nullptr, file_size, PROT_READ, MAP_PRIVATE | MAP_POPULATE, fd, 0);
+    std::string file_buf;
+    const bool read_ok = read_file_fully(fd, (size_t)64 * 1024 * 1024, file_buf);
     close(fd);
-    if (raw == MAP_FAILED) return;
-    struct MmapCloser {
-        void*  addr;
-        size_t len;
-        ~MmapCloser() { if (addr && addr != MAP_FAILED) munmap(addr, len); }
-    } mmap_guard{raw, file_size};
-
-    char* data = static_cast<char*>(raw);
+    if (!read_ok || file_buf.empty()) return;
+    file_size = file_buf.size();
+    char* data = file_buf.data();
     mac_vendor_map.reserve(35000);
 
     const char* end = data + file_size;
@@ -636,7 +624,7 @@ TargetLocality assess_target_locality(const std::string& target_ip, std::string 
     if (!check_iface.empty() && classify_interface_kind(check_iface) == "virtual") {
         result.via_virtual_interface = true;
 
-        constexpr uint64_t kConntrackGraceMs = 3000; // conntrack table needs a beat to populate post-split
+        constexpr uint64_t kConntrackGraceMs = 3000;
         uint64_t entered_at = g_split_ns_entered_at_ms.load(std::memory_order_acquire);
         auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -650,8 +638,12 @@ TargetLocality assess_target_locality(const std::string& target_ip, std::string 
 std::vector<std::string> perform_sn_discovery(const std::vector<std::string>& ips,
                                                std::string& interface,
                                                size_t& down_hosts_out,
-                                               std::unordered_map<uint32_t, std::string>& mac_cache_out)
+                                               std::unordered_map<uint32_t, std::string>& mac_cache_out,
+                                               const EthArpOptions& eth_opts,
+                                               std::unordered_map<std::string, std::string>* mac_cache6_out)
 {
+    EthArpOptions disc_eth = eth_opts;
+    disc_eth.arp_mode = ArpOpMode::REQUEST;
     std::vector<std::string> alive_ips;
     alive_ips.reserve(ips.size());
     down_hosts_out = 0;
@@ -684,12 +676,19 @@ std::vector<std::string> perform_sn_discovery(const std::vector<std::string>& ip
         std::cout.flush();
     }
 
-    // ---- overall timing, for the "Overall arp ping completed" summary ----
     auto fn_start = std::chrono::steady_clock::now();
     struct rusage ru_fn_start{}; getrusage(RUSAGE_SELF, &ru_fn_start);
 
-    // ---- figure out local subnet (same pattern as the -Pn block) ----
-    uint32_t local_ip_int = get_local_ip(ips[0].c_str());
+    const std::string* first_v4 = nullptr;
+    const std::string* first_v6 = nullptr;
+    for (const auto& s : ips) {
+        uint8_t t4[4]; struct in6_addr t6;
+        if (!first_v4 && inet_pton(AF_INET, s.c_str(), t4) == 1)        first_v4 = &s;
+        else if (!first_v6 && inet_pton(AF_INET6, s.c_str(), &t6) == 1) first_v6 = &s;
+        if (first_v4 && first_v6) break;
+    }
+
+    uint32_t local_ip_int = first_v4 ? get_local_ip(first_v4->c_str()) : 0;
     uint8_t  src_ip_bytes[4] = {0};
     uint8_t  netmask[4]      = {0};
     uint32_t netmask_int     = 0;
@@ -707,51 +706,91 @@ std::vector<std::string> perform_sn_discovery(const std::vector<std::string>& ip
             close(tmp_sock);
         }
     }
-    // Our own interface IP, for the self-scan special case below.
     uint32_t own_ip_int = 0;
     if (subnet_ok) memcpy(&own_ip_int, src_ip_bytes, 4);
 
-    int      ifindex6           = 0;
-    bool     have_v6_iface      = false;
-    struct in6_addr local_ip6_prefix {};
-    int      local_ip6_prefixlen = 0;
+    auto mac_is_zero = [](const uint8_t* m) {
+        for (int b = 0; b < 6; ++b) if (m[b]) return false;
+        return true;
+    };
 
-    if (!interface.empty()) {
-        ifindex6 = static_cast<int>(if_nametoindex(interface.c_str()));
-
-        struct ifaddrs* ifa_list = nullptr;
-        if (getifaddrs(&ifa_list) == 0) {
-            for (struct ifaddrs* ifa = ifa_list; ifa; ifa = ifa->ifa_next) {
-                if (!ifa->ifa_addr || ifa->ifa_addr->sa_family != AF_INET6) continue;
-                if (interface != ifa->ifa_name) continue;
-                auto* sa6 = reinterpret_cast<struct sockaddr_in6*>(ifa->ifa_addr);
-                local_ip6_prefix = sa6->sin6_addr;
-                have_v6_iface    = true;
-                if (ifa->ifa_netmask) {
-                    auto* mask6 = reinterpret_cast<struct sockaddr_in6*>(ifa->ifa_netmask);
-                    local_ip6_prefixlen = 0;
-                    for (int b = 0; b < 16; ++b) {
-                        uint8_t byte = mask6->sin6_addr.s6_addr[b];
-                        while (byte & 0x80) { local_ip6_prefixlen++; byte = static_cast<uint8_t>(byte << 1); }
-                    }
+    if (first_v6) {
+        if (interface.empty()) {
+            std::string r_if, d_gw;
+            bool r_onlink = false;
+            if (route_lookup(*first_v6, AF_INET6, r_if, r_onlink) && !r_if.empty()) {
+                interface = r_if;
+            } else {
+                uint8_t l6[16] = {0};
+                if (get_local_ip6(first_v6->c_str(), l6)) {
+                    struct in6_addr a6 {};
+                    memcpy(&a6, l6, 16);
+                    interface = autodetect_interface(a6);
                 }
-                if (!IN6_IS_ADDR_LINKLOCAL(&sa6->sin6_addr)) break;
+                if (interface.empty()) {
+                    std::string d_if;
+                    if (get_default_route(AF_INET6, d_if, d_gw) && !d_if.empty()) interface = d_if;
+                }
             }
-            freeifaddrs(ifa_list);
+        }
+        if (!interface.empty() && mac_is_zero(src_mac)) {
+            int tmp_sock6 = socket(AF_PACKET, SOCK_RAW, htons(ETH_P_ARP));
+            if (tmp_sock6 >= 0) {
+                get_interface_mac(tmp_sock6, interface.c_str(), src_mac);
+                close(tmp_sock6);
+            }
         }
     }
 
+    int      ifindex6      = 0;
+    bool     have_v6_iface = false;                 
+    std::vector<Ipv6AddrInfo> local_v6_addrs;       
+
+    if (!interface.empty()) {
+        ifindex6 = static_cast<int>(if_nametoindex(interface.c_str()));
+        if (ifindex6 > 0) {
+            local_v6_addrs = get_all_interface_ip6(interface);
+            have_v6_iface  = !local_v6_addrs.empty();
+        }
+    }
+    if (g_ndp_opts.router_solicit && ifindex6 > 0 && have_v6_iface) {
+        bool any_v6_target = false;
+        for (const auto& t : ips) {
+            struct in6_addr t6 {};
+            if (inet_pton(AF_INET6, t.c_str(), &t6) == 1) { any_v6_target = true; break; }
+        }
+        if (any_v6_target) {
+            std::vector<NdpRouter> ra_routers;
+            if (ndp_router_discover(interface.c_str(), g_ndp_opts, NDP_DEFAULT_LISTEN_MS, ra_routers)) {
+                ndp_note_ra_prefixes(ra_routers);
+                ndp_print_routers(ra_routers);
+            }
+        }
+    }
     auto is_on_link6 = [&](const struct in6_addr& target) -> bool {
-        if (!have_v6_iface || local_ip6_prefixlen <= 0) return false;
-        int full_bytes = local_ip6_prefixlen / 8;
-        int rem_bits   = local_ip6_prefixlen % 8;
-        if (full_bytes > 0 && memcmp(target.s6_addr, local_ip6_prefix.s6_addr, full_bytes) != 0) return false;
-        if (rem_bits == 0) return true;
-        uint8_t mask = static_cast<uint8_t>(0xFF << (8 - rem_bits));
-        return (target.s6_addr[full_bytes] & mask) == (local_ip6_prefix.s6_addr[full_bytes] & mask);
+        if (!have_v6_iface) return false;
+        if (IN6_IS_ADDR_MULTICAST(&target) || IN6_IS_ADDR_UNSPECIFIED(&target) || IN6_IS_ADDR_LOOPBACK(&target))
+            return false;
+        if (IN6_IS_ADDR_LINKLOCAL(&target)) return true;
+        for (const auto& a : local_v6_addrs) {
+            if (a.scope == Ipv6Scope::LinkLocal || a.prefix_len == 0 || a.prefix_len > 128) continue;
+            const int full_bytes = a.prefix_len / 8;
+            const int rem_bits   = a.prefix_len % 8;
+            if (full_bytes > 0 && memcmp(target.s6_addr, a.addr, static_cast<size_t>(full_bytes)) != 0) continue;
+            if (rem_bits == 0) return true;
+            const uint8_t mask = static_cast<uint8_t>(0xFF << (8 - rem_bits));
+            if ((target.s6_addr[full_bytes] & mask) == (a.addr[full_bytes] & mask)) return true;
+        }
+        if (ndp_prefix_is_onlink(target)) return true;   
+        return false;
+    };
+    auto is_own_v6 = [&](const struct in6_addr& target) -> bool {
+        for (const auto& a : local_v6_addrs)
+            if (memcmp(target.s6_addr, a.addr, 16) == 0) return true;
+        return false;
     };
 
-    struct HostSlot { std::string ip; bool alive=false; std::string mac; double dur_s=0.0; double cpu_s=0.0; uint32_t ip_int=0; bool icmp_only_no_mac=false; bool is_self_host=false; IcmpHostState icmp_state=IcmpHostState::NoResponse; };
+    struct HostSlot { std::string ip; bool alive=false; std::string mac; double dur_s=0.0; double cpu_s=0.0; uint32_t ip_int=0; bool icmp_only_no_mac=false; bool is_self_host=false; IcmpHostState icmp_state=IcmpHostState::NoResponse; bool is_router6=false; bool mac_conflict=false; std::string alt_mac; };
     std::vector<HostSlot> slots(ips.size());
     for (size_t i = 0; i < ips.size(); ++i) slots[i].ip = ips[i];
 
@@ -776,12 +815,14 @@ std::vector<std::string> perform_sn_discovery(const std::vector<std::string>& ip
         if (inet_pton(AF_INET, ips[i].c_str(), ip_bytes) <= 0) {
             struct in6_addr a6 {};
             if (::inet_pton(AF_INET6, ips[i].c_str(), &a6) == 1) {
-                if (ifindex6 > 0 && is_on_link6(a6)) {
+                if (is_own_v6(a6)) {
+                    slots[i].alive        = true;
+                    slots[i].is_self_host = true;
+                    if (!mac_is_zero(src_mac)) slots[i].mac = format_mac(src_mac);
+                } else if (ifindex6 > 0 && is_on_link6(a6)) {
                     ndp_ips.push_back(ips[i]);
                     ndp_indices.push_back(i);
                     is_lan_host6[i] = true;
-                    icmp6_ips.push_back(ips[i]);
-                    icmp6_indices.push_back(i);
                 } else {
                     icmp6_ips.push_back(ips[i]);
                     icmp6_indices.push_back(i);
@@ -845,14 +886,13 @@ std::vector<std::string> perform_sn_discovery(const std::vector<std::string>& ip
 
                     std::vector<double> arp_rtt_ms(this_batch_size, 0.0);
                     if (send_arp_request(arp_sock, &arp_ring, interface.c_str(), src_mac,
-                                          src_ip_bytes, batch_target_ptrs)) {
+                                          src_ip_bytes, batch_target_ptrs, disc_eth)) {
                         receive_arp_reply(arp_sock, &arp_ring, batch_target_ptrs, mac_ptrs,
-                                           EthArpOptions{}, /*initial_rtt_ms=*/100,
-                                           interface.c_str(), src_mac, src_ip_bytes,
-                                           /*max_retries=*/2,
-                                           /*min_round_timeout_ms=*/20,
-                                           /*max_round_timeout_ms=*/1000,
+                                           disc_eth,100,
+                                           interface.c_str(), src_mac, src_ip_bytes,2,20,1000,
                                            &arp_rtt_ms);
+                    } else {
+                        std::cerr << "[discovery] ARP request send failed; hosts in this batch will be reported down\n";
                     }
 
                     for (size_t j = 0; j < this_batch_size; ++j) {
@@ -878,12 +918,15 @@ std::vector<std::string> perform_sn_discovery(const std::vector<std::string>& ip
                 }
 
                 io_uring_queue_exit(&arp_ring);
+            } else {
+                std::cerr << "[discovery] io_uring ARP ring init failed; LAN hosts will be reported down\n";
             }
             close(arp_sock);
+        } else {
+            std::cerr << "[discovery] raw ARP socket creation failed; LAN hosts will be reported down\n";
         }
     }
 
-    // ---- ICMP pass for non-local targets, reusing your existing sweep ----
     if (!icmp_ips.empty()) {
         auto icmp_start = std::chrono::steady_clock::now();
         struct rusage ru_start{}; getrusage(RUSAGE_SELF, &ru_start);
@@ -906,8 +949,6 @@ std::vector<std::string> perform_sn_discovery(const std::vector<std::string>& ip
             slots[idx].dur_s = (results[k].rtt_s > 0.0) ? results[k].rtt_s : dur_s;
             slots[idx].cpu_s = cpu_s;
             if (!is_lan_host[idx]) {
-                // Off-subnet host: no ARP opinion was ever formed for it,
-                // ICMP is the only signal, decide right here.
                 slots[idx].alive = alive_icmp;
             }
         }
@@ -940,8 +981,6 @@ std::vector<std::string> perform_sn_discovery(const std::vector<std::string>& ip
                 size_t idx = syn_indices[j];
                 if (syn_results[j].alive) {
                     slots[idx].alive = true;
-                    // Same print columns as the ICMP pass — just roll this
-                    // pass's cost in, no new print type needed.
                     slots[idx].dur_s += syn_dur_s;
                     slots[idx].cpu_s += syn_cpu_s;
                 }
@@ -949,18 +988,76 @@ std::vector<std::string> perform_sn_discovery(const std::vector<std::string>& ip
         }
     }
 
-    // ---- NDP pass: on-link IPv6 targets, mirrors the ARP pass above ----
     struct rusage ru_v6_start{}; getrusage(RUSAGE_SELF, &ru_v6_start);
     if (!ndp_ips.empty() && ifindex6 > 0) {
-        auto ndp_results = ndp_neighbor_sweep(ndp_ips, src_mac, ifindex6, 1200);
+        NdpSweepConfig ncfg;
+        ncfg.ifindex            = ifindex6;
+        memcpy(ncfg.real_mac, src_mac, 6);
+        ncfg.apply_eth          = g_ndp_opts.eth;
+        ncfg.eth_opts           = g_ndp_opts.eth_opts;
+        ncfg.src_mode           = g_ndp_opts.eth ? g_ndp_opts.src_mode : NdpSrcMode::LinkLocal;
+        ncfg.src_addr           = g_ndp_opts.src_addr;
+        ncfg.rate_pps           = g_ndp_opts.effective_rate_pps();
+        ncfg.unicast_verify     = g_ndp_opts.unicast;
+        ncfg.timeout_ms         = 1200;
+        ncfg.retries            = 2;
+        ncfg.conflict_linger_ms = 100;
+        auto ndp_results = ndp_probe_sweep(ndp_ips, ncfg);
         for (size_t k = 0; k < ndp_results.size(); ++k) {
-            size_t idx = ndp_indices[k];
-            ndp_alive[idx] = (ndp_results[k].state == IcmpHostState::Alive);
-            if (ndp_alive[idx]) slots[idx].dur_s = ndp_results[k].rtt_s;
+            const size_t      idx = ndp_indices[k];
+            const IcmpResult& nr  = ndp_results[k];
+            ndp_alive[idx] = (nr.state == IcmpHostState::Alive);
+            if (!ndp_alive[idx]) continue;
+            slots[idx].dur_s      = nr.rtt_s;
+            slots[idx].is_router6 = nr.is_router;
+            if (nr.has_mac) slots[idx].mac = format_mac(nr.mac);
+            if (nr.mac_conflict) {
+                slots[idx].mac_conflict = true;
+                slots[idx].alt_mac      = format_mac(nr.alt_mac);
+            }
+        }
+        if (g_ndp_opts.pin) {
+            std::vector<NdpPinRequest> reqs;
+            for (const IcmpResult& nr : ndp_results) {
+                if (nr.state != IcmpHostState::Alive || !nr.has_mac || nr.mac_conflict) continue;
+                NdpPinRequest rq;
+                rq.ip6 = nr.ip;
+                memcpy(rq.mac, nr.mac, 6);
+                reqs.push_back(rq);
+            }
+            const size_t pinned = g_ndp_pins.pin_many(interface, reqs);
+            std::cerr << "[NDP] pinned " << pinned << " of " << reqs.size()
+                      << " neighbor entries (removed when Shiv exits)\n";
+            if (pinned > 0)
+                std::cerr << "[NDP] after a crash or kill -9 they stay: remove one with  ip -6 neigh del <addr> dev "
+                          << interface << "\n";
+        }
+        if (g_ndp_opts.fingerprint) {
+            std::vector<NdpFpTarget> fp;
+            for (const IcmpResult& nr : ndp_results) {
+                if (nr.state != IcmpHostState::Alive || !nr.has_mac || nr.mac_conflict) continue;
+                NdpFpTarget t;
+                t.ip = nr.ip;
+                memcpy(t.mac, nr.mac, 6);
+                fp.push_back(t);
+            }
+            if (!fp.empty()) ndp_print_fingerprints(ndp_fingerprint_hosts(interface.c_str(), fp, g_ndp_opts));
         }
     }
-
-    // ---- ICMPv6 pass: off-link IPv6 targets + LAN v6 hosts (second signal)
+    {
+        const bool quiet = g_ndp_opts.eth || g_ndp_opts.src_set || g_ndp_opts.rate_set;
+        size_t skipped = 0;
+        for (size_t k = 0; k < ndp_indices.size(); ++k) {
+            const size_t idx = ndp_indices[k];
+            if (ndp_alive[idx]) continue;
+            if (quiet) { ++skipped; continue; }
+            icmp6_ips.push_back(ips[idx]);
+            icmp6_indices.push_back(idx);
+        }
+        if (skipped)
+            std::cerr << "[NDP] " << skipped << " on-link IPv6 host(s) did not answer NS; ICMPv6 fallback skipped"
+                         " because --ndp-eth/--ndp-src/--ndp-rate is set\n";
+    }
     if (!icmp6_ips.empty()) {
         auto icmp6_results = icmp6_ping_sweep(icmp6_ips, 1200);
         for (size_t k = 0; k < icmp6_results.size(); ++k) {
@@ -984,8 +1081,6 @@ std::vector<std::string> perform_sn_discovery(const std::vector<std::string>& ip
                       (ru_v6_end.ru_stime.tv_usec - ru_v6_start.ru_stime.tv_usec) / 1e6;
     for (size_t idx : ndp_indices)   if (slots[idx].alive) slots[idx].cpu_s = v6_cpu_s;
     for (size_t idx : icmp6_indices) if (slots[idx].alive) slots[idx].cpu_s = v6_cpu_s;
-
-    // ---- reconcile on-link v6 hosts: alive if EITHER NDP or ICMPv6 said so
     for (size_t k = 0; k < ndp_indices.size(); ++k) {
         size_t idx = ndp_indices[k];
         slots[idx].alive = ndp_alive[idx] || icmp6_alive[idx];
@@ -1013,7 +1108,6 @@ std::vector<std::string> perform_sn_discovery(const std::vector<std::string>& ip
         }
     }
 
-    // ---- one extra ARP resend, only for the ARP-missed/ICMP-alive set ----
     if (!recheck_ptrs.empty()) {
         int arp_sock2 = socket(AF_PACKET, SOCK_RAW, htons(ETH_P_ARP));
         if (arp_sock2 >= 0) {
@@ -1031,21 +1125,16 @@ std::vector<std::string> perform_sn_discovery(const std::vector<std::string>& ip
                 }
 
                 if (send_arp_request(arp_sock2, &arp_ring2, interface.c_str(), src_mac,
-                                      src_ip_bytes, recheck_ptrs)) {
+                                      src_ip_bytes, recheck_ptrs, disc_eth)) {
                     receive_arp_reply(arp_sock2, &arp_ring2, recheck_ptrs, mac_ptrs2,
-                                       EthArpOptions{}, /*initial_rtt_ms=*/100,
-                                       interface.c_str(), src_mac, src_ip_bytes,
-                                       /*max_retries=*/1,
-                                       /*min_round_timeout_ms=*/20,
-                                       /*max_round_timeout_ms=*/1000);
+                                       disc_eth,100,
+                                       interface.c_str(), src_mac, src_ip_bytes,1,20,1000);
                 }
 
                 for (size_t j = 0; j < recheck_slot_idx.size(); ++j) {
                     size_t idx = recheck_slot_idx[j];
                     uint8_t* m = mac_ptrs2[j];
                     bool resolved = (m[0]|m[1]|m[2]|m[3]|m[4]|m[5]) != 0;
-                    // ICMP already proved this host is up; ARP only
-                    // decides whether we also get a MAC out of it.
                     slots[idx].alive = true;
                     if (resolved) {
                         slots[idx].mac = format_mac(m);
@@ -1055,6 +1144,12 @@ std::vector<std::string> perform_sn_discovery(const std::vector<std::string>& ip
                 }
 
                 io_uring_queue_exit(&arp_ring2);
+            } else {
+                std::cerr << "[discovery] io_uring ARP recheck ring init failed; keeping ICMP result\n";
+                for (size_t idx : recheck_slot_idx) {
+                    slots[idx].alive = true;
+                    slots[idx].icmp_only_no_mac = true;
+                }
             }
             close(arp_sock2);
         } else {
@@ -1097,7 +1192,7 @@ std::vector<std::string> perform_sn_discovery(const std::vector<std::string>& ip
         }
     };
     std::vector<std::string> down_host_lines;
-    std::map<std::string, std::pair<size_t, bool>> down_reason_counts; // reason -> {count, definitive}
+    std::map<std::string, std::pair<size_t, bool>> down_reason_counts;
     size_t external_down_count = 0;
 
     for (size_t i = 0; i < slots.size(); ++i) {
@@ -1117,6 +1212,19 @@ std::vector<std::string> perform_sn_discovery(const std::vector<std::string>& ip
                           << "alive (confirmed via ICMP)"
                           << color::reset << "\n";
             }
+            if (s.is_router6) {
+                std::cout << std::left << std::setw(15) << "Note" << ": "
+                          << color::yellow
+                          << "IPv6 router (Router flag set in Neighbor Advertisement)"
+                          << color::reset << "\n";
+            }
+            if (s.mac_conflict) {
+                std::cout << std::left << std::setw(15) << "Warning" << ": "
+                          << color::red
+                          << "more than one MAC answered for this address: " << s.mac << " (" << get_mac_vendor(s.mac)
+                          << ") and " << s.alt_mac << " (" << get_mac_vendor(s.alt_mac) << ") - duplicate address or NDP spoofing"
+                          << color::reset << "\n";
+            }
             if (s.icmp_state == IcmpHostState::NetAdminProhibited ||
                 s.icmp_state == IcmpHostState::HostAdminProhibited ||
                 s.icmp_state == IcmpHostState::CommAdminProhibited) {
@@ -1129,7 +1237,11 @@ std::vector<std::string> perform_sn_discovery(const std::vector<std::string>& ip
             print_output(PrintOutputType::CPU_TIME,    "", 0, "", "", "", 0,0,0,0,0,0, "", "", s.cpu_s, "", false, false);
             std::cout << color::green << std::string(73, '_') << color::reset << "\n";
             alive_ips.push_back(s.ip);
-            if (!s.mac.empty()) mac_cache_out[s.ip_int] = s.mac;
+            if (!s.mac.empty() && s.ip_int != 0) mac_cache_out[s.ip_int] = s.mac;
+            if (mac_cache6_out && s.ip_int == 0 && !s.is_self_host && !s.mac_conflict && !s.mac.empty()) {
+                const std::string key6 = ndp_canonical_ip6(s.ip);
+                if (!key6.empty()) (*mac_cache6_out)[key6] = s.mac;
+            }
         } else {
             down_hosts_out++;
             bool is_external = !is_lan_host[i] && !is_lan_host6[i];
@@ -1157,7 +1269,7 @@ std::vector<std::string> perform_sn_discovery(const std::vector<std::string>& ip
 
     constexpr size_t kDownDetailThreshold = 20;
     if (external_down_count > kDownDetailThreshold) {
-        std::cout << "\n";   // gap above "Hosts"
+        std::cout << "\n";
         std::cout << "Hosts       : " << slots.size() << "\n";
         std::cout << "Status      : ";
         bool first = true;
@@ -1176,7 +1288,7 @@ std::vector<std::string> perform_sn_discovery(const std::vector<std::string>& ip
         }
     }
 
-    std::cout << "\n";   // gap above "Shiv: ... scanned in ..."
+    std::cout << "\n";
     std::cout << "Shiv: " << slots.size() << " IP addresses (" << color::green
               << alive_ips.size() << color::reset << " hosts up) scanned in "
               << std::fixed << std::setprecision(2) << total_dur_s << "s\n";
@@ -1257,7 +1369,6 @@ void expand_cidr(const std::string& cidr, std::vector<std::string>& ips) {
     const uint32_t network = ip & mask;
     const uint32_t broadcast = network | ~mask;
 
-    // /31,/32 include all addresses. Others exclude network+broadcast.
     const uint32_t start = (prefix >= 31) ? network : (network + 1u);
     const uint32_t end   = (prefix >= 31) ? broadcast : (broadcast - 1u);
 
@@ -1268,8 +1379,6 @@ void expand_cidr(const std::string& cidr, std::vector<std::string>& ips) {
         std::cerr << "CIDR range too large (" << count << " IPs): " << input << "\n";
         return;
     }
-
-    ips.reserve(ips.size() + static_cast<size_t>(count));
 
     char buf[INET_ADDRSTRLEN];
     for (uint32_t cur = start;; ++cur) {
@@ -1295,13 +1404,27 @@ struct DnsHeader {
 };
 #pragma pack(pop)
 
-// Encodes "www.example.com" as length-prefixed labels: 3www7example3com0
+static bool dns_name_is_valid(const std::string& host) {
+    if (host.empty() || host.size() > 253) return false;
+    std::string_view h(host);
+    if (h.back() == '.') h.remove_suffix(1);
+    if (h.empty()) return false;
+    size_t start = 0;
+    for (;;) {
+        const size_t dot = h.find('.', start);
+        const size_t len = (dot == std::string_view::npos ? h.size() : dot) - start;
+        if (len == 0 || len > 63) return false;
+        if (dot == std::string_view::npos) return true;
+        start = dot + 1;
+    }
+}
+
 void dns_encode_name(const std::string& host, std::vector<uint8_t>& out) {
     size_t start = 0;
     while (start < host.size()) {
         size_t dot = host.find('.', start);
         size_t len = (dot == std::string::npos) ? host.size() - start : dot - start;
-        if (len > 63) len = 63; // guard against malformed input, not a valid label but keeps us safe
+        if (len > 63) len = 63;
         out.push_back(static_cast<uint8_t>(len));
         for (size_t i = 0; i < len; ++i) out.push_back(static_cast<uint8_t>(host[start + i]));
         if (dot == std::string::npos) break;
@@ -1310,19 +1433,19 @@ void dns_encode_name(const std::string& host, std::vector<uint8_t>& out) {
     out.push_back(0);
 }
 
-// Builds a single-question query packet. qtype: 1 = A, 28 = AAAA.
 std::vector<uint8_t> dns_build_query(uint16_t txn_id, const std::string& host, uint16_t qtype) {
+    if (!dns_name_is_valid(host)) return {};
     std::vector<uint8_t> pkt;
     pkt.reserve(host.size() + 32);
     DnsHeader hdr{};
     hdr.id      = htons(txn_id);
-    hdr.flags   = htons(0x0100); // standard query, recursion desired
+    hdr.flags   = htons(0x0100);
     hdr.qdcount = htons(1);
     const uint8_t* hp = reinterpret_cast<const uint8_t*>(&hdr);
     pkt.insert(pkt.end(), hp, hp + sizeof(hdr));
     dns_encode_name(host, pkt);
     uint16_t qtype_n  = htons(qtype);
-    uint16_t qclass_n = htons(1); // IN
+    uint16_t qclass_n = htons(1);
     const uint8_t* qtp = reinterpret_cast<const uint8_t*>(&qtype_n);
     const uint8_t* qcp = reinterpret_cast<const uint8_t*>(&qclass_n);
     pkt.insert(pkt.end(), qtp, qtp + 2);
@@ -1334,13 +1457,12 @@ size_t dns_skip_name(const uint8_t* buf, size_t len, size_t pos) {
     while (pos < len) {
         uint8_t b = buf[pos];
         if (b == 0) return pos + 1;
-        if ((b & 0xC0) == 0xC0) return pos + 2; // compression pointer: 2 bytes total
+        if ((b & 0xC0) == 0xC0) return pos + 2;
         pos += 1 + b;
     }
     return pos;
 }
 
-// Scans the answer section for the first record of `want_type` (1=A, 28=AAAA).
 bool dns_parse_answer(const uint8_t* buf, size_t len, uint16_t want_type, std::string& resolved_ip) {
     if (len < sizeof(DnsHeader)) return false;
     DnsHeader hdr{};
@@ -1352,7 +1474,7 @@ bool dns_parse_answer(const uint8_t* buf, size_t len, uint16_t want_type, std::s
     size_t pos = sizeof(DnsHeader);
     for (uint16_t i = 0; i < qdcount; ++i) {
         pos = dns_skip_name(buf, len, pos);
-        pos += 4; // qtype + qclass
+        pos += 4;
         if (pos > len) return false;
     }
 
@@ -1362,7 +1484,7 @@ bool dns_parse_answer(const uint8_t* buf, size_t len, uint16_t want_type, std::s
         uint16_t rtype, rclass, rdlen;
         memcpy(&rtype,  buf + pos, 2); rtype  = ntohs(rtype);  pos += 2;
         memcpy(&rclass, buf + pos, 2); rclass = ntohs(rclass); pos += 2;
-        pos += 4; // TTL, unused
+        pos += 4;
         memcpy(&rdlen,  buf + pos, 2); rdlen  = ntohs(rdlen);  pos += 2;
         if (pos + rdlen > len) return false;
 
@@ -1431,7 +1553,7 @@ size_t dns_decode_name(const uint8_t* buf, size_t len, size_t pos, std::string& 
             size_t target = static_cast<size_t>((b & 0x3F) << 8) | buf[pos + 1];
             if (!jumped) { original_pos = pos + 2; jumped = true; }
             pos = target;
-            if (++hops > 128) return original_pos; // guard against pointer loops
+            if (++hops > 128) return original_pos;
             continue;
         }
         size_t label_len = b;
@@ -1493,11 +1615,11 @@ bool dns_parse_ptr_answer(const uint8_t* buf, size_t len, std::string& out_domai
         uint16_t rtype, rclass, rdlen;
         memcpy(&rtype,  buf + pos, 2); rtype  = ntohs(rtype);  pos += 2;
         memcpy(&rclass, buf + pos, 2); rclass = ntohs(rclass); pos += 2;
-        pos += 4; // TTL
+        pos += 4;
         memcpy(&rdlen,  buf + pos, 2); rdlen  = ntohs(rdlen);  pos += 2;
         if (pos + rdlen > len) return false;
 
-        if (rtype == 12 && rclass == 1) { // PTR, IN
+        if (rtype == 12 && rclass == 1) {
             std::string name;
             dns_decode_name(buf, len, pos, name);
             if (!name.empty()) { out_domain = name; return true; }
@@ -1507,31 +1629,50 @@ bool dns_parse_ptr_answer(const uint8_t* buf, size_t len, std::string& out_domai
     return false;
 }
 
+uint16_t dns_random_id() {
+    try {
+        static thread_local std::random_device rd;
+        return static_cast<uint16_t>(rd());
+    } catch (const std::exception&) {
+        static thread_local std::mt19937 fallback(static_cast<std::mt19937::result_type>(
+            std::chrono::steady_clock::now().time_since_epoch().count()));
+        return static_cast<uint16_t>(fallback());
+    }
+}
+bool dns_reply_is_ours(const uint8_t* buf, size_t len, uint16_t expected_id) {
+    if (len < sizeof(DnsHeader)) return false;
+    DnsHeader hdr{};
+    memcpy(&hdr, buf, sizeof(hdr));
+    if (ntohs(hdr.id) != expected_id)     return false;
+    if (!(ntohs(hdr.flags) & 0x8000))     return false;  
+    if (ntohs(hdr.qdcount) != 1)          return false;
+    return true;
 }
 
+}
 
 bool resolve_via_custom_dns(const std::string& host, std::string& resolved_ip,
                              const std::vector<std::string>& servers) {
     if (servers.empty()) return false;
 
     for (int attempt = 1; attempt <= 2; ++attempt) {
-        uint16_t txn_id = static_cast<uint16_t>(
-            (getpid() * 2654435761u) ^ (attempt * 7919u) ^ static_cast<uint32_t>(time(nullptr)));
+        uint16_t txn_id = dns_random_id();
         auto pkt_a    = dns_build_query(txn_id,     host, 1);
         auto pkt_aaaa = dns_build_query(static_cast<uint16_t>(txn_id + 1), host, 28);
+        if (pkt_a.empty() || pkt_aaaa.empty()) return false;
 
-        struct Sock { int fd; uint16_t want_type; };
+        struct Sock { int fd; uint16_t want_type; uint16_t id; };
         std::vector<Sock> socks;
         socks.reserve(servers.size() * 2);
 
         for (const auto& srv : servers) {
             int fam = get_ip_version(srv.c_str());
-            if (fam != 4 && fam != 6) continue; // already validated at parse time, but stay defensive
+            if (fam != 4 && fam != 6) continue;
 
             for (uint16_t qtype : {static_cast<uint16_t>(1), static_cast<uint16_t>(28)}) {
                 int fd = socket(fam == 4 ? AF_INET : AF_INET6, SOCK_DGRAM | SOCK_NONBLOCK, 0);
                 if (fd < 0) continue;
-
+                if (fd >= FD_SETSIZE) { close(fd); continue; }
                 sockaddr_storage ss{};
                 socklen_t slen;
                 if (fam == 4) {
@@ -1549,12 +1690,12 @@ bool resolve_via_custom_dns(const std::string& host, std::string& resolved_ip,
                 }
 
                 const auto& pkt = (qtype == 1) ? pkt_a : pkt_aaaa;
-                if (sendto(fd, pkt.data(), pkt.size(), 0,
-                           reinterpret_cast<sockaddr*>(&ss), slen) < 0) {
-                    close(fd);
-                    continue;
-                }
-                socks.push_back({fd, qtype});
+		if (connect(fd, reinterpret_cast<sockaddr*>(&ss), slen) < 0 ||
+		    send(fd, pkt.data(), pkt.size(), 0) < 0) {
+		    close(fd);
+		    continue;
+		}
+                socks.push_back({fd, qtype, static_cast<uint16_t>(qtype == 1 ? txn_id : txn_id + 1)});
             }
         }
 
@@ -1578,22 +1719,30 @@ bool resolve_via_custom_dns(const std::string& host, std::string& resolved_ip,
             timeval tv{ static_cast<time_t>(us / 1000000), static_cast<suseconds_t>(us % 1000000) };
 
             int rv = select(maxfd + 1, &rfds, nullptr, nullptr, &tv);
-            if (rv <= 0) break; // timeout or error — nothing more will arrive
+            if (rv <= 0) break;
 
             for (auto it = socks.begin(); it != socks.end();) {
                 if (FD_ISSET(it->fd, &rfds)) {
                     ssize_t n = recv(it->fd, buf, sizeof(buf), 0);
-                    if (n > 0) {
-                        std::string ip_out;
-                        if (dns_parse_answer(buf, static_cast<size_t>(n), it->want_type, ip_out)) {
-                            if (it->want_type == 1 && !got_a)        { a_result = ip_out;    got_a = true; }
-                            else if (it->want_type == 28 && !got_aaaa) { aaaa_result = ip_out; got_aaaa = true; }
-                        }
-                        if (it->want_type == 1)  dns_parse_answer_all(buf, static_cast<size_t>(n), 1,  all_a);
-                        else                     dns_parse_answer_all(buf, static_cast<size_t>(n), 28, all_aaaa);
-                    }
-                    close(it->fd);
-                    it = socks.erase(it);
+		    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
+		        ++it;
+		        continue;
+		    }
+		    if (n > 0 && !dns_reply_is_ours(buf, static_cast<size_t>(n), it->id)) {
+		        ++it;
+		        continue;
+		    }
+		    if (n > 0 && (buf[3] & 0x0F) == 0) {
+		        std::string ip_out;
+		        if (dns_parse_answer(buf, static_cast<size_t>(n), it->want_type, ip_out)) {
+			    if (it->want_type == 1 && !got_a)        { a_result = ip_out;    got_a = true; }
+			    else if (it->want_type == 28 && !got_aaaa) { aaaa_result = ip_out; got_aaaa = true; }
+		        }
+		        if (it->want_type == 1)  dns_parse_answer_all(buf, static_cast<size_t>(n), 1,  all_a);
+		        else                     dns_parse_answer_all(buf, static_cast<size_t>(n), 28, all_aaaa);
+		    }
+		    close(it->fd);
+		    it = socks.erase(it);
                 } else {
                     ++it;
                 }
@@ -1603,10 +1752,10 @@ bool resolve_via_custom_dns(const std::string& host, std::string& resolved_ip,
 
         if (got_a || got_aaaa) {
             if (g_target_ip_pref == 4 && !got_a) {
-                return false;   // -4: IPv4-only, and no A record — do not fall back to v6
+                return false;
             }
             if (g_target_ip_pref == 6 && !got_aaaa) {
-                return false;   // -6: IPv6-only, and no AAAA record — do not fall back to v4
+                return false;
             }
             resolved_ip = (g_target_ip_pref == 6) ? aaaa_result : a_result;
             for (const auto& other : all_a)    if (other != resolved_ip) g_not_scanned_map[resolved_ip].push_back(other);
@@ -1619,35 +1768,67 @@ bool resolve_via_custom_dns(const std::string& host, std::string& resolved_ip,
 
 namespace {
 
-bool dot_send_query(SSL* ssl, const std::vector<uint8_t>& query) {
-    uint16_t len_n = htons(static_cast<uint16_t>(query.size()));
-    if (SSL_write(ssl, &len_n, 2) != 2) return false;
-    size_t sent = 0;
-    while (sent < query.size()) {
-        int n = SSL_write(ssl, query.data() + sent, static_cast<int>(query.size() - sent));
-        if (n <= 0) return false;
-        sent += static_cast<size_t>(n);
+thread_local std::chrono::steady_clock::time_point t_dot_deadline;
+
+bool dot_expired() {
+    return std::chrono::steady_clock::now() >= t_dot_deadline;
+}
+
+bool dot_wait_fd(int fd, short events) {
+    for (;;) {
+        const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+            t_dot_deadline - std::chrono::steady_clock::now()).count();
+        if (left <= 0) return false;
+        struct pollfd pfd{ fd, events, 0 };
+        const int rc = poll(&pfd, 1, static_cast<int>(left));
+        if (rc > 0) return true;
+        if (rc == 0 || errno != EINTR) return false;
+    }
+}
+
+bool dot_wait_ssl(SSL* ssl, int ret) {
+    const int err = SSL_get_error(ssl, ret);
+    if (err == SSL_ERROR_WANT_READ)  return dot_wait_fd(SSL_get_fd(ssl), POLLIN);
+    if (err == SSL_ERROR_WANT_WRITE) return dot_wait_fd(SSL_get_fd(ssl), POLLOUT);
+    return false;
+}
+
+bool dot_write_all(SSL* ssl, const uint8_t* p, size_t n) {
+    size_t done = 0;
+    while (done < n) {
+        if (dot_expired()) return false;
+        ERR_clear_error();
+        const int r = SSL_write(ssl, p + done, static_cast<int>(n - done));
+        if (r > 0) { done += static_cast<size_t>(r); continue; }
+        if (!dot_wait_ssl(ssl, r)) return false;
     }
     return true;
 }
 
-bool dot_recv_message(SSL* ssl, std::vector<uint8_t>& out) {
-    uint8_t len_buf[2];
-    size_t got = 0;
-    while (got < 2) {
-        int n = SSL_read(ssl, len_buf + got, static_cast<int>(2 - got));
-        if (n <= 0) return false;
-        got += static_cast<size_t>(n);
-    }
-    uint16_t msg_len = static_cast<uint16_t>((len_buf[0] << 8) | len_buf[1]);
-    out.resize(msg_len);
-    got = 0;
-    while (got < msg_len) {
-        int n = SSL_read(ssl, out.data() + got, static_cast<int>(msg_len - got));
-        if (n <= 0) return false;
-        got += static_cast<size_t>(n);
+bool dot_read_all(SSL* ssl, uint8_t* p, size_t n) {
+    size_t done = 0;
+    while (done < n) {
+        if (dot_expired()) return false;
+        ERR_clear_error();
+        const int r = SSL_read(ssl, p + done, static_cast<int>(n - done));
+        if (r > 0) { done += static_cast<size_t>(r); continue; }
+        if (!dot_wait_ssl(ssl, r)) return false;
     }
     return true;
+}
+
+bool dot_send_query(SSL* ssl, const std::vector<uint8_t>& query) {
+    uint16_t len_n = htons(static_cast<uint16_t>(query.size()));
+    if (!dot_write_all(ssl, reinterpret_cast<const uint8_t*>(&len_n), 2)) return false;
+    return dot_write_all(ssl, query.data(), query.size());
+}
+
+bool dot_recv_message(SSL* ssl, std::vector<uint8_t>& out) {
+    uint8_t len_buf[2];
+    if (!dot_read_all(ssl, len_buf, 2)) return false;
+    uint16_t msg_len = static_cast<uint16_t>((len_buf[0] << 8) | len_buf[1]);
+    out.resize(msg_len);
+    return dot_read_all(ssl, out.data(), msg_len);
 }
 
 struct DotConn { SSL* ssl = nullptr; SSL_CTX* ctx = nullptr; int fd = -1; };
@@ -1656,12 +1837,14 @@ DotConn dot_connect(const std::string& server, int timeout_ms) {
     DotConn conn;
     int fam = get_ip_version(server.c_str());
     if (fam != 4 && fam != 6) return conn;
+    t_dot_deadline = std::chrono::steady_clock::now() +
+                     std::chrono::milliseconds(2 * timeout_ms);
 
     int fd = socket(fam == 4 ? AF_INET : AF_INET6, SOCK_STREAM, 0);
     if (fd < 0) return conn;
 
     int flags = fcntl(fd, F_GETFL, 0);
-    fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+    if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) { close(fd); return conn; }
 
     sockaddr_storage ss{};
     socklen_t slen;
@@ -1682,15 +1865,11 @@ DotConn dot_connect(const std::string& server, int timeout_ms) {
     int rc = connect(fd, reinterpret_cast<sockaddr*>(&ss), slen);
     if (rc < 0 && errno != EINPROGRESS) { close(fd); return conn; }
     if (rc < 0) {
-        fd_set wfds; FD_ZERO(&wfds); FD_SET(fd, &wfds);
-        timeval tv{ timeout_ms / 1000, (timeout_ms % 1000) * 1000 };
-        rc = select(fd + 1, nullptr, &wfds, nullptr, &tv);
-        if (rc <= 0) { close(fd); return conn; }
+        if (!dot_wait_fd(fd, POLLOUT)) { close(fd); return conn; }
         int so_err = 0; socklen_t so_len = sizeof(so_err);
         getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &so_len);
         if (so_err != 0) { close(fd); return conn; }
     }
-    fcntl(fd, F_SETFL, flags);
 
     SSL_CTX* ctx = SSL_CTX_new(TLS_client_method());
     if (!ctx) { close(fd); return conn; }
@@ -1704,7 +1883,14 @@ DotConn dot_connect(const std::string& server, int timeout_ms) {
     SSL_set1_host(ssl, server.c_str());
     SSL_set_tlsext_host_name(ssl, server.c_str());
 
-    if (SSL_connect(ssl) != 1 || SSL_get_verify_result(ssl) != X509_V_OK) {
+    bool handshake_ok = false;
+    while (!dot_expired()) {
+        ERR_clear_error();
+        const int r = SSL_connect(ssl);
+        if (r == 1) { handshake_ok = true; break; }
+        if (!dot_wait_ssl(ssl, r)) break;
+    }
+    if (!handshake_ok || SSL_get_verify_result(ssl) != X509_V_OK) {
         SSL_free(ssl); SSL_CTX_free(ctx); close(fd);
         return conn;
     }
@@ -1718,7 +1904,6 @@ void dot_close(DotConn& conn) {
     if (conn.fd >= 0) { close(conn.fd); conn.fd = -1; }
 }
 
-// Forward (A/AAAA) query over DoT.
 bool dot_query_server(const std::string& server, const std::string& host,
                        uint16_t qtype, std::string& resolved_ip, int timeout_ms) {
     DotConn conn = dot_connect(server, timeout_ms);
@@ -1727,6 +1912,7 @@ bool dot_query_server(const std::string& server, const std::string& host,
     auto query = dns_build_query(
         static_cast<uint16_t>((getpid() * 2654435761u) ^ static_cast<uint32_t>(time(nullptr))),
         host, qtype);
+    if (query.empty()) { dot_close(conn); return false; }
     if (dot_send_query(conn.ssl, query)) {
         std::vector<uint8_t> resp;
         if (dot_recv_message(conn.ssl, resp))
@@ -1745,6 +1931,7 @@ bool dot_query_server_all(const std::string& server, const std::string& host,
     auto query = dns_build_query(
         static_cast<uint16_t>((getpid() * 2654435761u) ^ static_cast<uint32_t>(time(nullptr))),
         host, qtype);
+    if (query.empty()) { dot_close(conn); return false; }
     if (dot_send_query(conn.ssl, query)) {
         std::vector<uint8_t> resp;
         if (dot_recv_message(conn.ssl, resp)) {
@@ -1756,7 +1943,6 @@ bool dot_query_server_all(const std::string& server, const std::string& host,
     return ok;
 }
 
-// Reverse (PTR) query over DoT.
 bool dot_ptr_query_server(const std::string& server, const std::string& qname,
                            std::string& out_domain, int timeout_ms) {
     DotConn conn = dot_connect(server, timeout_ms);
@@ -1764,7 +1950,8 @@ bool dot_ptr_query_server(const std::string& server, const std::string& qname,
     bool ok = false;
     auto query = dns_build_query(
         static_cast<uint16_t>((getpid() * 2654435761u) ^ static_cast<uint32_t>(time(nullptr))),
-        qname, 12); // PTR
+        qname, 12);
+    if (query.empty()) { dot_close(conn); return false; }
     if (dot_send_query(conn.ssl, query)) {
         std::vector<uint8_t> resp;
         if (dot_recv_message(conn.ssl, resp))
@@ -1784,17 +1971,26 @@ bool resolve_via_custom_dns_tls(const std::string& host, std::string& resolved_i
         std::vector<std::string> all_a, all_aaaa;
         bool got_a    = dot_query_server_all(srv, host, 1,  all_a,    2000);
         bool got_aaaa = dot_query_server_all(srv, host, 28, all_aaaa, 2000);
-        if (!got_a && !got_aaaa) continue; // this server gave nothing; try the next one
+        if (!got_a && !got_aaaa) continue;
 
         if (g_target_ip_pref == 4 && !got_a) {
-            continue;   // -4: no A record from this server — don't fall back to v6, try next server
+            continue;
         }
         if (g_target_ip_pref == 6 && !got_aaaa) {
-            continue;   // -6: no AAAA record from this server — don't fall back to v4, try next server
+            continue;
         }
-        resolved_ip = (g_target_ip_pref == 6) ? all_aaaa.front() : all_a.front();
-        for (const auto& other : all_a)    if (other != resolved_ip) g_not_scanned_map[resolved_ip].push_back(other);
-        for (const auto& other : all_aaaa) if (other != resolved_ip) g_not_scanned_map[resolved_ip].push_back(other);
+        const bool use_v6 = (g_target_ip_pref == 6) ||
+                            (g_target_ip_pref == 0 && all_a.empty());
+        resolved_ip = use_v6 ? all_aaaa.front() : all_a.front();
+
+        std::vector<std::string> extras;
+        for (const auto& other : all_a)    if (other != resolved_ip) extras.push_back(other);
+        for (const auto& other : all_aaaa) if (other != resolved_ip) extras.push_back(other);
+        if (!extras.empty()) {
+            std::lock_guard<std::mutex> lk(g_not_scanned_mutex);
+            auto& dst = g_not_scanned_map[resolved_ip];
+            dst.insert(dst.end(), extras.begin(), extras.end());
+        }
         return true;
     }
     return false;
@@ -1818,9 +2014,8 @@ bool resolve_ptr_via_custom_dns(const std::string& ip, std::string& out_domain,
     if (qname.empty()) return false;
 
     for (int attempt = 1; attempt <= 2; ++attempt) {
-        uint16_t txn_id = static_cast<uint16_t>(
-            (getpid() * 2654435761u) ^ (attempt * 7919u) ^ static_cast<uint32_t>(time(nullptr)));
-        auto pkt = dns_build_query(txn_id, qname, 12); // PTR
+        const uint16_t txn_id = dns_random_id();
+        auto pkt = dns_build_query(txn_id, qname, 12);
 
         struct Sock { int fd; };
         std::vector<Sock> socks;
@@ -1831,6 +2026,7 @@ bool resolve_ptr_via_custom_dns(const std::string& ip, std::string& out_domain,
             if (fam != 4 && fam != 6) continue;
             int fd = socket(fam == 4 ? AF_INET : AF_INET6, SOCK_DGRAM | SOCK_NONBLOCK, 0);
             if (fd < 0) continue;
+            if (fd >= FD_SETSIZE) { close(fd); continue; }
 
             sockaddr_storage ss{};
             socklen_t slen;
@@ -1847,8 +2043,8 @@ bool resolve_ptr_via_custom_dns(const std::string& ip, std::string& out_domain,
                 inet_pton(AF_INET6, srv.c_str(), &sa->sin6_addr);
                 slen = sizeof(*sa);
             }
-            if (sendto(fd, pkt.data(), pkt.size(), 0,
-                       reinterpret_cast<sockaddr*>(&ss), slen) < 0) { close(fd); continue; }
+            if (connect(fd, reinterpret_cast<sockaddr*>(&ss), slen) < 0 ||
+                send(fd, pkt.data(), pkt.size(), 0) < 0) { close(fd); continue; }
             socks.push_back({fd});
         }
         if (socks.empty()) continue;
@@ -1874,7 +2070,10 @@ bool resolve_ptr_via_custom_dns(const std::string& ip, std::string& out_domain,
             for (auto it = socks.begin(); it != socks.end();) {
                 if (FD_ISSET(it->fd, &rfds)) {
                     ssize_t n = recv(it->fd, buf, sizeof(buf), 0);
-                    if (n > 0 && dns_parse_ptr_answer(buf, static_cast<size_t>(n), out_domain)) got = true;
+		    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) { ++it; continue; }
+		    if (n > 0 && !dns_reply_is_ours(buf, static_cast<size_t>(n), txn_id)) { ++it; continue; }
+		    if (n > 0 && (buf[3] & 0x0F) == 0 &&
+		        dns_parse_ptr_answer(buf, static_cast<size_t>(n), out_domain)) got = true;
                     close(it->fd);
                     it = socks.erase(it);
                     if (got) break;
@@ -1889,36 +2088,10 @@ bool resolve_ptr_via_custom_dns(const std::string& ip, std::string& out_domain,
     return false;
 }
 
-// Returns the plain-UDP --dns-servers list, or empty if only
-// --dns-servers-tls (DoT) was configured, or empty if nothing was set.
-// dns_query_batch() speaks plain UDP only, so an empty return here with
-// custom_dns_configured()==true means "DoT-only, can't be batched" and
-// callers should fall back to a thread pool over the single-target TLS path.
 std::vector<std::string> get_configured_plain_dns_servers() {
     return g_dns_servers;
 }
 
-// Vectorized forward resolution (hostname -> IP). Resolves the whole
-// `domains` batch concurrently instead of one blocking call per name:
-//
-//   - Literal IP strings pass straight through, no DNS involved.
-//   - DoT-only (--dns-servers-tls): raw UDP can't pipeline TLS, so this
-//     falls back to a bounded thread pool over the existing single-target
-//     resolve_via_custom_dns_tls(), capped at 64 concurrent handshakes.
-//   - Plain --dns-servers, or (when nothing is configured) the system
-//     resolvers read from /etc/resolv.conf: both speak ordinary UDP, so
-//     the whole batch is fired through dns_query_batch() — the same
-//     vectorized engine dns_enum.cpp uses for subdomain brute force —
-//     two jobs per host (A + AAAA), `concurrency` in flight at once.
-//     A short retry pass re-issues anything that never got a definitive
-//     answer, since some UDP loss is normal at this volume.
-//
-// out_ip: hostname -> chosen address (honors g_target_ip_pref).
-// out_all_ips: hostname -> every address the response(s) contained (used
-//   to populate g_not_scanned_map exactly as the old single-target
-//   function did).
-// out_unresolved: hostnames that could not be resolved at all.
-// Returns true iff at least one hostname resolved.
 bool resolve_domain_to_ip_batch(const std::vector<std::string>& domains,
                                  std::unordered_map<std::string, std::string>& out_ip,
                                  std::unordered_map<std::string, std::vector<std::string>>& out_all_ips,
@@ -1931,14 +2104,14 @@ bool resolve_domain_to_ip_batch(const std::vector<std::string>& domains,
     out_unresolved.clear();
     if (domains.empty()) return false;
 
-    // 1) Validate, de-dupe, and let literal IPs pass straight through.
     std::vector<std::string> to_query;
     to_query.reserve(domains.size());
     std::unordered_set<std::string> seen;
     for (const auto& d : domains) {
         std::string host = d;
         trim_in_place(host);
-        if (host.empty() || host.size() > 253 || has_bad_control_char(host)) {
+        if (host.empty() || host.size() > 253 || has_bad_control_char(host)
+            || !dns_name_is_valid(host)) {
             out_unresolved.push_back(d);
             continue;
         }
@@ -1949,8 +2122,6 @@ bool resolve_domain_to_ip_batch(const std::vector<std::string>& domains,
     }
     if (to_query.empty()) return !out_ip.empty();
 
-    // 2) DoT-only custom servers -- bounded thread pool over the existing
-    //    single-target TLS resolver (see comment above).
     if (!g_dns_tls_servers.empty()) {
         const int pool_size = std::max(1, std::min(concurrency, 64));
         std::mutex out_mutex;
@@ -1969,14 +2140,16 @@ bool resolve_domain_to_ip_batch(const std::vector<std::string>& domains,
         };
         std::vector<std::thread> pool;
         pool.reserve(pool_size);
-        for (int i = 0; i < pool_size; ++i) pool.emplace_back(worker);
+        try {
+            for (int i = 0; i < pool_size; ++i) pool.emplace_back(worker);
+        } catch (const std::exception& e) {
+            std::cerr << "DoT resolver: thread creation failed (" << e.what()
+                      << "), continuing with " << pool.size() << " thread(s)\n";
+        }
+        if (pool.empty()) worker();
         for (auto& t : pool) t.join();
         return !out_ip.empty();
     }
-
-    // 3) Plain custom servers, or the system resolver -- the real
-    //    vectorized path. Both speak ordinary UDP, so route the whole
-    //    batch through dns_query_batch(), two jobs per host (A + AAAA).
     std::vector<std::string> servers = !g_dns_servers.empty() ? g_dns_servers : get_system_resolvers();
     if (servers.empty()) {
         std::cerr << "resolve_domain_to_ip_batch: no DNS servers available "
@@ -1989,7 +2162,7 @@ bool resolve_domain_to_ip_batch(const std::vector<std::string>& domains,
     std::unordered_set<std::string> answered_hosts;
 
     auto run_pass = [&](std::vector<AsyncDnsJob>& job_list) {
-        auto results = dns_query_batch(job_list, servers, timeout_ms, concurrency, /*use_edns0=*/true);
+        auto results = dns_query_batch(job_list, servers, timeout_ms, concurrency,true);
         for (auto& r : results) {
             if (r.answered) answered_hosts.insert(r.tag);
             for (auto& rec : r.records) {
@@ -2006,10 +2179,6 @@ bool resolve_domain_to_ip_batch(const std::vector<std::string>& domains,
         jobs.push_back({host, DnsRRType::AAAA, host});
     }
     run_pass(jobs);
-
-    // Retry pass: re-issue only for hosts that never got a definitive
-    // answer at all (packet loss is expected at hundreds of in-flight
-    // UDP queries) -- a host that got a real NXDOMAIN is not retried.
     for (int attempt = 1; attempt < retries; ++attempt) {
         std::vector<AsyncDnsJob> leftover;
         leftover.reserve(to_query.size() * 2);
@@ -2021,9 +2190,6 @@ bool resolve_domain_to_ip_batch(const std::vector<std::string>& domains,
         if (leftover.empty()) break;
         run_pass(leftover);
     }
-
-    // 4) Apply g_target_ip_pref and populate outputs, exactly matching
-    //    the old single-target function's selection rules.
     for (auto& host : to_query) {
         auto& all4 = v4[host];
         auto& all6 = v6[host];
@@ -2051,23 +2217,14 @@ bool resolve_domain_to_ip_batch(const std::vector<std::string>& domains,
 
     return !out_ip.empty();
 }
-
-// Single-target convenience wrapper — kept for every existing call site
-// (the target-token parser above, etc.) that only has one hostname in
-// hand. Internally just runs the vectorized engine with a batch of 1, so
-// selection/caching semantics stay identical to calling the batch entry
-// point directly. For resolving many hostnames at once, call
-// resolve_domain_to_ip_batch() directly instead of looping this — looping
-// this still serializes one DNS round trip per call.
 bool resolve_domain_to_ip(const std::string& domain, std::string& resolved_ip) {
     resolved_ip.clear();
     std::unordered_map<std::string, std::string> out_ip;
     std::unordered_map<std::string, std::vector<std::string>> out_all_ips;
     std::vector<std::string> unresolved;
-    resolve_domain_to_ip_batch({domain}, out_ip, out_all_ips, unresolved,
-                                /*timeout_ms=*/2000, /*retries=*/2, /*concurrency=*/2);
+    resolve_domain_to_ip_batch({domain}, out_ip, out_all_ips, unresolved,2000,2,2);
     if (out_ip.empty()) return false;
-    resolved_ip = out_ip.begin()->second; // batch of 1 -- only one possible entry
+    resolved_ip = out_ip.begin()->second; 
     return true;
 }
 
@@ -2106,7 +2263,21 @@ bool read_ips_from_file(const std::string& filename,
     tokens.reserve(4096);
     std::string line;
     size_t bytes_read = 0;
-    while (std::getline(file, line)) {
+    for (;;) {
+        line.clear();
+        int ch = 0;
+        bool saw_char = false;
+        while ((ch = file.get()) != std::char_traits<char>::eof() && ch != '\n') {
+            saw_char = true;
+            if (line.size() >= MAX_INPUT_TOKEN_LEN) {
+                std::cerr << "Error: line " << (tokens.size() + 1) << " of '" << filename
+                          << "' exceeds the " << MAX_INPUT_TOKEN_LEN << "-byte token limit.\n";
+                return false;
+            }
+            line.push_back(static_cast<char>(ch));
+        }
+        if (!saw_char && ch == std::char_traits<char>::eof()) break;
+
         bytes_read += line.size() + 1;
         if (bytes_read > MAX_IL_FILE_BYTES) {
             std::cerr << "Error: '" << filename << "' exceeds the "
@@ -2142,23 +2313,55 @@ bool process_ip_string(const std::string& ip_str,
     return parse_targets(tokens, ips, ctx);
 }
 
-static std::string strip_ansi_codes(const std::string& input) {
-    std::string result;
-    result.reserve(input.size());
-
-    for (size_t i = 0; i < input.size(); ++i) {
-        if (input[i] == '\033' && i + 1 < input.size() && input[i + 1] == '[') {
-            size_t j = i + 2;
-            while (j < input.size() && input[j] != 'm') {
-                ++j;
+static std::string strip_ansi_codes(const std::string& in) {
+    std::string out;
+    out.reserve(in.size());
+    const size_t n = in.size();
+    for (size_t i = 0; i < n; ++i) {
+        const unsigned char c = static_cast<unsigned char>(in[i]);
+        if (c == 0x1B) {
+            if (i + 1 >= n) break;
+            const unsigned char k = static_cast<unsigned char>(in[i + 1]);
+            if (k == '[') {
+                size_t j = i + 2;
+                while (j < n && static_cast<unsigned char>(in[j]) >= 0x20 &&
+                                static_cast<unsigned char>(in[j]) <= 0x3F) ++j;
+                i = (j < n) ? j : n;
+            } else if (k == ']' || k == 'P' || k == 'X' || k == '^' || k == '_') {
+                size_t j = i + 2;
+                while (j < n) {
+                    if (in[j] == '\a') break;
+                    if (in[j] == 0x1B && j + 1 < n && in[j + 1] == '\\') { ++j; break; }
+                    ++j;
+                }
+                i = j;
+            } else {
+                ++i;
             }
-            i = j;
-        } else {
-            result += input[i];
+            continue;
         }
+        if (c == '\n' || c == '\t') out += static_cast<char>(c);
+        else if (c < 0x20 || c == 0x7F) continue;
+        else out += static_cast<char>(c);
     }
+    return out;
+}
 
-    return result;
+static bool write_output_file_secure(const std::string& path, const std::string& data) {
+    int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0) return false;
+    struct stat st{};
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) { ::close(fd); return false; }
+    if (ftruncate(fd, 0) != 0) { ::close(fd); return false; }
+    const char* p = data.data();
+    size_t left = data.size();
+    while (left > 0) {
+        ssize_t w = ::write(fd, p, left);
+        if (w < 0) { if (errno == EINTR) continue; ::close(fd); return false; }
+        p += w;
+        left -= static_cast<size_t>(w);
+    }
+    return ::close(fd) == 0;
 }
 
 void save_scan_results(const std::vector<RecPross>& results, const std::string& output_file,
@@ -2167,13 +2370,7 @@ void save_scan_results(const std::vector<RecPross>& results, const std::string& 
         return;
     }
 
-    std::ofstream out_file(output_file);
-
-    if (!out_file.is_open()) {
-        std::cerr << "Failed to create output file: " << output_file << "\n";
-        return;
-    }
-
+    std::ostringstream out_file; 
     RecPross combined_result{};
     for (const auto& result : results) {
         combined_result.closed_ports += result.closed_ports;
@@ -2187,6 +2384,11 @@ void save_scan_results(const std::vector<RecPross>& results, const std::string& 
             result.filtered_ports.begin(),
             result.filtered_ports.end()
         );
+        combined_result.open_filtered_ports.insert(
+            combined_result.open_filtered_ports.end(),
+            result.open_filtered_ports.begin(),
+            result.open_filtered_ports.end()
+        );
 
         if (!result.mac_address.empty()) {
             combined_result.mac_address = result.mac_address;
@@ -2195,9 +2397,8 @@ void save_scan_results(const std::vector<RecPross>& results, const std::string& 
 
     std::sort(combined_result.open_ports.begin(), combined_result.open_ports.end());
     std::sort(combined_result.filtered_ports.begin(), combined_result.filtered_ports.end());
-
-    const auto& service_map = read_services_from_file("/usr/share/nmap/nmap-services");
-
+    std::sort(combined_result.open_filtered_ports.begin(), combined_result.open_filtered_ports.end());
+    const auto& service_map = read_services_from_file("/usr/share/shiv/iana_services.txt", g_udp_mode.load(std::memory_order_relaxed));
     const std::string safe_mac = combined_result.mac_address;
     const std::string safe_vendor = combined_result.mac_address.empty()
         ? ""
@@ -2215,27 +2416,36 @@ void save_scan_results(const std::vector<RecPross>& results, const std::string& 
         out_file << "Open Ports:\n";
         for (uint16_t port : combined_result.open_ports) {
             std::string service = service_map.count(port) ? service_map.at(port) : "unknown";
-            out_file << port << "/tcp (" << service << ")\n";
+            out_file << port << l4_suffix() << " (" << service << ")\n";
         }
 
         out_file << "\nFiltered Ports:\n";
         for (uint16_t port : combined_result.filtered_ports) {
             std::string service = service_map.count(port) ? service_map.at(port) : "unknown";
-            out_file << port << "/tcp (" << service << ")\n";
+            out_file << port << l4_suffix() << " (" << service << ")\n";
         }
 
         out_file << "\nClosed Ports: " << combined_result.closed_ports << "\n";
+        if (!combined_result.open_filtered_ports.empty()) {
+            out_file << "\nconfused Ports:\n";
+            for (uint16_t port : combined_result.open_filtered_ports) {
+                std::string service = service_map.count(port) ? service_map.at(port) : "unknown";
+                out_file << port << l4_suffix() << " (" << service << ")\n";
+            }
+        }
     }
 
-    out_file.close();
+    if (!write_output_file_secure(output_file, out_file.str())) {
+        std::cerr << "Failed to write output file: " << output_file
+                  << " (" << strerror(errno) << ")\n";
+        return;
+    }
     std::cout << "Scan results saved to: " << output_file << "\n";
 }
-
 
 void emergency_cleanup();
 extern std::atomic<bool> terminate_flag;
 static std::atomic_flag terminate_flag_signal = ATOMIC_FLAG_INIT;
-
 
 #define SIGNAL_WRITE(fd, msg, len) \
     do { ssize_t _wr = write((fd), (msg), (len)); (void)_wr; } while(0)
@@ -2249,6 +2459,7 @@ void signal_handler(int sig) {
     static const char msg_def[]  = "\n❌ Unknown error occurred\n";
 
     switch (sig) {
+        case SIGHUP:
         case SIGINT:
         case SIGTERM:
             SIGNAL_WRITE(STDERR_FILENO, msg_int, sizeof(msg_int) - 1);
@@ -2266,18 +2477,21 @@ void signal_handler(int sig) {
         case SIGABRT:
             SIGNAL_WRITE(STDERR_FILENO, msg_abrt, sizeof(msg_abrt) - 1);
             crash_signal.store(sig, std::memory_order_relaxed);
+            restore_terminal_echo();
             _exit(134);
             break;
 
         case SIGFPE:
             SIGNAL_WRITE(STDERR_FILENO, msg_fpe, sizeof(msg_fpe) - 1);
             crash_signal.store(sig, std::memory_order_relaxed);
+            restore_terminal_echo();
             _exit(136);
             break;
 
         case SIGILL:
             SIGNAL_WRITE(STDERR_FILENO, msg_ill, sizeof(msg_ill) - 1);
             crash_signal.store(sig, std::memory_order_relaxed);
+            restore_terminal_echo();
             _exit(132);
             break;
 
@@ -2287,11 +2501,11 @@ void signal_handler(int sig) {
         default:
             SIGNAL_WRITE(STDERR_FILENO, msg_def, sizeof(msg_def) - 1);
             crash_signal.store(sig, std::memory_order_relaxed);
+            restore_terminal_echo();
             _exit(1);
             break;
     }
 }
-
 
 void track_raw_socket(int fd) {
     if (fd < 0) return;
@@ -2334,18 +2548,20 @@ void emergency_cleanup() {
         global_worker_threads.clear();
     }
  
-    for (int s : sockets_to_close) {
-        if (s >= 0) {                          
-            int flags = fcntl(s, F_GETFL, 0);
-            if (flags != -1) fcntl(s, F_SETFL, flags | O_NONBLOCK);
-            shutdown(s, SHUT_RDWR);
-            if (close(s) == -1)
-                std::cerr << "Failed to close socket " << s << ": "
-                          << strerror(errno) << "\n";
-            else if (was_interrupted)
-                std::cerr << "Closed raw socket: " << s << "\n";
+    for (std::thread* t : threads_to_join) {
+        if (!t) continue;
+        try {
+            if (t->joinable()) {
+                std::cerr << "Joining worker thread...\n";
+                t->join();
+            }
+        } catch (const std::exception& e) {
+            std::cerr << "Error joining worker thread: " << e.what() << "\n";
+            if (t->joinable()) t->detach();
         }
+        delete t;
     }
+
     for (io_uring* ring : rings_to_exit) {
         if (!ring) continue;
         try {
@@ -2360,40 +2576,250 @@ void emergency_cleanup() {
         }
     }
 
-for (std::thread* t : threads_to_join) {
-    if (!t) continue;
-    try {
-        if (t->joinable()) {
-            std::cerr << "Joining worker thread (timeout: 2s)...\n";
-            auto deadline = std::chrono::steady_clock::now()
-                            + std::chrono::seconds(2);
-            bool joined = false;
-            while (!joined && std::chrono::steady_clock::now() < deadline) {
-                int rc = pthread_tryjoin_np(t->native_handle(), nullptr);
-                if (rc == 0) { joined = true; break; }
-                std::this_thread::sleep_for(std::chrono::milliseconds(5));
-            }
-
-            if (joined) {
-                t->detach();
-                std::cerr << "Worker thread joined successfully\n";
-            } else {
-                t->detach();
-                std::cerr << "Worker thread did not finish within 2s — detached\n";
-            }
-        } else {
-            std::cerr << "Thread not joinable, skipping\n";
+    for (int s : sockets_to_close) {
+        if (s >= 0) {
+            int flags = fcntl(s, F_GETFL, 0);
+            if (flags != -1) fcntl(s, F_SETFL, flags | O_NONBLOCK);
+            shutdown(s, SHUT_RDWR);
+            if (close(s) == -1)
+                std::cerr << "Failed to close socket " << s << ": "
+                          << strerror(errno) << "\n";
+            else if (was_interrupted)
+                std::cerr << "Closed raw socket: " << s << "\n";
         }
-        delete t;
-    } catch (const std::exception& e) {
-        std::cerr << "Error cleaning up thread: " << e.what() << "\n";
-        delete t;
     }
-}
  
     if (was_interrupted) std::cerr << "Emergency cleanup completed\n";
 }
  
+namespace {
+
+const char* icmp_reason_title(IcmpFilterReason r) {
+    switch (r) {
+        case IcmpFilterReason::NetAdminProhibited:  return "Net-admin-prohibited";
+        case IcmpFilterReason::HostAdminProhibited: return "Host-admin-prohibited";
+        case IcmpFilterReason::CommAdminProhibited: return "Comm-admin-prohibited";
+        case IcmpFilterReason::NetUnreachable:      return "Network-unreachable";
+        case IcmpFilterReason::HostUnreachable:     return "Host-unreachable";
+        case IcmpFilterReason::PortUnreachable:     return "Port-unreachable";
+        case IcmpFilterReason::AddrUnreachable:     return "Address-unreachable";
+        case IcmpFilterReason::TosNetUnreachable:   return "Network-unreachable-for-TOS";
+        case IcmpFilterReason::TosHostUnreachable:  return "Host-unreachable-for-TOS";
+        case IcmpFilterReason::PrecedenceCutoff:    return "Precedence-cutoff";
+        case IcmpFilterReason::BeyondScope:         return "Beyond-scope-of-source-address";
+        default:                                    return nullptr;
+    }
+}
+
+const char* icmp_reason_hint(IcmpFilterReason r) {
+    switch (r) {
+        case IcmpFilterReason::NetAdminProhibited:  return "ACL/router policy blocks subnet";
+        case IcmpFilterReason::HostAdminProhibited: return "host firewall/ACL denies this IP";
+        case IcmpFilterReason::CommAdminProhibited: return "iptables REJECT / firewall policy";
+        case IcmpFilterReason::NetUnreachable:      return "router has no route to subnet";
+        case IcmpFilterReason::HostUnreachable:     return "router cannot reach host";
+        case IcmpFilterReason::PortUnreachable:     return "firewall REJECT / NAT / router answering for the port";
+        case IcmpFilterReason::AddrUnreachable:     return "no route or neighbour discovery failed";
+        case IcmpFilterReason::TosNetUnreachable:   return "no route for this type of service";
+        case IcmpFilterReason::TosHostUnreachable:  return "host not reachable for this type of service";
+        case IcmpFilterReason::PrecedenceCutoff:    return "traffic precedence below the network minimum";
+        case IcmpFilterReason::BeyondScope:         return "destination not reachable from the source address scope";
+        default:                                    return "";
+    }
+}
+
+std::string icmp_peer_label(const IcmpPeer& peer, const std::string& target_ip) {
+    if (!peer.valid()) return "unknown sender";
+    std::string s = peer.str();
+    if (s == target_ip) s += " (target)";
+    return s;
+}
+
+struct OptionEffects {
+    struct Eff { std::string name, why; };
+    std::vector<Eff> invalid;
+    std::vector<Eff> often;
+    std::vector<std::string> valid;
+    bool any() const { return !invalid.empty() || !often.empty() || !valid.empty(); }
+};
+
+static std::string join_opts(const std::vector<std::string>& v) {
+    std::string s;
+    for (size_t i = 0; i < v.size(); ++i) { if (i) s += ", "; s += v[i]; }
+    return s;
+}
+
+OptionEffects collect_option_effects(const TcpBuildOptions& o, bool is_udp,
+                                     uint8_t ttl, uint16_t ip_flags,
+                                     bool frag_ooo, bool frag_ovl, bool frag_zof) {
+    OptionEffects fx;
+    const auto& v6 = o.ipv6_ext_opts;
+    auto inv = [&](std::string n, const char* w) { fx.invalid.push_back({std::move(n), w}); };
+    auto oft = [&](std::string n, const char* w) { fx.often.push_back({std::move(n), w}); };
+
+    if (o.use_badsum)         inv("--badsum", "bad checksum, target ignores it");
+    if (o.use_partial_badsum) inv("--prsum " + o.partial_badsum_type, "bad checksum, target ignores it");
+    if (v6.use_dest_opts && v6.dest_kind == DestOptKind::MALFORMED) inv("--dest malformed", "broken header, target ignores it");
+    if (v6.use_ah  && v6.ah_mode  == AhMode::BADLEN)     inv("--ah badlen", "broken header, target ignores it");
+    if (v6.use_esp && v6.esp_mode == EspMode::MALFORMED) inv("--esp bad",   "broken header, target ignores it");
+    if (v6.stop_mode != StopMode::NONE)                  inv("--stop", "payload is hidden, nothing to answer");
+
+    if (frag_ovl) {
+        std::string n = "--frag lap";
+        if (frag_ooo) n += " ofo";
+        if (frag_zof) n += " zof";
+        oft(n, "overlapping fragments, target usually discards them");
+    }
+    if (v6.use_ah  && v6.ah_mode  != AhMode::BADLEN)     oft("--ah",  "no IPsec session on target, usually dropped");
+    if (v6.use_esp && v6.esp_mode != EspMode::MALFORMED) oft("--esp", "no IPsec session on target, usually dropped");
+    if (v6.use_route_hdr) oft("--route", "routing header, usually dropped");
+    if (v6.use_hop_opts && (v6.hop_kind == HopOptKind::JUMBO ||
+        (v6.hop_kind == HopOptKind::UNKNOWN && (v6.hop_unknown_type & 0xC0))))
+        oft("--hop", "option usually rejected");
+    if (v6.use_dest_opts && (v6.dest_kind == DestOptKind::HOME ||
+        (v6.dest_kind == DestOptKind::UNKNOWN && (v6.dest_unknown_type & 0xC0))))
+        oft("--dest", "option usually rejected");
+    if (v6.chain_mode == ChainMode::UNKNOWN) oft("--chain unknown", "unknown next header, usually dropped");
+    if (ip_flags != 0x4000) {
+        if (ip_flags & 0x8000) oft("--ip-flags", "reserved bit set, usually dropped");
+        else fx.valid.push_back("--ip-flags");
+    }
+
+    if ((o.use_fragmentation || o.mtu_size > 0) && !frag_ovl) {
+        std::string f = o.mtu_size > 0 ? "--mtu " + std::to_string(o.mtu_size) : "-f/--frag";
+        if (frag_ooo) f += " ofo";
+        if (frag_zof) f += " zof";
+        fx.valid.push_back(f);
+    }
+    if (ttl != 64)               fx.valid.push_back("--ttl " + std::to_string(ttl));
+    if (o.use_ip_tos)            fx.valid.push_back("--ip-tos");
+    if (o.packet_length_config.enabled) fx.valid.push_back("--packet-length");
+    if (o.use_ip_security)       fx.valid.push_back("--ip-security");
+    if (o.use_ip_router_alert)   fx.valid.push_back("IP router-alert");
+    if (!is_udp) {
+        if (o.use_tcp_ao)        fx.valid.push_back("--tcp-ao");
+        if (o.use_tcp_mptcp)     fx.valid.push_back("MPTCP");
+        if (o.use_tfo_cookie)    fx.valid.push_back("--inj-tfo-cookie");
+    }
+    if (v6.use_flow_label)       fx.valid.push_back("--flow");
+    if (v6.use_hop_opts && !(v6.hop_kind == HopOptKind::JUMBO ||
+        (v6.hop_kind == HopOptKind::UNKNOWN && (v6.hop_unknown_type & 0xC0))))
+        fx.valid.push_back("--hop");
+    if (v6.use_dest_opts && v6.dest_kind != DestOptKind::MALFORMED && v6.dest_kind != DestOptKind::HOME &&
+        !(v6.dest_kind == DestOptKind::UNKNOWN && (v6.dest_unknown_type & 0xC0)))
+        fx.valid.push_back("--dest");
+    if (v6.chain_mode != ChainMode::NONE && v6.chain_mode != ChainMode::UNKNOWN)
+        fx.valid.push_back("--chain");
+    return fx;
+}
+
+std::string apply_option_effects(std::string base, const OptionEffects& fx) {
+    std::string causes;
+    for (const auto* v : {&fx.invalid, &fx.often})
+        for (const auto& e : *v) {
+            if (causes.find(e.why) != std::string::npos) continue;   
+            if (!causes.empty()) causes += "; ";
+            causes += e.why;                                        
+        }
+
+    if (!causes.empty()) {
+        if (base.find("silently dropped") != std::string::npos)
+            base = "Packet silently dropped";
+        else {
+            const size_t p = base.find(" by a firewall");
+            if (p != std::string::npos) base.erase(p);
+        }
+        base += " | " + causes;
+    }
+    if (!fx.valid.empty())
+        base += " | also used: " + join_opts(fx.valid) + " (rescan without to compare)";
+    return base;
+}
+
+std::string build_layer3_report(const RecPross& result, const std::string& target_ip, ScanType scan_type,const OptionEffects& fx) {
+    using FilteredKey = std::tuple<int, int, int, std::string>;
+    constexpr size_t kMaxReasonGroups = 6;
+
+    std::string out;
+    const std::unordered_set<uint16_t> admin_filtered(result.filtered_ports.begin(),
+                                                      result.filtered_ports.end());
+
+    std::map<FilteredKey, std::vector<uint16_t>> filtered_groups;
+    for (uint16_t fport : result.filtered_ports) {
+        const auto rit = result.icmp_filter_reasons.find(fport);
+        if (rit == result.icmp_filter_reasons.end()) continue;
+        const auto& info = rit->second;
+        if (!icmp_reason_title(info.reason)) continue;
+        filtered_groups[FilteredKey{static_cast<int>(info.reason),
+                                    static_cast<int>(info.icmp_type),
+                                    static_cast<int>(info.icmp_code),
+                                    std::string()}].push_back(fport);
+    }
+    std::vector<std::pair<FilteredKey, std::vector<uint16_t>>> ordered(filtered_groups.begin(),
+                                                                       filtered_groups.end());
+    std::stable_sort(ordered.begin(), ordered.end(),
+                     [](const auto& a, const auto& b) { return a.second.size() > b.second.size(); });
+    for (size_t i = 0; i < ordered.size() && i < kMaxReasonGroups; ++i) {
+        const auto& key = ordered[i].first;
+        const IcmpFilterReason reason = static_cast<IcmpFilterReason>(std::get<0>(key));
+        out += std::string("Reason         : ") + icmp_reason_title(reason) +
+               " (" + color::red + icmp_reason_hint(reason) + color::reset + ")" +
+               " ICMP type " + std::to_string(std::get<1>(key)) +
+               " code " + std::to_string(std::get<2>(key)) + "\n";
+    }
+    if (ordered.size() > kMaxReasonGroups) {
+        out += "Reason         : +" + std::to_string(ordered.size() - kMaxReasonGroups) +
+               " more ICMP reason group(s)\n";
+    }
+
+    std::set<std::pair<int, std::string>> seen_warnings;
+    for (const auto& [wr, wmsg, wpeer] : result.icmp_warnings) {
+        if (!seen_warnings.insert({static_cast<int>(wr), wpeer.str()}).second) continue;
+        out += "Warning        : " + color::yellow + wmsg + color::reset;
+        if (wpeer.valid()) out += " (from " + icmp_peer_label(wpeer, target_ip) + ")";
+        out += "\n";
+    }
+    if (result.icmp_warnings_dropped > 0) {
+        out += "Warning        : " + color::yellow + std::to_string(result.icmp_warnings_dropped) +
+               " further ICMP warning(s) suppressed" + color::reset + "\n";
+    }
+
+    if (scan_type == ScanType::UDP) {
+        std::map<std::tuple<int, int, std::string>, size_t> closed_by_reason;
+        for (const auto& [cport, info] : result.icmp_filter_reasons) {
+            if (info.reason != IcmpFilterReason::PortUnreachable) continue;
+            if (admin_filtered.count(cport)) continue;
+            ++closed_by_reason[std::make_tuple(static_cast<int>(info.icmp_type),
+                                               static_cast<int>(info.icmp_code),
+                                               icmp_peer_label(info.replier, target_ip))];
+        }
+        if (!result.open_filtered_ports.empty() && !result.udp_all_silent &&
+            !result.udp_open_filtered_reason.empty()) {
+            out += "confused       : " + std::to_string(result.open_filtered_ports.size()) +
+                   " port(s) | " + apply_option_effects(result.udp_open_filtered_reason, fx) + "\n";
+        }
+        if (result.udp_all_silent && !result.udp_host_conclusion.empty()) {
+            out += "Conclusion     : " + color::yellow +
+                   apply_option_effects(result.udp_host_conclusion, fx) + color::reset + "\n";
+        }
+    }
+    if (scan_type != ScanType::UDP && fx.any()) {
+        size_t silent = 0;
+        for (uint16_t fp : result.filtered_ports) {
+            const auto it = result.icmp_filter_reasons.find(fp);
+            if (it != result.icmp_filter_reasons.end() && icmp_reason_title(it->second.reason)) continue;
+            ++silent;   
+        }
+        if (silent > 0) {
+            out += "Conclusion     : " + color::yellow +
+                   apply_option_effects(std::to_string(silent) + " port(s) got no response", fx) +
+                   color::reset + "\n";
+        }
+    }
+    return out;
+}
+
+}   
 
 void thread_worker(const std::vector<std::string>& thread_ips,
                    const std::vector<std::string>& thread_hostnames,
@@ -2404,7 +2830,7 @@ void thread_worker(const std::vector<std::string>& thread_ips,
                    uint8_t custom_ttl,uint8_t custom_dscp, uint16_t custom_ip_flags, IpIdMode ip_id_mode, uint16_t fixed_ip_id, 
                    const TcpBuildOptions& opts,
                    int user_rcvbuf_size, const std::string& source_ip, size_t send_uring_depth, size_t rcv_uring_depth,
-                   uint16_t base_source_port, uint16_t retry_source_port, bool debug_packet, bool debug_rtt,bool debug_wsn,bool debug_ttl,bool debug_demux,bool debug_strack,bool debug_send,bool frag_out_of_order,bool frag_overlap, uint16_t frag_overlap_bytes,bool frag_zof,const SportRangeConfig& sport_range_cfg,const GsportConfig& gsport_cfg,int initial_rtt_ms,int port_timeout_min_ms, int
+                   uint16_t base_source_port, bool debug_packet, bool debug_rtt,bool debug_wsn,bool debug_ttl,bool debug_demux,bool debug_strack,bool debug_send,bool frag_out_of_order,bool frag_overlap, uint16_t frag_overlap_bytes,bool frag_zof,const SportRangeConfig& sport_range_cfg,const GsportConfig& gsport_cfg,int initial_rtt_ms,int port_timeout_min_ms, int
                    port_timeout_max_ms,RateConfig rate_config,JitterConfig jitter_config,BatchDelayConfig batch_delay_config,
                    BandwidthConfig bandwidth_config, bool is_threaded,
                    GlobalRecvCtx* g_recv, GlobalSendCtx* g_send, const std::string& user_interface,
@@ -2412,7 +2838,6 @@ void thread_worker(const std::vector<std::string>& thread_ips,
                    bool enable_version_detection, AllProbes* vprobes,
                    const VersionDetectOptions& sv_opts) {
                    
-    
     const uint8_t&     window_scale            = opts.window_scale;
     const bool&        use_tfo_cookie          = opts.use_tfo_cookie;
     const bool&        tfo_cookie_as_hex       = opts.tfo_cookie_as_hex;
@@ -2421,8 +2846,16 @@ void thread_worker(const std::vector<std::string>& thread_ips,
     const uint64_t&    tfo_cookie_num          = opts.tfo_cookie_num;
     const size_t&      tfo_cookie_length       = opts.tfo_cookie_length;
 
-    std::random_device rd;
-    thread_local std::mt19937 rng(rd() + std::hash<std::thread::id>{}(std::this_thread::get_id()));
+    uint64_t seed_mix = 0;
+    try {
+        std::random_device rd;
+        seed_mix = rd();
+    } catch (const std::exception&) {
+        seed_mix = static_cast<uint64_t>(
+            std::chrono::steady_clock::now().time_since_epoch().count());
+    }
+    thread_local std::mt19937 rng(static_cast<std::mt19937::result_type>(
+        seed_mix + std::hash<std::thread::id>{}(std::this_thread::get_id())));
     std::uniform_int_distribution<uint16_t> port_dist(1, 65535); 
     if (!g_recv || !g_recv->valid) {
         std::cerr << "[thread_worker] g_recv not initialised — aborting\n";
@@ -2432,9 +2865,57 @@ void thread_worker(const std::vector<std::string>& thread_ips,
         std::cerr << "[thread_worker] g_send not initialised — aborting\n";
         return;
     }
+    static std::atomic<size_t> g_precheck_active_workers{0};
+    struct PrecheckWorkerGuard {
+        PrecheckWorkerGuard()  { g_precheck_active_workers.fetch_add(1, std::memory_order_relaxed); }
+        ~PrecheckWorkerGuard() { g_precheck_active_workers.fetch_sub(1, std::memory_order_relaxed); }
+    } precheck_worker_guard;
+
+    const int precheck_policy = g_precheck_policy.load(std::memory_order_relaxed);
+    if (!ports.empty() && precheck_policy != static_cast<int>(PrecheckPolicy::OFF)) {
+        PrecheckInput pc_in;
+        pc_in.ports              = ports.size();
+        pc_in.targets            = thread_ips.size();
+        pc_in.batch_size         = main_batch_size;
+        pc_in.pool_buffers       = pool.capacity();
+        pc_in.send_ring_entries  = g_send->ring.sq.ring_entries;
+        pc_in.concurrent_senders = std::max<size_t>(1, g_precheck_active_workers.load(std::memory_order_relaxed));
+        pc_in.user_rcvbuf_size   = user_rcvbuf_size;
+        pc_in.scan_type          = scan_type;
+        pc_in.opts               = opts;
+        pc_in.has_v4             = false;
+        pc_in.has_v6             = false;
+        for (const auto& pc_ip : thread_ips) {
+            if (get_ip_version(pc_ip.c_str()) == 6) pc_in.has_v6 = true;
+            else                                    pc_in.has_v4 = true;
+        }
+        if (!pc_in.has_v4 && !pc_in.has_v6) pc_in.has_v4 = true;
+        pc_in.auto_fix = (precheck_policy == static_cast<int>(PrecheckPolicy::AUTO_FIX));
+
+        const PrecheckReport pc_rep = run_scan_precheck(pc_in);
+        {
+            static std::mutex pc_print_mutex;
+            static uint64_t   pc_last_sig = 0;
+            const uint64_t pc_sig = (static_cast<uint64_t>(pc_rep.worst) << 56)
+                                  ^ (static_cast<uint64_t>(pc_rep.effective_batch_size) * 1000003ULL)
+                                  ^ (static_cast<uint64_t>(pc_rep.effective_pool_buffers) * 7919ULL)
+                                  ^ (static_cast<uint64_t>(pc_in.ports) * 31ULL);
+            std::lock_guard<std::mutex> pc_lock(pc_print_mutex);
+            if (pc_sig != pc_last_sig) {
+                pc_last_sig = pc_sig;
+                print_precheck_report(pc_rep, debug_send);
+            }
+        }
+        if (!pc_rep.can_proceed() && pc_in.auto_fix) {
+            std::cerr << "[thread_worker] capacity precheck failed — scan not started\n";
+            return;
+        }
+        if (pc_rep.pool_adjusted)  pool.raise_capacity(pc_rep.effective_pool_buffers);
+        if (pc_rep.batch_adjusted) main_batch_size = pc_rep.effective_batch_size;
+    }
     struct io_uring* send_ring_ptr = &g_send->ring;
-    int send_sock6 = g_send->sock6;   // -1 if this batch has no IPv6 targets
-    std::string interface = user_interface;   // honor --interface if user gave one
+    int send_sock6 = g_send->sock6;
+    std::string interface = user_interface;
     uint8_t src_ip_bytes[4] = {0}, netmask[4] = {0};
     bool arp_initialized = false;
     uint32_t src_ip_int = 0, netmask_int = 0;
@@ -2487,7 +2968,6 @@ void thread_worker(const std::vector<std::string>& thread_ips,
 
             auto cached = pre_resolved_arp_cache.find(target_ip_int);
             if (cached != pre_resolved_arp_cache.end()) {
-                // -sn already resolved this host — trust it, don't re-ARP.
                 thread_arp_cache[target_ip_int] = cached->second;
                 results[i].mac_address = cached->second;
                 continue;
@@ -2524,7 +3004,7 @@ void thread_worker(const std::vector<std::string>& thread_ips,
                              "requested MAC.\n";
             }
         }
-        same_subnet_target_ips.clear();   // prevents the ARP block below from re-running
+        same_subnet_target_ips.clear();
     }
     
     if (!same_subnet_target_ips.empty()) {
@@ -2539,7 +3019,7 @@ void thread_worker(const std::vector<std::string>& thread_ips,
 
                     for (size_t batch_start = 0; batch_start < total_arp_targets; batch_start += ARP_BATCH_SIZE) {
                         const size_t batch_end = std::min(batch_start + ARP_BATCH_SIZE, total_arp_targets);
-                        const size_t this_batch_size = batch_end - batch_start;   // last batch can be < 63
+                        const size_t this_batch_size = batch_end - batch_start;
 
                         std::vector<std::unique_ptr<uint8_t[]>> mac_buffers;
                         mac_buffers.reserve(this_batch_size);
@@ -2548,58 +3028,33 @@ void thread_worker(const std::vector<std::string>& thread_ips,
                             memset(mac_buf.get(), 0, 6);
                             mac_buffers.push_back(std::move(mac_buf));
                         }
-                        bool has_special_case = false;
-                        for (size_t j = batch_start; j < batch_end; ++j) {
+                        std::vector<uint8_t*> raw_target_ips;
+                        std::vector<uint8_t*> raw_mac_buffers;
+                        raw_target_ips.reserve(this_batch_size);
+                        raw_mac_buffers.reserve(this_batch_size);
+                        for (size_t j = 0; j < this_batch_size; ++j) {
                             uint32_t ip_val;
-                            memcpy(&ip_val, same_subnet_target_ips[j].get(), 4);
-                            if (ip_val == htonl(0x7F000001) || ip_val == src_ip_int) {
-                                has_special_case = true;
-                                break;
+                            memcpy(&ip_val, same_subnet_target_ips[batch_start + j].get(), 4);
+                            if (ip_val == htonl(0x7F000001)) {
+                                const uint8_t fake_mac[6] = {0x00, 0x00, 0x00, 0x00, 0x00, 0x01};
+                                memcpy(mac_buffers[j].get(), fake_mac, 6);
+                            } else if (ip_val == src_ip_int) {
+                                memcpy(mac_buffers[j].get(), src_mac, 6);
+                            } else {
+                                raw_target_ips.push_back(same_subnet_target_ips[batch_start + j].get());
+                                raw_mac_buffers.push_back(mac_buffers[j].get());
                             }
                         }
 
-                        std::vector<uint8_t*> raw_target_ips;
-                        raw_target_ips.reserve(this_batch_size);
-                        for (size_t j = batch_start; j < batch_end; ++j) {
-                            raw_target_ips.push_back(same_subnet_target_ips[j].get());
-                        }
-
-                        if (send_arp_request(arp_sock, &arp_ring, interface.c_str(), src_mac,
+                        if (raw_target_ips.empty() ||
+                            send_arp_request(arp_sock, &arp_ring, interface.c_str(), src_mac,
                                              src_ip_bytes, raw_target_ips, eth_opts)) {
 
-                            std::vector<uint8_t*> raw_mac_buffers;
-                            raw_mac_buffers.reserve(mac_buffers.size());
-                            for (const auto& buf : mac_buffers) {
-                                raw_mac_buffers.push_back(buf.get());
-                            }
-
-                            if (!has_special_case) {
+                            if (!raw_target_ips.empty()) {
                                 receive_arp_reply(arp_sock, &arp_ring, raw_target_ips,
-                                                  raw_mac_buffers, eth_opts, /*initial_rtt_ms=*/150,
-                                                  interface.c_str(), src_mac, src_ip_bytes,
-                                                  /*max_retries=*/2);
-                            } else {
-                                for (size_t j = 0; j < this_batch_size; ++j) {
-                                    uint32_t ip_val;
-                                    memcpy(&ip_val, same_subnet_target_ips[batch_start + j].get(), 4);
-                                    if (ip_val == htonl(0x7F000001)) {
-                                        uint8_t fake_mac[6] = {0x00, 0x00, 0x00, 0x00, 0x00, 0x01};
-                                        memcpy(mac_buffers[j].get(), fake_mac, 6);
-                                    } else if (ip_val == src_ip_int) {
-                                        memcpy(mac_buffers[j].get(), src_mac, 6);
-                                    }
-                                }
-                                struct io_uring_cqe* arp_cqe = nullptr;
-                                struct __kernel_timespec arp_ts = {
-                                    .tv_sec  = 0,
-                                    .tv_nsec = 10 * 1000 * 1000   
-                                };
-                                if (io_uring_wait_cqe_timeout(&arp_ring, &arp_cqe, &arp_ts) == 0
-                                    && arp_cqe) {
-                                    io_uring_cqe_seen(&arp_ring, arp_cqe);
-                                }
+                                                  raw_mac_buffers, eth_opts,150,
+                                                  interface.c_str(), src_mac, src_ip_bytes,2);
                             }
-
                             for (size_t j = 0; j < this_batch_size; ++j) {
                                 size_t global_j = batch_start + j;
                                 uint32_t target_ip_int = same_subnet_ip_ints[global_j];
@@ -2620,12 +3075,20 @@ void thread_worker(const std::vector<std::string>& thread_ips,
                                          std::max<size_t>(1, main_batch_size));
                                 }
                             }
+                        } else {
+                            std::cerr << "[arp] ARP request send failed; targets in this batch will be skipped\n";
                         }
                     }
+                } else {
+                    std::cerr << "[arp] could not read interface MAC; same-subnet targets will be skipped\n";
                 }
                 io_uring_queue_exit(&arp_ring);
+            } else {
+                std::cerr << "[arp] io_uring ARP ring init failed; same-subnet targets will be skipped\n";
             }
             close(arp_sock);
+        } else {
+            std::cerr << "[arp] raw ARP socket creation failed; same-subnet targets will be skipped\n";
         }
     }
     
@@ -2635,7 +3098,8 @@ void thread_worker(const std::vector<std::string>& thread_ips,
         {ScanType::MAIMON, "MAIMON"}, {ScanType::CWR, "CWR"}, {ScanType::ECE, "ECE"},
         {ScanType::URG, "URG"}, {ScanType::PSH, "PSH"}, {ScanType::HANUMAN, "HANUMAN"},
         {ScanType::KAKABHUSUNDI, "KAKABHUSUNDI"}, {ScanType::GANESH, "GANESH"},
-        {ScanType::RAM, "RAM"}, {ScanType::GARUD, "GARUD"}, {ScanType::JATAYU, "JATAYU"}
+        {ScanType::RAM, "RAM"}, {ScanType::GARUD, "GARUD"}, {ScanType::JATAYU, "JATAYU"},
+        {ScanType::UDP, "UDP"}
     };
     std::string scan_name = scan_names.count(scan_type) ? scan_names.at(scan_type) : "UNKNOWN";
     
@@ -2723,13 +3187,19 @@ void thread_worker(const std::vector<std::string>& thread_ips,
                     size_t arp_index = std::distance(same_subnet_ip_ints.begin(), it);
                     size_t original_index = same_subnet_indices[arp_index];
                     if (results[original_index].mac_address.empty()) {
+                        {
+                            std::lock_guard<std::mutex> lock(cout_mutex);
+                            std::cerr << "[arp] " << ip_str << " skipped: no MAC resolved (ARP setup or send failed)\n";
+                        }
+                        global_deadline_pacer().credit(ports.size(),
+                            (ports.size() + std::max<size_t>(1, main_batch_size) - 1) /
+                             std::max<size_t>(1, main_batch_size));
                         continue;
                     }
                 }
             }
         }
 
-        
         if (!multi_ip) {
             print_output(PrintOutputType::SCAN_HEADER, ip_str, 0, "", "", scan_name,
                          0, 0, 0, 0, 0, 0, "", "", 0.0, "", true, true);
@@ -2757,7 +3227,7 @@ void thread_worker(const std::vector<std::string>& thread_ips,
 	     scan_type, custom_ttl, custom_dscp,custom_ip_flags, ip_id_mode, fixed_ip_id,
 	     opts,
 	     user_rcvbuf_size, send_uring_depth, rcv_uring_depth, 
-	     source_port, retry_source_port, debug_packet, debug_rtt,debug_wsn,debug_ttl,debug_demux,debug_strack,debug_send,frag_out_of_order,frag_overlap,frag_overlap_bytes,frag_zof,sport_range_cfg,gsport_cfg,initial_rtt_ms, port_timeout_min_ms, port_timeout_max_ms,rate_config,jitter_config,batch_delay_config,bandwidth_config,
+	     source_port,debug_packet, debug_rtt,debug_wsn,debug_ttl,debug_demux,debug_strack,debug_send,frag_out_of_order,frag_overlap,frag_overlap_bytes,frag_zof,sport_range_cfg,gsport_cfg,initial_rtt_ms, port_timeout_min_ms, port_timeout_max_ms,rate_config,jitter_config,batch_delay_config,bandwidth_config,
 	     is_threaded,g_recv, g_send, send_sock6, local_ip6_ptr);
 
         if (send_ring_ptr) {
@@ -2766,19 +3236,21 @@ void thread_worker(const std::vector<std::string>& thread_ips,
             auto drain_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(DRAIN_CAP_MS);
             while (std::chrono::steady_clock::now() < drain_deadline) {
                 struct io_uring_cqe* cqe = nullptr;
-                struct __kernel_timespec ts = { .tv_sec = 0, .tv_nsec = 5 * 1000 * 1000 };
+                struct __kernel_timespec ts = { .tv_sec = 0, .tv_nsec = 1 * 1000 * 1000 };
                 int ret = io_uring_wait_cqe_timeout(send_ring_ptr, &cqe, &ts);
-                if (ret == -ETIME) break;       // ring is quiet
+                if (ret == -ETIME) break;
                 if (ret < 0) break;
                 if (cqe) io_uring_cqe_seen(send_ring_ptr, cqe);
             }
         }
 
         RecPross& result = results[i];
-        const auto& service_map = read_services_from_file("/usr/share/nmap/nmap-services");
+        const auto& service_map = read_services_from_file("/usr/share/shiv/iana_services.txt", g_udp_mode.load(std::memory_order_relaxed));
         std::string not_shown_message;
         if (result.closed_ports > 0 && !print_individual_closed_filtered) {
-            not_shown_message += std::to_string(result.closed_ports) + " closed tcp ports (reset)";
+            not_shown_message += std::to_string(result.closed_ports) +
+                (scan_type == ScanType::UDP ? " closed udp ports (port-unreachable)"
+                                            : " closed tcp ports (reset)");
         }
         if (result.filtered_ports.size() > 4) {
             if (!not_shown_message.empty()) {
@@ -2788,9 +3260,60 @@ void thread_worker(const std::vector<std::string>& thread_ips,
             if (PacketTask::expects_rst_response(scan_type)) {
                 state_desc = "confused";
             }
-            not_shown_message += std::to_string(result.filtered_ports.size()) + " tcp ports " + state_desc + " (no response)";
+            not_shown_message += std::to_string(result.filtered_ports.size()) +
+                (scan_type == ScanType::UDP ? " udp ports " : " tcp ports ") + state_desc + " (no response)";
         }
-        if (result.open_ports.empty() && !print_individual_closed_filtered) {
+        if (scan_type == ScanType::UDP && !result.udp_all_silent && result.open_filtered_ports.size() > 4) {
+            if (!not_shown_message.empty()) not_shown_message += " | ";
+            not_shown_message += std::to_string(result.open_filtered_ports.size()) +
+                                 " udp ports confused (no response)";
+        }
+        if (scan_type == ScanType::UDP && result.udp_all_silent &&
+            result.open_filtered_ports.size() > 4) {
+            if (!not_shown_message.empty()) not_shown_message += " | ";
+            not_shown_message += std::to_string(result.open_filtered_ports.size()) +
+                                 " udp ports silent (no response)";
+        }
+        if (scan_type == ScanType::UDP && result.open_ports.empty() && !print_individual_closed_filtered) {
+            auto rank = [&](uint16_t p) -> int {
+                bool known     = service_map.count(p) && service_map.at(p) != "unknown";
+                bool wellknown = p >= 21 && p <= 1023;
+                if (known && wellknown) return 0;
+                if (known)              return 1;
+                return 2;
+            };
+            std::unordered_set<uint16_t> admin_filtered(result.filtered_ports.begin(), result.filtered_ports.end());
+            std::vector<uint16_t> of_sample = result.open_filtered_ports;
+            std::vector<uint16_t> filt_sample = result.filtered_ports;
+            std::vector<uint16_t> closed_sample;
+            for (const auto& [cp, info] : result.icmp_filter_reasons)
+                if (info.reason == IcmpFilterReason::PortUnreachable && !admin_filtered.count(cp))
+                    closed_sample.push_back(cp);
+            for (auto* v : {&of_sample, &filt_sample, &closed_sample}) {
+                std::sort(v->begin(), v->end());
+                std::stable_sort(v->begin(), v->end(),
+                                 [&](uint16_t a, uint16_t b) { return rank(a) < rank(b); });
+            }
+            size_t ix[3] = {0, 0, 0};
+            int budget = 5;
+            auto emit = [&](std::vector<uint16_t>& v, size_t& i, const char* st) -> bool {
+                if (budget <= 0 || i >= v.size()) return false;
+                const uint16_t p = v[i++];
+                std::string svc = service_map.count(p) ? service_map.at(p) : "unknown";
+                print_output(PrintOutputType::PORT_RESULT, "", p, st, svc, scan_name,
+                             0, 0, 0, 0, 0, 0, "", "", 0.0, "", false, true);
+                --budget;
+                return true;
+            };
+            while (budget > 0) {
+                bool progressed = false;
+                progressed |= emit(of_sample,     ix[0], "confused");
+                progressed |= emit(closed_sample, ix[1], "closed");
+                progressed |= emit(filt_sample,   ix[2], "filtered");
+                if (!progressed) break;
+            }
+        }
+        if (scan_type != ScanType::UDP && result.open_ports.empty() && !print_individual_closed_filtered) {
             bool has_filtered = !result.filtered_ports.empty();
             bool has_closed   = result.closed_ports > 0;
 
@@ -2801,7 +3324,7 @@ void thread_worker(const std::vector<std::string>& thread_ips,
                 bool wellknown = p >= 21 && p <= 1023;
                 if (known && wellknown) return 0;
                 if (known)              return 1;
-                return 2;   // unknown service, last resort
+                return 2;  
             };
 
             std::vector<uint16_t> filtered_sorted = result.filtered_ports;
@@ -2840,43 +3363,10 @@ void thread_worker(const std::vector<std::string>& thread_ips,
             }
 
         {
-            std::string layer3_reason;
-            for (uint16_t fport : result.filtered_ports) {
-                auto rit = result.icmp_filter_reasons.find(fport);
-                if (rit != result.icmp_filter_reasons.end()) {
-                    std::string icmp_note;
-                    switch (rit->second.reason) {
-                        case IcmpFilterReason::NetAdminProhibited:
-                            icmp_note = "Net-admin-prohibited"
-                                        " (" + color::red + "ACL/router policy blocks subnet" + color::reset + ")";
-                            break;
-                        case IcmpFilterReason::HostAdminProhibited:
-                            icmp_note = "Host-admin-prohibited"
-                                        " (" + color::red + "host firewall/ACL denies this IP" + color::reset + ")";
-                            break;
-                        case IcmpFilterReason::CommAdminProhibited:
-                            icmp_note = "Comm-admin-prohibited"
-                                        " (" + color::red + "iptables REJECT / firewall policy" + color::reset + ")";
-                            break;
-                        default:
-                            break;
-                    }
-                    if (!icmp_note.empty()) {
-                        layer3_reason = "Reason         : " + icmp_note
-                                      + " (port " + std::to_string(fport) + ")\n";
-                    }
-                    break;
-                }
-            }
-            if (!result.icmp_warnings.empty()) {
-                std::unordered_set<int> seen_w;
-                for (auto& [wr, wmsg, wreplier] : result.icmp_warnings) {
-                    if (seen_w.insert(static_cast<int>(wr)).second) {
-                        layer3_reason += "Warning        : "
-                                       + color::yellow + wmsg + color::reset + "\n";
-                    }
-                }
-            }
+            const OptionEffects fx = collect_option_effects(opts, scan_type == ScanType::UDP,
+                                         custom_ttl, custom_ip_flags,
+                                         frag_out_of_order, frag_overlap, frag_zof);
+            const std::string layer3_reason = build_layer3_report(result, ip_str, scan_type, fx);
             std::cout << "\n" << layer3_reason
                       << "Packets sent   : " << result.packets_sent << "\n";
         }
@@ -2913,20 +3403,11 @@ void thread_worker(const std::vector<std::string>& thread_ips,
                 (ru_scan_end.ru_stime.tv_usec - ru_scan_start.ru_stime.tv_usec) / 1e6;
             print_output(PrintOutputType::CPU_TIME, "", 0, "", "", "",
                          0, 0, 0, 0, 0, 0, "", "", cpu_seconds, "", false, true);
-           
-
-	    if (has_rtt) {
-                   
-                    print_output(PrintOutputType::RTT_INFO, "", 0, "", "", "",
-                                 0, 0, 0, 0, 0, 0, "", "",
-                                 static_cast<double>(result.learned_rtt_ms), "", false, true);
-                
-            } else {
-                
-                    print_output(PrintOutputType::RTT_INFO, "", 0, "", "", "",
-                                 0, 0, 0, 0, 0, 0, "", "",
-                                 0.0, "", false, true);
-                
+                         
+            if (has_rtt) {
+                print_output(PrintOutputType::RTT_INFO, "", 0, "", "", "",
+                             0, 0, 0, 0, 0, 0, "", "",
+                             static_cast<double>(result.learned_rtt_ms), "", false, true);
             }
             {
                 constexpr size_t HONEYPOT_OPEN_PORT_THRESHOLD = 60;
@@ -3004,6 +3485,7 @@ void thread_worker(const std::vector<std::string>& thread_ips,
                     }
                 }
             }
+            print_state_ports(result, scan_type);
 	    if (!multi_ip) {
 	        if (debug_rtt && !result.rtt_debug_entries.empty()) {
 		    std::ostringstream rtt_oss;
@@ -3012,13 +3494,11 @@ void thread_worker(const std::vector<std::string>& thread_ips,
 		    const auto& entries = result.rtt_debug_entries;
 		    const size_t INLINE_THRESHOLD = 10;
 
-		    // Build a set of open ports for quick lookup
 		    std::unordered_set<int> open_set;
 		    for (const auto& op : result.open_ports) {
 		        open_set.insert(static_cast<int>(op));
 		    }
 
-		// Separate open and non-open entries
 		    std::vector<std::pair<int,double>> open_entries, other_entries;
 		    for (const auto& e : entries) {
 		        if (open_set.count(e.first)) {
@@ -3028,34 +3508,30 @@ void thread_worker(const std::vector<std::string>& thread_ips,
 		        }
 		    }
 
-		    // Always print open ports individually with [open] state
 		    for (size_t i = 0; i < open_entries.size(); ++i) {
 		        bool last_open = (i == open_entries.size() - 1) && other_entries.empty();
 		        int rtt_int = static_cast<int>(open_entries[i].second);
 		        if (open_entries[i].second > 0 && rtt_int == 0) rtt_int = 1;
 		    
 		        rtt_oss << "    " << color::green << std::left << std::setw(7) << "open" << color::reset
-		                  << " " << std::setw(10) << (std::to_string(open_entries[i].first) + "/tcp")
+		                  << " " << std::setw(10) << (std::to_string(open_entries[i].first) + l4_suffix())
 		                  << ": ewma=" << std::fixed << std::setprecision(3)
 		                  << open_entries[i].second << "ms → int=" << rtt_int << "ms\n";
 		    }
 
-		    // Now handle the remaining (closed/filtered) entries
 		    if (!other_entries.empty()) {
 		        if (other_entries.size() <= INLINE_THRESHOLD) {
-		            // Few enough — print individually
 		            for (size_t i = 0; i < other_entries.size(); ++i) {
 		                bool last = (i == other_entries.size() - 1);
 		                int rtt_int = static_cast<int>(other_entries[i].second);
 		                if (other_entries[i].second > 0 && rtt_int == 0) rtt_int = 1;
 		            
 		                rtt_oss << "    " << color::red << std::left << std::setw(7) << "closed" << color::reset
-		                          << " " << std::setw(10) << (std::to_string(other_entries[i].first) + "/tcp")
+		                          << " " << std::setw(10) << (std::to_string(other_entries[i].first) + l4_suffix())
 		                          << ": ewma=" << std::fixed << std::setprecision(3)
 		                          << other_entries[i].second << "ms → int=" << rtt_int << "ms\n";
 		            }
 		        } else {
-		            // Too many — summarize closed ports
 		            double min_rtt = other_entries[0].second, 
 		                   max_rtt = other_entries[0].second, 
 		                   sum_rtt = 0.0;
@@ -3097,15 +3573,15 @@ void thread_worker(const std::vector<std::string>& thread_ips,
 		            rtt_oss << "    " << color::red << std::left << std::setw(7) << "closed" << color::reset
 		                      << " " << other_entries.size() << " ports sampled\n";
 		            rtt_oss << "    Min ewma       "
-		                      << " " << std::setw(10) << (std::to_string(min_port) + "/tcp")
+		                      << " " << std::setw(10) << (std::to_string(min_port) + l4_suffix())
 		                      << ": ewma=" << std::fixed << std::setprecision(3) << min_rtt << "ms"
 		                      << " → int=" << min_int << "ms\n";
 		            rtt_oss << "    Avg ewma       "
-		                      << " " << std::setw(10) << (std::to_string(avg_port) + "/tcp")
+		                      << " " << std::setw(10) << (std::to_string(avg_port) + l4_suffix())
 		                      << ": ewma=" << std::fixed << std::setprecision(3) << avg_closest << "ms"
 		                      << " → int=" << avg_int << "ms\n";
 		            rtt_oss << "    Max ewma       "
-		                      << " " << std::setw(10) << (std::to_string(max_port) + "/tcp")
+		                      << " " << std::setw(10) << (std::to_string(max_port) + l4_suffix())
 		                      << ": ewma=" << std::fixed << std::setprecision(3) << max_rtt << "ms"
 		                      << " → int=" << max_int << "ms\n";
 		        }
@@ -3138,7 +3614,8 @@ void thread_worker(const std::vector<std::string>& thread_ips,
                          
             if (!result.packet_details.empty() && !terminate_flag && debug_packet) {
                 for (const auto& pair : result.packet_details) {
-                    display_packet_details(pair.second, debug_packet);
+                     if (scan_type == ScanType::UDP) display_udp_packet_details(pair.second, debug_packet);
+                     else                            display_packet_details(pair.second, debug_packet);
                 }
             }
 
@@ -3154,7 +3631,7 @@ void thread_worker(const std::vector<std::string>& thread_ips,
                 std::lock_guard<std::mutex> lock(cout_mutex);
                 std::cout << osdetect::render(os_res, ip_str, sv_opts.verbose);
             }
-            const bool udp_probe_all_ports = sv_opts.udp && !ports.empty();
+            const bool udp_probe_all_ports = sv_opts.udp && !ports.empty() && scan_type != ScanType::UDP;
             if (enable_version_detection && vprobes && !terminate_flag
 	        && (!result.open_ports.empty() || udp_probe_all_ports)) {
 	        std::cout << std::left << std::setw(9) << "\nPORT" << "VERSION\n";
@@ -3191,7 +3668,7 @@ void thread_worker(const std::vector<std::string>& thread_ips,
 		        inflight.clear();
 		    }
 	        }
-	        for (auto &f : inflight) f.get();   // drain stragglers
+	        for (auto &f : inflight) f.get();
 	    }
         }
         
@@ -3206,37 +3683,74 @@ void thread_worker(const std::vector<std::string>& thread_ips,
         int total_closed = 0;
         int total_filtered = 0;
         uint64_t total_packets_sent = 0;
+        size_t total_open_filtered = 0;
         for (const auto& result : results) {
             total_open += result.open_ports.size();
             total_closed += result.closed_ports;
             total_filtered += result.filtered_ports.size();
+            total_open_filtered += result.open_filtered_ports.size();
         }
         
         print_output(PrintOutputType::THREAD_SUMMARY, "", 0, "", "", scan_name,
                      0, 0, total_open, total_closed, total_filtered, thread_ips.size(), 
                      "", "", 0.0, "", false, true);
+                     
+        if (scan_type == ScanType::UDP && total_open_filtered > 0) {
+            std::lock_guard<std::mutex> lock(cout_mutex);
+            std::cout << "  " << color::yellow << total_open_filtered << " confused" << color::reset
+                      << " (UDP, no response)\n\n";
+        }
     }
-    if (!counted_down_ips.empty() && multi_ip) {
-        std::lock_guard<std::mutex> lock(cout_mutex);
-        std::cout << counted_down_ips.size();
-    }
-
     for (const auto& ip_arr : statically_arped_ips) {
         delete_static_arp_entry(interface.c_str(), ip_arr.data());
     }
 }
 
-void print_full_help() {
+namespace { struct HelpNullBuf : std::streambuf { int overflow(int c) override { return c; } }; }
+
+void print_full_help(const std::string &arg) {
+    enum class Mode { INDEX, ONE, ALL } mode = Mode::INDEX;
+    long want = 0;
+    if (arg == "all") {
+        mode = Mode::ALL;
+    } else if (!arg.empty()) {
+        char *end = nullptr;
+        want = std::strtol(arg.c_str(), &end, 10);
+        if (end == arg.c_str() || *end != '\0' || want < 1) {
+            std::cerr << color::yellow << "Unknown help topic '" << arg << "'."
+                      << color::reset << "\n\n";
+            want = 0;
+        } else {
+            mode = Mode::ONE;
+        }
+    }
+    HelpNullBuf nullbuf;
+    std::streambuf *real = std::cerr.rdbuf();
+    int n = 0;
+    auto help_section = [&](const char *title) {
+        ++n;
+        if (mode == Mode::INDEX) {
+            std::cerr.rdbuf(real);
+            if (n == 1) std::cerr << color::green << "Help topics:\n\n" << color::reset;
+            std::cerr << color::yellow << " " << (n < 10 ? " " : "") << n << ". "
+                      << color::reset << title << "\n";
+            std::cerr.rdbuf(&nullbuf);
+        } else {
+            std::cerr.rdbuf((mode == Mode::ALL || n == want) ? real : &nullbuf);
+        }
+    };
+    if (mode == Mode::ONE) std::cerr.rdbuf(&nullbuf);  
 
 	        std::cerr << "                                                   \n";
-		std::cerr << color::yellow << "            ॐ त्र्यम्बकं यजामहे सुगन्धिं पुष्टिवर्धनम्।\n" << color::reset;
-		std::cerr << color::yellow << "            उर्वारुकमिव बन्धनान्मृत्योर्मुक्षीय मामृतात्।।\n\n" << color::reset;
-		
-		std::cerr << color::green << "TCP Scan Modes:\n" << color::reset;
+		std::cerr << color::yellow << "         ॐ त्र्यम्बकं यजामहे सुगन्धिं पुष्टिवर्धनम्। \n" << color::reset;
+		std::cerr << color::yellow << "         उर्वारुकमिव बन्धनान्मृत्योर्मुक्षीय मामृतात्।। \n\n" << color::reset;
+		help_section("Scan Modes");
+		std::cerr << color::green << "Scan Modes:\n" << color::reset;
 		std::cerr << color::green << "---------------\n\n" << color::reset;
 
 		std::cerr << color::green << "Standard Scans:\n" << color::reset;
 		std::cerr << color::yellow << " -sS" << color::reset << " SYN Scan (default) " << color::white << "[SYN]" << color::reset << "\n";
+		std::cerr << color::yellow << " -sU" << color::reset << " UDP Scan " << color::white << "[UDP]" << color::reset << "\n";
 		std::cerr << color::yellow << " -sF" << color::reset << " FIN Scan " << color::white << "[FIN]" << color::reset << "\n";
 		std::cerr << color::yellow << " -sA" << color::reset << " ACK Scan " << color::white << "[ACK]" << color::reset << "\n";
 		std::cerr << color::yellow << " -sN" << color::reset << " NULL Scan (no flags) " << color::white << "[NONE]" << color::reset << "\n";
@@ -3255,7 +3769,7 @@ void print_full_help() {
 		std::cerr << color::yellow << " -sR" << color::reset << " RAM Scan " << color::white << "[SYN, CWR, PSH]" << color::reset << "\n";
 		std::cerr << color::yellow << " -sD" << color::reset << " GARUD Scan " << color::white << "[SYN, URG, CWR]" << color::reset << "\n";
 		std::cerr << color::yellow << " -sJ" << color::reset << " JATAYU Scan " << color::white << "[SYN, CWR]" << color::reset << "\n\n";
-		
+		help_section("TCP Headers");
 		std::cerr << color::green << "TCP Headers:\n" << color::reset;
 		std::cerr << color::green << "-------------\n\n" << color::reset;
 
@@ -3271,11 +3785,11 @@ void print_full_help() {
 		std::cerr << color::yellow << "                             " << color::reset << "e.g. --sport-range 0:5555-6666,1:7000-8000,2:3333-5555  (leaves attempts 3-5 at their default web ports)\n";
 		std::cerr << color::yellow << "                             " << color::reset << "a --sport-range entry for a given attempt overrides that attempt's fixed default port\n";
 		std::cerr << color::yellow << " -S" << color::reset << " <ip> Specify source IP address\n";
-		std::cerr << color::yellow << " -p" << color::reset << " <port> | <port,port> | port-port\n";
+		std::cerr << color::yellow << " -p" << color::reset << " <port> | <port,port> | port-port | <ports.txt> (one port per line, '#' comments allowed; any invalid entry aborts)\n";
 		std::cerr << color::yellow << " --badsum" << color::reset << " | <hex> Send invalid checksum default: auto | --badsum 0xffff\n";
 		std::cerr << color::yellow << " --prsum" << color::reset << " Send partial invalid checksum (lower,upper,bitflip,middle,swap,incremental,pattern,rfc1141,seq-tied,port-tied,carry-break,valid-ish,\n";
 		std::cerr << "                                                                               null,msb,lsb3,rfc1141,seq-tied,goodbye,timestamp-lie,ones-complement,walking-bit,entropy)\n\n";
-		
+		help_section("IP Headers");
 		std::cerr << color::green << "IP Headers:\n" << color::reset;
 		
 		std::cerr << color::yellow << "  --dscp" << color::reset << " <value|name> Set IP DSCP/TOS field\n\n";
@@ -3388,7 +3902,7 @@ void print_full_help() {
 		
 		std::cerr << color::yellow << " --ip-rsa"       << color::reset << "  Add IP Router Alert option (RFC 2113)\n";
         	std::cerr << color::yellow << " --ip-security"  << color::reset << " <0xNN>  Add IP Security Option/IPSO (RFC 1108), default 0x01\n\n";
-        	
+        	help_section("IPv6 Options");
         	std::cerr << color::green << "IPV6 Options:\n" << color::reset;
         	std::cerr << color::yellow << " --hop"   << color::reset << " <opt>[:<val>]  IPv6-only Hop-by-Hop Options header (alert:0|1, jumbo:N, pad:N, unknown:N)\n";
         	std::cerr << color::yellow << " --dest"  << color::reset << " <opt>[:<val>]  IPv6-only Destination Options header (home[:<addr>], tunnel:N, pad:N, malformed, unknown:N)\n";
@@ -3398,7 +3912,7 @@ void print_full_help() {
         	std::cerr << color::yellow << " --flow"  << color::reset << " <value> IPv6-only Flow Label (0-1048575, 'rand', or 'inc' per packet)\n";
         	std::cerr << color::yellow << " --chain" << color::reset << " <opt>[:<val>]  IPv6-only extension-header chain order: rand, reverse, custom:AH,ESP,HBH, dup:hop|dest|route|ah[:N], unknown:N\n";
         	std::cerr << color::yellow << " --stop"  << color::reset << " <position>[:<val>]  IPv6-only early chain termination (next-header=59): first, hop, dest[:N], route, all\n\n";
-        	
+        	help_section("Linux Namespace Options");
         	std::cerr << color::green << "Linux Namespace Options:\n" << color::reset;
         	std::cerr << color::yellow << " --split" << color::reset << "        Run entirely inside an isolated netns/macvlan\n";
         	std::cerr << color::yellow << " --split-config"<< color::reset << " <file.conf>   Read specified config file and perform scan\n";
@@ -3409,7 +3923,7 @@ void print_full_help() {
         	std::cerr << color::yellow << " --split-mac"   << color::reset << " <mac>         MAC address for the namespace's macvlan device\n";
         	std::cerr << color::yellow << " --split-iface" << color::reset << " <iface>       Physical interface to bridge off (default: --interface or auto-detect)\n";
         	std::cerr << "                              At least one of --split-ip/--split-ip6 (+matching gateway) is required; set both for dual-stack.\n\n";
-        	
+        	help_section("Version Detection Options");
         	std::cerr << color::green << "Version Detection (-sV) Options:\n" << color::reset;
 		std::cerr << color::yellow << " -sV" << color::reset << " enable service/version detection on open ports\n";
 		std::cerr << color::yellow << " --sv-timeout" << color::reset << " <sec> response/read timeout once connected (default 3)\n";
@@ -3426,17 +3940,17 @@ void print_full_help() {
 		std::cerr << color::yellow << " --host" << color::reset << " <value> override the HTTP Host: header value\n";
 		std::cerr << color::yellow << " --verbose" << color::reset << " verbose version-detection diagnostics\n";
 		std::cerr << color::dim << " (all of the above are ignored unless -sV is also given)\n\n" << color::reset;
-
+                help_section("TCP Options Control");
 		std::cerr << color::green << "TCP Options Control:\n" << color::reset;
-		std::cerr << color::yellow << " --ws" << color::reset << " <value> Set Window Scale (0-500, default: 7)\n";
-		std::cerr << color::yellow << " --mss" << color::reset << " <value> Set MSS value (0-66666, default: 1460)\n";
+		std::cerr << color::yellow << " --ws" << color::reset << " <value> Set Window Scale (0-255, default: 7)\n";
+		std::cerr << color::yellow << " --mss" << color::reset << " <value> Set MSS value (0-65535, default: 1460)\n";
 		std::cerr << color::yellow << " --t" << color::reset << " <value> Set fixed TCP timestamp TSval (0-4294967295, default: realistic but masked per-probe clock value)\n";
 		std::cerr << color::yellow << " --tsecr" << color::reset << " <value> Set TCP TSecr value (hex: 0x123 or decimal, default: 0)\n";
 		std::cerr << color::yellow << " --nops" << color::reset << " <count> Add NOPs to TCP options (default: 1)\n";
 		std::cerr << color::yellow << " --sack" << color::reset << " <on|off> Enable/disable SACK option (default: on)\n";
 		std::cerr << color::yellow << " --tcp-mtcp"    << color::reset << "  Add MPTCP MP_CAPABLE option (kind 30)\n";
         	std::cerr << color::yellow << " --tcp-ao"       << color::reset << " <kid:rnext:maclen>  Add TCP-AO option (kind 29), default 1:1:12\n";
-		std::cerr << color::yellow << " --win-size" << color::reset << " <value> Set TCP window size (0-10000, default: 65535)\n";
+		std::cerr << color::yellow << " --win-size" << color::reset << " <value> Set TCP window size (0-65535, default: 65535)\n";
 		std::cerr << color::yellow << " --seq-num" << color::reset << " <value> Set TCP sequence number (0-4294967295U, default: random)\n\n";
 
 		std::cerr << color::yellow << " --inj-tfo-cookie" << color::reset << " <val> Inject TFO cookie (length, string=direct, 0x=hex)\n";
@@ -3450,7 +3964,7 @@ void print_full_help() {
 		std::cerr << color::yellow << "                                     --inj-tfo-cookie" << color::reset << " len:5 (random 5 bytes [auto added garbage cookie])\n";
 		std::cerr << color::yellow << "                                     --inj-tfo-cookie" << color::reset << " str:abc (string \"abc\")\n";
 		std::cerr << color::yellow << "                                     --inj-tfo-cookie" << color::reset << " hex:DEAD (hex 0xDEAD)\n\n";
-
+                help_section("Packet Segments / Fragmentation");
 		std::cerr << color::green << "Packet Segments / Fragmentation:\n" << color::reset;
 		std::cerr << color::green << "---------------------------------\n\n" << color::reset;
 
@@ -3496,12 +4010,17 @@ void print_full_help() {
 	        std::cerr << color::white << "  Technical Details:\n" << color::reset;
 	        std::cerr << "    • Normal SYN packet: 74 bytes on wire (14 eth + 20 ip + 40 tcp)\n";
 	        std::cerr << "    • TCP options: MSS, WScale, SACK, Timestamp, NOP = up to 20 extra bytes\n";
-	        std::cerr << "    • Minimum valid TCP header (no options): 40 bytes total (ip+tcp)\n\n";
-
+	        std::cerr << "    • Minimum valid TCP header (no options): 40 bytes total (ip+tcp)\n";
+	        std::cerr << color::yellow << " --atomic-frag" << color::reset
+		          << " IPv6-only: send one complete datagram with a Fragment header stamped\n"
+		          << "                                 offset=0/M=0 (RFC 6946). Tests whether the target treats it as already-\n"
+		          << "                                 complete or wrongly queues it waiting for pieces that never arrive.\n"
+		          << "                                 Cannot be combined with -f/--mtu.\n\n";
+                help_section("Payload Options");
 		std::cerr << color::green << "Payload Options:\n" << color::reset;
-		std::cerr << color::yellow << " --data" << color::reset << " <string> Custom payload data (string/hex/number)\n";
+		std::cerr << color::yellow << " --data" << color::reset << " <data> Custom payload: text (alpha/numeric/alnum, escapes \\xHH \\n \\r \\t \\0 \\\\) or hex as 0x48656c6c6f (max 1000 bytes)\n";
 		std::cerr << color::yellow << " --data-length" << color::reset << " <size> Generate random payload of specified length\n\n";
-		
+		help_section("Ethernet / ARP Options");
 		std::cerr << color::green << "Ethernet / ARP Options:\n" << color::reset;
 		std::cerr << color::yellow << " --src-mac" << color::reset << " <mac> Use this MAC as source instead of the interface's real one\n";
 		std::cerr << color::yellow << " --dst-mac" << color::reset << " <mac> Skip ARP entirely, use this MAC as destination\n";
@@ -3510,8 +4029,21 @@ void print_full_help() {
 		std::cerr << color::yellow << " --vlan-stack" << color::reset << " <id1,id2> Add double 802.1Q tagging (QinQ)\n";
 		std::cerr << color::yellow << " --ether-dst-multicast" << color::reset << " <type> Send to a well-known multicast MAC\n";
 		std::cerr << "                                                      Types: ipv4-all, stp, lldp, all-nodes\n";
-		std::cerr << color::yellow << " --ether-padding" << color::reset << " <size|random> Pad the ARP frame with extra bytes\n";
-		
+		std::cerr << color::yellow << " --ether-padding" << color::reset << " <size|random> Pad the ARP frame with extra bytes\n\n";
+		help_section("IPv6 NDP Options");
+		std::cerr << color::green << "IPv6 NDP Options:\n" << color::reset;
+		std::cerr << color::yellow << " --ndp-multicast" << color::reset << " Echo to ff02::1 plus an invalid-option packet so every host replies (noisy, IDS-visible). Runs on its own\n";
+		std::cerr << color::yellow << " --ndp-passive" << color::reset << " <N> Listen N seconds (1-3600) for NS/NA/RA/RS/DAD and send nothing. Runs on its own, cannot be combined\n";
+		std::cerr << color::yellow << " --rs" << color::reset << " Send a Router Solicitation and parse RAs (prefixes L/A, M/O, lifetime, MTU, DNS, rogue-RA hints). Alone or with -sn/-sn6\n";
+		std::cerr << color::yellow << " --ndp-guess" << color::reset << " <prefix/64..120> Probe likely addresses (::1-::ff, embedded IPv4, wordy, EUI-64 near known MACs)\n";
+		std::cerr << color::yellow << " --ndp-guess-max" << color::reset << " <n> Cap on guessed addresses (default 4096, max 65536)\n";
+		std::cerr << color::yellow << " --ndp-rate" << color::reset << " <pps> NS rate (default 500, max 100000); protects the router's neighbor cache (RFC 6583)\n";
+		std::cerr << color::yellow << " --ndp-fingerprint" << color::reset << " Test hop limit <255, zero-length option, missing SLLA, off-link source; hints at stack type\n";
+		std::cerr << color::yellow << " --ndp-unicast" << color::reset << " After learning a MAC, send a unicast NS to it (works when multicast is filtered)\n";
+		std::cerr << color::yellow << " --ndp-pin" << color::reset << " With -sn/-sn6: pin discovered MACs as permanent neighbors until Shiv exits (needs root)\n";
+		std::cerr << color::yellow << " --ndp-eth" << color::reset << " Send NDP via AF_PACKET using --src-mac, --vlan, --vlan-stack, --ether-padding\n";
+		std::cerr << color::yellow << " --ndp-src" << color::reset << " <ll|global|dad|addr> Source address for NS (needs --ndp-eth). dad = :: (DAD probe, can disturb a host configuring that address)\n\n";
+		help_section("Host Discovery");
 		std::cerr << color::green << "Host Discovery:\n" << color::reset;
 		std::cerr << color::yellow << " -sn" << color::reset << " discover alive hosts\n";
 		std::cerr << "                                            For eg: shiv -sn 192.168.1.0/24 (discover alive hosts)\n";
@@ -3519,7 +4051,7 @@ void print_full_help() {
 		std::cerr << color::yellow << " -sn6" << color::reset << " discover alive hosts using icmp6\n";
 		
 		std::cerr << color::yellow << " -Pn" << color::reset << " skip target ping probe\n\n";
-		
+		help_section("Miscellaneous Options");
 		std::cerr << color::green << "Miscellaneous Options:\n" << color::reset;
 		
 		std::cerr << color::yellow << " -T <time>" << color::reset << "\n"
@@ -3535,10 +4067,26 @@ void print_full_help() {
 		std::cerr << color::yellow << " --port-timeout" << color::reset << " <min>-<max> Set port giveup timeout(default: min:5ms-max:700ms). e.g. --port-timeout 10ms-500ms\n";
 		std::cerr << color::yellow << " --interface" << color::reset << " Set desired interface\n";
 		std::cerr << color::yellow << " --grep" << color::reset << " Print a plain, copy-friendly grepable target list at the end of the scan\n";
+	        std::cerr << color::yellow << " --state" << color::reset << " <list> Also list ports in these states: closed,filtered,unfiltered,confused\n"
+	                  << "     confused = no response (TCP: no reply / RST-scan silence, UDP: no reply and no ICMP)\n"
+	                  << "     e.g. --state closed,confused\n";
 		std::cerr << color::yellow << " --traceroute" << color::reset << " Print traced routes informations with Geo locations,ASN etc\n";
 	        std::cerr << color::yellow << " --os-detect" << color::reset << " Passively fingerprint the target OS from the replies received\n";
 		std::cerr << color::yellow << " -o" << color::reset << " <File_Name>.txt Save results to file (plain text)\n\n";
-
+		help_section("Firewalk Options");
+		std::cerr << color::green << "Firewalk Options:\n" << color::reset;
+		std::cerr << color::yellow << " --firewalk" << color::reset << " Locate where a port is filtered on the path (default ports 443,80, or 53,123 with -sU | use -p to change | supports -sS, -sA and -sU)\n";
+		std::cerr << color::yellow << " --ttl" << color::reset << " <N> With --firewalk: first hop to probe (default 1)\n";
+		std::cerr << color::yellow << " --fw-hop" << color::reset << " <N> Highest hop to probe/analyse (1-64, default 30)\n";
+		std::cerr << color::yellow << " --fw-gateway" << color::reset << " <ip|host|auto>[,...] Gateway to check ports against (auto-detected if omitted); one value for all targets or one per target\n";
+		std::cerr << color::yellow << " --fw-timeout" << color::reset << " <ms> Wait per round (100-10000, default 1000)\n";
+		std::cerr << color::yellow << " --fw-retries" << color::reset << " <N> Retry rounds for silent hops (0-5, default 2)\n";
+		std::cerr << color::yellow << " --fw-pace" << color::reset << " <us> Gap between probes in microseconds (0-100000, default 2000)\n";
+		std::cerr << color::yellow << " --fw-confirm" << color::reset << " <N> Slow confirmation probes around a suspected block (0-20, default 5; 0 = off)\n";
+		std::cerr << color::yellow << " --fw-no-controls" << color::reset << " Do not add the comparison ports (443/80, or 53/33434 with -sU)\n";
+		std::cerr << color::yellow << " --fw-no-adaptive" << color::reset << " Always wait the full timeout on retry rounds\n";
+		std::cerr << color::yellow << " --fw-sport" << color::reset << " <fixed|track|1024-65535> Source port policy (track = one source port per target port)\n\n";
+                help_section("Multi Host Specification");
 		std::cerr << color::green << "Multi Host Specification:\n" << color::reset;
 		std::cerr << " <IP> can be a single IP, comma-separated IPs, CIDR notation (e.g., 192.168.1.0/24), or any combination\n";
 		std::cerr << color::yellow << " -iL" << color::reset << " <ips.txt> Scan saved hosts\n";
@@ -3547,9 +4095,10 @@ void print_full_help() {
 		std::cerr << color::yellow << " -4" << color::reset << " Force IPv4-only when resolving domain targets (fails instead of falling back to IPv6)\n";
 		std::cerr << color::yellow << " -6" << color::reset << " Force IPv6-only when resolving domain targets (fails instead of falling back to IPv4)\n";
 		std::cerr << color::yellow << " --exclude-ports" << color::reset << " <PORT_SPEC> Ports to exclude from scanning (format same as -p)\n\n";
+		help_section("State Machine Scan");
 		std::cerr << color::green << "State Machine Scan:\n" << color::reset;
 		std::cerr << color::yellow << " -G" << color::reset << " State Machine Scan (perform 4 way handshake , it run inside namespace )\n\n";
-
+                help_section("Enumeration Options");
 		std::cerr << color::green << "Enumeration Options\n" << color::reset;
 		std::cerr << color::yellow << " --enum" << color::reset << " <module,module,...> Run one or more OSINT/enumeration modules, comma-separated, any order\n";
 		std::cerr << "                                      shodan        : Query Shodan InternetDB for target info\n";
@@ -3559,7 +4108,7 @@ void print_full_help() {
 		std::cerr << "                                      For eg: shiv  abc.com --enum trail:<api-key> (only perform trail)\n";
 		std::cerr << "                                      For eg: shiv  abc.com -sS -Pn --enum shodan,dns (scan, then shodan + dns enum)\n";
 		std::cerr << "                                      For eg: shiv  abc.com --enum shodan,trail:<api-key>,dns (multiple modules, any order)\n\n";
-		
+		help_section("Passive Discovery Options");
 		std::cerr << color::green << "Passive Discovery (--netradar) Options:\n" << color::reset;
 		std::cerr << color::yellow << " --netradar" << color::reset << " Passively watch the wire instead of sending probes: puts the interface in promiscuous mode\n";
 		std::cerr << "             and correlates TCP SYN/SYN-ACK/ACK/PSH/PSH-ACK/FIN-ACK traffic plus QUIC and DNS\n";
@@ -3573,7 +4122,7 @@ void print_full_help() {
 		std::cerr << "                                      For eg: shiv --netradar (run until Ctrl-C, then print the report)\n";
 		std::cerr << "                                      For eg: shiv --netradar --time 30s (capture for 30 seconds)\n";
 		std::cerr << "                                      For eg: shiv --netradar --time 5m --interface eth0 (5 minutes on a specific interface)\n\n";
-		
+		help_section("Discovery Options");
 	        std::cerr << color::green << "Discovery Options:\n" << color::reset;
 		std::cerr << "  category 1 - ASN / organisation lookup:\n";
 		std::cerr << color::yellow << "   --cn" << color::reset << " <country>         List every ASN and org name for a country\n";
@@ -3602,12 +4151,13 @@ void print_full_help() {
 		std::cerr << color::yellow << "   --asn" << color::reset << " <ASN>             Print the IPv4/IPv6 routes announced by an ASN (no domain lookups)\n";
 		std::cerr << color::yellow << "   --ipv4" << color::reset << " / " << color::yellow << "--ipv6" << color::reset << "         With --asn, restrict routes to one family (default: both)\n";
 		std::cerr << "                                      For eg: shiv --asn AS45353 --ipv6\n\n";
-		
+		help_section("Filtered State Tackle Controller / Performance Options");
 		std::cerr << color::green << "Filtered State Tackle Controller / Performance Options \n" << color::reset;
 		std::cerr << color::yellow << "  --retry-delay-min" << color::reset << " <dur>       Floor for congestion-scaled retry delay (default: 3ms)\n";
 		std::cerr << color::yellow << "  --retry-delay-max" << color::reset << " <dur>       Ceiling for congestion-scaled retry delay (default: 700ms)\n";
 		std::cerr << color::yellow << "  --retry-delay-floor-div" << color::reset << " <n>   Divisor applied to learned RTT timeout for the delay floor (default: 4)\n";
-		std::cerr << color::yellow << "  --cong-curve" << color::reset << " <float>          Exponent shaping how fast retry delay, dynamic rate limit, batch delay and retry cap ramp up with congestion (default: 2.0, higher = stays gentle longer, then ramps harder near full congestion)\n";
+	        std::cerr << color::yellow << "  --retries-min" << color::reset << " <1-5>            Floor for retries per port; used when replies show little or no packet loss, or when nothing replies (default: 2)\n";
+		std::cerr << color::yellow << "  --retries-max" << color::reset << " <1-5>            Ceiling for retries per port; reached when replies that needed a retry show heavy loss; must be >= --retries-min (default: 5)\n\n";
 		std::cerr << color::yellow << "  --cong-alpha-up" << color::reset << " <0-1>         EMA smoothing weight when congestion is rising (default: 0.5, higher = reacts faster)\n";
 		std::cerr << color::yellow << "  --cong-alpha-down" << color::reset << " <0-1>       EMA smoothing weight when congestion is falling (default: 0.1, lower = recovers slower/more cautiously)\n";
 		std::cerr << color::yellow << "  --retries-min" << color::reset << " <1-5>            Minimum retries per port, used when there is no congestion (default: 2)\n";
@@ -3631,7 +4181,7 @@ void print_full_help() {
                      				     << "  combining it with an explicit --rate is rejected at startup.\n"
                                                      << "  Same rule for --batch-delay-dyn-* and an explicit --batch-delay." << color::reset << "\n\n";
 	
-
+                help_section("Pace Control");
 		std::cerr << color::green << "Pace Control:\n" << color::reset;
 		std::cerr << color::yellow << " --rate TIME:MIN-MAX" << color::reset << " Control packet rate.TIME units: ms, s, m  (e.g. 500ms:300-500, 2s:1000-1500)\n";
 		std::cerr << color::yellow << " --jitter [TIME]" << color::reset << "\n"
@@ -3652,7 +4202,7 @@ void print_full_help() {
 			  << "                    --bandwidth 500ms:2M    (2x1024x1024 bytes per 500ms window)\n"
 			  << "                    --bandwidth 1s:1G       (1x1024^3 bytes/sec)\n"
 			  << "                    --bandwidth 1s:9000-10000 (randomized 9000-10000 bytes/sec per window)\n\n";
-		  
+		help_section("Buffer Management");
 		std::cerr << color::green << "Buffer Management:\n" << color::reset;
 		std::cerr << color::yellow << " --rcv-uring" << color::reset << " <depth> Set io_uring receive queue depth (Allowed values: 2, 4, 6, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, default: auto=dynamic)\n";
 		std::cerr << color::yellow << " --rcvbuf" << color::reset << " <size> Set receive buffer size in bytes(128k, 2m, 1g, or bytes), (default: auto)\n";
@@ -3665,6 +4215,7 @@ void print_full_help() {
 		
 		std::cerr << color::yellow << " --set-rtt" << color::reset << " <ms|s> Set initial RTT seed (default: 290ms). e.g. --set-rtt 150ms or --set-rtt 0.5s\n\n";
 
+                help_section("Debug Options");
 		std::cerr << color::green << "Debug Options:\n" << color::reset;
 		
 		std::cerr << color::yellow << " --debug <mode>" << color::reset
@@ -3697,7 +4248,7 @@ void print_full_help() {
 		std::cerr << "         "
 		          << color::yellow << "strack" << color::reset
 		          << "   Show State-transition output, Ports marked as filtered by initial syn may be get discover when retry\n\n";
-		          
+		help_section("Server Options");
 		std::cerr << color::green << "Server Options:\n" << color::reset;
 		std::cerr << color::yellow << " --server" << color::reset << " Start shiv as a LAN control-panel server (open a browser to run scans remotely)\n";
 		std::cerr << color::yellow << " --server-port" << color::reset << " <port> Public HTTPS port clients connect to (default: 8443). TLS is handled automatically via stunnel\n";
@@ -3706,6 +4257,26 @@ void print_full_help() {
 		std::cerr << "                                            For eg: shiv --server (starts on the default port, prints a ready-to-use https link)\n";
 		std::cerr << "                                            For eg: shiv --server --server-port 9443\n";
 		std::cerr << "                                            For eg: shiv --server --count 5 (5 links on ports 8443-8447)\n\n";
+		
+		help_section("LAN Options");
+		std::cerr << color::green << "LAN Options:\n" << color::reset;
+		std::cerr << color::yellow << " --dualstack" << color::reset << " Group scanned hosts by MAC and compare open ports between IPv4 and IPv6. Needs -sn/-sn6 with -sS\n";
+		std::cerr << "             and at least one IPv4 and one IPv6 target (link-local targets)\n";
+		std::cerr << color::yellow << " --l2-watch" << color::reset << " Passive ARP/NDP/RA change detector; sends nothing. Needs --interface. Runs until Ctrl-C or --time.\n";
+		std::cerr << "             -o <file> appends alerts to a log. Exit code 2 if a HIGH or CRITICAL alert was raised\n";
+		std::cerr << color::yellow << " --l2-baseline" << color::reset << " <file> Compare against this trusted baseline; if the file does not exist, learn and create it\n\n";
+		std::cerr << "                                      For eg: shiv 192.168.1.10 fd00::10 -sn -sS --dualstack -p 22,80,443 --interface eth0\n";
+		std::cerr << "                                      For eg: shiv --l2-watch --interface eth0 --l2-baseline lan.base --time 10m\n";
+		std::cerr << "                                      For eg: shiv --l2-watch --interface eth0 --l2-baseline lan.base -o alerts.log\n\n";
+    std::cerr.rdbuf(real);                  
+    if (mode == Mode::INDEX) {
+        std::cerr << "\nUsage:\n"
+                  << "  shiv --help <number>   show one topic, e.g. shiv --help 6\n"
+                  << "  shiv --help all        show every topic\n\n";
+    } else if (mode == Mode::ONE && want > n) {
+        std::cerr << color::yellow << "No help topic " << want << " (valid: 1-" << n
+                  << "). Run shiv --help for the list.\n" << color::reset;
+    }
 }
 
 void load_signature_config(const std::string &path) {

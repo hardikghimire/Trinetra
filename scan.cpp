@@ -9,6 +9,7 @@
 #include <queue>
 #include <stdexcept>
 #include <netinet/ip_icmp.h>
+#include <netinet/udp.h>
 #include <unordered_set>
 #include <array>
 #include <curl/curl.h>
@@ -23,7 +24,6 @@
 #include <linux/errqueue.h>
 #include "arp_handler.hpp"
 #include "os_detect.hpp"
-
 
 double estimate_scan_duration_ms(size_t batch_probe_volume,
                                   const RateConfig&       rate_cfg,
@@ -58,9 +58,26 @@ double estimate_scan_duration_ms(size_t batch_probe_volume,
 #include <immintrin.h>  
 #else
 #include <emmintrin.h>  
+
+#ifndef IORING_FEAT_MIN_TIMEOUT
+#define IORING_FEAT_MIN_TIMEOUT (1U << 15)
+#endif
 #endif
 
+static std::atomic<uint32_t> g_enetunreach_streak{0};
+static constexpr uint32_t    kEnetUnreachFatalStreak = 8;
+
+static inline bool tx_res_means_disconnect(int res) noexcept {
+    if (res == -ENETDOWN || res == -ENONET) return true;
+    if (res == -ENETUNREACH)
+        return g_enetunreach_streak.fetch_add(1, std::memory_order_relaxed) + 1
+               >= kEnetUnreachFatalStreak;
+    if (res >= 0) g_enetunreach_streak.store(0, std::memory_order_relaxed);
+    return false;
+}
+
 void reset_network_disconnect_flag() {
+    g_enetunreach_streak.store(0, std::memory_order_relaxed);
     if (network_disconnect_flag.exchange(false)) {
         std::lock_guard<std::mutex> lock(cout_mutex);
         std::cerr << "[INFO] Network disconnect flag reset for new target\n";
@@ -82,7 +99,7 @@ inline int64_t steady_minus_system_offset_ns() {
                                         s1.time_since_epoch()).count() + gap_ns / 2;
                 int64_t sys_ns   = std::chrono::duration_cast<std::chrono::nanoseconds>(
                                         sys.time_since_epoch()).count();
-                best_offset_ns = s_mid_ns - sys_ns;   // steady_ns = system_ns + offset
+                best_offset_ns = s_mid_ns - sys_ns;
             }
         }
         return best_offset_ns;
@@ -99,7 +116,6 @@ inline std::chrono::steady_clock::time_point steady_from_system(
         std::chrono::duration_cast<std::chrono::steady_clock::duration>(
             std::chrono::nanoseconds(steady_ns)));
 }
-
 
 namespace color {
     const std::string reset   = "\033[0m";
@@ -126,6 +142,7 @@ std::mutex cout_mutex;
 std::mutex sent_debug_mutex;
 std::atomic<uint32_t> g_tx_ts_seq_v4{0};
 std::atomic<uint32_t> g_tx_ts_seq_v6{0};
+std::atomic<bool> g_tx_ts_desync{false};   // set when user/kernel TX timestamp IDs may differ
 std::atomic<uint64_t> g_precise_tx_hits{0};  
 std::vector<SentPacketDetails> sent_debug_log;
 thread_local std::string* tl_port_output_buf = nullptr;
@@ -138,8 +155,9 @@ thread_local moodycamel::ConcurrentQueue<char*> PacketBufferPool::buffer_queue;
 thread_local std::vector<char> PacketBufferPool::slab;
 thread_local char* PacketBufferPool::slab_start = nullptr;
 thread_local char* PacketBufferPool::slab_end = nullptr;
+thread_local size_t PacketBufferPool::slab_buffers = 0;
+thread_local bool   PacketBufferPool::slab_failed  = false;
 const size_t PacketBufferPool::buffer_size;
-
 
 PacketBufferPool::PacketBufferPool(size_t ports, size_t num_threads, size_t batch_size) :
     max_buffers(get_max_buffer_count(ports, num_threads, batch_size)) {
@@ -173,6 +191,18 @@ void PacketBufferPool::release(char* buffer) {
     }
 }
 
+// Used when the kernel may still hold pointers into this thread's slab:
+// the memory is deliberately leaked and this thread gets no further buffers.
+void PacketBufferPool::abandon_slab() {
+    [[maybe_unused]] auto* leaked = new std::vector<char>(std::move(slab));
+    slab.clear();
+    char* p = nullptr;
+    while (buffer_queue.try_dequeue(p)) {}
+    slab_start   = nullptr;
+    slab_end     = nullptr;
+    slab_buffers = 0;
+    slab_failed  = true;
+}
 
 size_t PacketBufferPool::get_hardware_concurrency_or_default(size_t default_threads) {
     size_t hw_threads = std::thread::hardware_concurrency();
@@ -200,24 +230,290 @@ size_t PacketBufferPool::get_buffer_count(size_t ports, size_t num_threads, size
 size_t PacketBufferPool::get_max_buffer_count(size_t ports, size_t num_threads, size_t batch_size) {
     size_t base_count = get_buffer_count(ports, num_threads, batch_size);
     size_t max_count  = static_cast<size_t>(base_count * g_cong_tune.buf_peak_factor);
-    constexpr size_t HARD_MAX = 65536;            
+    constexpr size_t HARD_MAX = hard_max_buffers;          
     return std::max(base_count, std::min(max_count, HARD_MAX));
 }
 
 void PacketBufferPool::initialize_thread_local_buffers() {
-    if (!slab.empty()) {
+    if (!slab.empty() || slab_failed) {
         return;
     }
 
-    const size_t effective_pool_size = max_buffers;
-    slab.resize(effective_pool_size * buffer_size);
+    const size_t requested = max_buffers.load(std::memory_order_acquire);
+    size_t want = requested;
+    while (want > 0) {
+        try {
+            slab.resize(want * buffer_size);
+            break;
+        } catch (const std::bad_alloc&) {
+            std::vector<char>().swap(slab);
+            want /= 2;
+        }
+    }
 
-    slab_start = slab.data();
-    slab_end = slab_start + slab.size();
+    if (slab.empty()) {
+        slab_failed  = true;
+        slab_buffers = 0;
+        slab_start   = nullptr;
+        slab_end     = nullptr;
+        std::cerr << "[BufferPool] allocation of " << (requested * buffer_size) / (1024 * 1024)
+                  << " MiB failed on this thread; no packet buffers available\n";
+        return;
+    }
+    if (want < requested) {
+        std::cerr << "[BufferPool] low memory: running with " << want << " of "
+                  << requested << " buffers on this thread\n";
+    }
 
-    for (size_t i = 0; i < effective_pool_size; ++i) {
+    slab_buffers = want;
+    slab_start   = slab.data();
+    slab_end     = slab_start + slab.size();
+
+    for (size_t i = 0; i < want; ++i) {
         buffer_queue.enqueue(slab_start + (i * buffer_size));
     }
+}
+
+void PacketBufferPool::raise_capacity(size_t buffers) {
+    buffers = std::min(buffers, hard_max_buffers);
+    size_t current = max_buffers.load(std::memory_order_acquire);
+    while (buffers > current &&
+           !max_buffers.compare_exchange_weak(current, buffers, std::memory_order_acq_rel)) {
+    }
+}
+
+std::atomic<int> g_precheck_policy{static_cast<int>(PrecheckPolicy::AUTO_FIX)};
+
+uint64_t query_available_memory_bytes() {
+    uint64_t avail = 0;
+    {
+        std::ifstream meminfo("/proc/meminfo");
+        std::string key, rest;
+        uint64_t kb = 0;
+        while (meminfo >> key >> kb) {
+            std::getline(meminfo, rest);
+            if (key == "MemAvailable:") {
+                avail = kb * 1024ULL;
+                break;
+            }
+        }
+    }
+    struct rlimit rl{};
+    if (getrlimit(RLIMIT_AS, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY) {
+        const uint64_t cap = static_cast<uint64_t>(rl.rlim_cur);
+        avail = avail ? std::min(avail, cap) : cap;
+    }
+    return avail;
+}
+
+static size_t precheck_required_buffers(size_t chunk, size_t frags) {
+    const size_t peak = chunk * std::max<size_t>(1, frags);
+    return peak + std::max<size_t>(8, peak / 8);
+}
+
+static std::string precheck_fmt_bytes(uint64_t bytes) {
+    char buf[48];
+    if (bytes >= (1ULL << 30))
+        snprintf(buf, sizeof(buf), "%.2f GiB", static_cast<double>(bytes) / static_cast<double>(1ULL << 30));
+    else
+        snprintf(buf, sizeof(buf), "%.1f MiB", static_cast<double>(bytes) / static_cast<double>(1ULL << 20));
+    return std::string(buf);
+}
+
+PrecheckReport run_scan_precheck(const PrecheckInput& in) {
+    PrecheckReport rep;
+    auto add = [&rep](const char* name, PrecheckSeverity sev, uint64_t required, uint64_t available,
+                      const char* unit, std::string detail, std::string remedy) {
+        PrecheckItem item;
+        item.name      = name;
+        item.severity  = sev;
+        item.required  = required;
+        item.available = available;
+        item.unit      = unit;
+        item.detail    = std::move(detail);
+        item.remedy    = std::move(remedy);
+        if (sev > rep.worst) rep.worst = sev;
+        rep.items.push_back(std::move(item));
+    };
+
+    const size_t senders = std::max<size_t>(1, in.concurrent_senders);
+    const size_t ports   = std::max<size_t>(1, in.ports);
+    const size_t ring    = in.send_ring_entries;
+
+    size_t frags = 1;
+    if (in.has_v4) frags = std::max(frags, estimate_fragments_per_packet(in.opts, in.scan_type, false));
+    if (in.has_v6) frags = std::max(frags, estimate_fragments_per_packet(in.opts, in.scan_type, true));
+    rep.frags_per_packet = frags;
+
+    size_t batch = in.batch_size;
+    if (batch == 0) {
+        batch = std::min<size_t>(ports, 256);
+        if (in.auto_fix) {
+            rep.batch_adjusted = true;
+            add("Batch", PrecheckSeverity::WARN, 0, 0, "probes",
+                "batch size was 0, which breaks the port split; using " + std::to_string(batch),
+                "pass a batch size of at least 1");
+        } else {
+            add("Batch", PrecheckSeverity::FATAL, 0, 0, "probes",
+                "batch size is 0, which breaks the port split",
+                "pass a batch size of at least 1");
+        }
+    } else {
+        const size_t nb = (ports + batch - 1) / batch;
+        add("Batch", PrecheckSeverity::OK, batch, 0, "probes",
+            std::to_string(ports) + " ports in " + std::to_string(nb) + " batch(es) per target", "");
+    }
+
+    size_t eff   = std::min(batch, ports);
+    size_t chunk = ring ? std::min(eff, ring) : eff;
+    if (ring) {
+        const size_t chunks = (eff + chunk - 1) / chunk;
+        add("SendRing", PrecheckSeverity::OK, chunk, ring, "entries",
+            "batch sent in " + std::to_string(chunks) + " chunk(s) of at most " + std::to_string(chunk), "");
+    }
+
+    const uint64_t mem_avail = query_available_memory_bytes();
+    rep.available_memory_bytes = mem_avail;
+
+    size_t pool     = in.pool_buffers;
+    size_t peak     = chunk * frags;
+    size_t required = precheck_required_buffers(chunk, frags);
+    const std::string frag_note = frags > 1
+        ? " (" + std::to_string(frags) + " fragments per packet, original and fragment buffers are held together)"
+        : std::string();
+
+    if (required <= pool) {
+        add("BufferPool", PrecheckSeverity::OK, required, pool, "buffers",
+            "chunk of " + std::to_string(chunk) + " probes" + frag_note, "");
+    } else if (peak <= pool) {
+        add("BufferPool", PrecheckSeverity::WARN, required, pool, "buffers",
+            "peak " + std::to_string(peak) + " fits but the headroom for in-flight buffers does not" + frag_note,
+            "raise the pool size or lower the batch size");
+    } else if (!in.auto_fix) {
+        add("BufferPool", PrecheckSeverity::FATAL, required, pool, "buffers",
+            "peak demand " + std::to_string(peak) + " exceeds the pool, so every chunk will be dropped" + frag_note,
+            "lower the batch size or reduce fragmentation");
+    } else {
+        const uint64_t budget = mem_avail ? (mem_avail / 2) / senders : UINT64_MAX;
+        const bool over_hard  = required > PacketBufferPool::hard_max_buffers;
+        const bool fits_mem   = PacketBufferPool::slab_bytes_for(required) <= budget;
+        if (!over_hard && fits_mem) {
+            add("BufferPool", PrecheckSeverity::WARN, required, pool, "buffers",
+                "pool grown from " + std::to_string(pool) + " to " + std::to_string(required) + " buffers" + frag_note, "");
+            pool = required;
+            rep.pool_adjusted = true;
+        } else {
+            size_t c = chunk;
+            while (c > 1 && precheck_required_buffers(c, frags) > pool)
+                c = std::min(c - 1, c - c / 8);
+            if (c * frags <= pool) {
+                const size_t old_batch = batch;
+                batch = c;
+                eff   = std::min(batch, ports);
+                chunk = c;
+                peak  = chunk * frags;
+                required = precheck_required_buffers(chunk, frags);
+                rep.batch_adjusted = true;
+                add("BufferPool", PrecheckSeverity::WARN, required, pool, "buffers",
+                    "batch lowered from " + std::to_string(old_batch) + " to " + std::to_string(batch) +
+                    (over_hard ? "; the required pool would exceed the " + std::to_string(PacketBufferPool::hard_max_buffers) + " buffer limit" : "; not enough free memory to grow the pool") + frag_note,
+                    "");
+            } else {
+                add("BufferPool", PrecheckSeverity::FATAL, required, pool, "buffers",
+                    "a single probe needs " + std::to_string(frags) + " buffers and the pool cannot grow" + frag_note,
+                    "reduce fragmentation or free memory");
+            }
+        }
+    }
+
+    rep.effective_pool_buffers = pool;
+    rep.peak_buffers           = peak;
+    rep.required_buffers       = required;
+
+    const uint64_t slab  = PacketBufferPool::slab_bytes_for(pool);
+    const uint64_t state = static_cast<uint64_t>(ports) * PRECHECK_PER_PORT_STATE_BYTES;
+    const uint64_t total = (slab + state) * senders;
+    rep.slab_bytes_per_sender = slab;
+    rep.total_memory_bytes    = total;
+    {
+        const std::string mem_detail = std::to_string(senders) + " sender(s) x (" +
+            precheck_fmt_bytes(slab) + " pool + " + precheck_fmt_bytes(state) + " port state) = " +
+            precheck_fmt_bytes(total);
+        if (mem_avail == 0) {
+            add("Memory", PrecheckSeverity::OK, total, 0, "bytes",
+                mem_detail + "; free memory unknown, check skipped", "");
+        } else if (total * 100 > mem_avail * 95) {
+            add("Memory", PrecheckSeverity::FATAL, total, mem_avail, "bytes",
+                mem_detail + " exceeds 95% of available memory (" + precheck_fmt_bytes(mem_avail) + ")",
+                "reduce worker threads or the batch size, or free memory");
+        } else if (total * 10 > mem_avail * 6) {
+            add("Memory", PrecheckSeverity::WARN, total, mem_avail, "bytes",
+                mem_detail + " exceeds 60% of available memory (" + precheck_fmt_bytes(mem_avail) + ")",
+                "reduce worker threads or the batch size");
+        } else {
+            add("Memory", PrecheckSeverity::OK, total, mem_avail, "bytes",
+                mem_detail + " of " + precheck_fmt_bytes(mem_avail) + " available", "");
+        }
+    }
+
+    {
+        const size_t qcap = GlobalRecvCtx::TARGET_QUEUE_CAP;
+        if (eff > qcap) {
+            add("RxQueue", PrecheckSeverity::WARN, eff, qcap, "packets",
+                "up to " + std::to_string(eff) + " replies can arrive in one burst and the per-target queue holds " +
+                std::to_string(qcap) + "; overflow is dropped before it is processed",
+                "use a batch size of " + std::to_string(qcap) + " or less");
+        } else {
+            add("RxQueue", PrecheckSeverity::OK, eff, qcap, "packets", "reply burst fits the per-target queue", "");
+        }
+    }
+
+    {
+        const uint64_t rcv   = in.user_rcvbuf_size > 0 ? static_cast<uint64_t>(in.user_rcvbuf_size)
+                                                       : PRECHECK_DEFAULT_RCVBUF_BYTES;
+        const uint64_t cap   = rcv / PRECHECK_RX_SKB_TRUESIZE;
+        const uint64_t burst = static_cast<uint64_t>(eff) * senders;
+        if (burst > cap) {
+            add("RxSocket", PrecheckSeverity::WARN, burst, cap, "packets",
+                "a reply burst from all senders can exceed the kernel receive buffer (" + precheck_fmt_bytes(rcv) + ")",
+                "raise the receive buffer or lower the batch size");
+        } else {
+            add("RxSocket", PrecheckSeverity::OK, burst, cap, "packets",
+                "kernel receive buffer is " + precheck_fmt_bytes(rcv), "");
+        }
+    }
+
+    rep.effective_batch_size = rep.batch_adjusted ? batch : in.batch_size;
+    return rep;
+}
+
+void print_precheck_report(const PrecheckReport& r, bool verbose) {
+    if (r.items.empty()) return;
+    if (!verbose && r.worst == PrecheckSeverity::OK) return;
+
+    std::lock_guard<std::mutex> lock(cout_mutex);
+    std::cout << "\nPrecheck\n";
+    for (const auto& it : r.items) {
+        if (!verbose && it.severity == PrecheckSeverity::OK) continue;
+        const char* tag = "OK";
+        const std::string* col = &color::green;
+        if (it.severity == PrecheckSeverity::WARN)  { tag = "WARN"; col = &color::yellow; }
+        if (it.severity == PrecheckSeverity::FATAL) { tag = "FAIL"; col = &color::red; }
+        std::cout << "  -> " << *col << std::left << std::setw(5) << tag << color::reset
+                  << std::setw(11) << it.name << std::right;
+        if (it.available > 0)
+            std::cout << "| need " << it.required << " / have " << it.available << " " << it.unit;
+        std::cout << "\n";
+        if (!it.detail.empty())
+            std::cout << "                     " << it.detail << "\n";
+        if (!it.remedy.empty() && it.severity != PrecheckSeverity::OK)
+            std::cout << "                     fix: " << it.remedy << "\n";
+    }
+    std::cout << "  -> plan  : batch=" << r.effective_batch_size
+              << " pool=" << r.effective_pool_buffers
+              << " fragments/packet=" << r.frags_per_packet
+              << " peak=" << r.peak_buffers
+              << " memory=" << precheck_fmt_bytes(r.total_memory_bytes) << "\n";
 }
 
 static void print_output_unlocked(PrintOutputType type,
@@ -231,13 +527,12 @@ static void print_output_unlocked(PrintOutputType type,
     auto format_time = []() -> std::string {
         time_t now = time(nullptr);
         struct tm t;
-        localtime_r(&now, &t);  // Thread-safe version
+        localtime_r(&now, &t);
         char buf[100];
         strftime(buf, sizeof(buf), "%a %b %d %H:%M:%S %Y", &t);
         return std::string(buf);
     };
 
-    // Returns a raw (uncolored) state word for column-width calculations
     auto raw_state = [](const std::string& s) -> std::string {
         if (s == "open")       return "open";
         if (s == "closed")     return "closed";
@@ -247,13 +542,13 @@ static void print_output_unlocked(PrintOutputType type,
         return s;
     };
 
-    // Returns a colored state word
     auto colored_state = [&](const std::string& s) -> std::string {
         if (s == "open")       return color::green      + "open"        + color::reset;
         if (s == "closed")     return color::red        + "closed"      + color::reset;
         if (s == "filtered")   return color::yellow     + "filtered"    + color::reset;
         if (s == "confused")   return color::yellow     + "confused"    + color::reset;
         if (s == "unfiltered") return color::green_yellow + "unfiltered" + color::reset;
+        if (s == "confused") return color::yellow + "confused" + color::reset;
         return s;
     };
    
@@ -265,19 +560,16 @@ static void print_output_unlocked(PrintOutputType type,
 
         std::string raw = raw_state(st);
         std::string col = colored_state(st);
-        const int STATE_W = (raw == "unfiltered") ? 13 : 10;
+        const int STATE_W = (raw == "confused") ? 10 : ((raw == "unfiltered") ? 13 : 10);
 
-        // Pad port column
         std::string port_num = std::to_string(port);
-	std::string colored_port = color::yellow + port_num + color::reset + "/tcp";
+	std::string colored_port = color::yellow + port_num + color::reset + l4_suffix();
 	std::cout << std::left << colored_port << std::string(PORT_W > (int)port_str.size() ? PORT_W - port_str.size() : 0, ' ');
 
-        // Print colored state then manually pad to STATE_W based on raw length
         std::cout << col;
         int pad = STATE_W - static_cast<int>(raw.size());
         if (pad > 0) std::cout << std::string(pad, ' ');
 
-        // Service + icon
         std::cout << svc;
         if (!extra.empty()) std::cout << "  " << color::dim << extra << color::reset;
         std::cout << "\n";
@@ -285,9 +577,6 @@ static void print_output_unlocked(PrintOutputType type,
 
     switch (type) {
 
-        // ── OVERALL_HEADER ───────────────────────────────────────────────────
-        // Called for multi-IP scans before the loop starts.
-        // nmap style: "Starting Shiv at <timestamp>"
         case PrintOutputType::OVERALL_HEADER: {
             if (print_timestamp) {
                 std::cout << "\n" << "Starting " << color::bold << "Shiv" << color::reset
@@ -297,9 +586,6 @@ static void print_output_unlocked(PrintOutputType type,
             break;
         }
 
-        // ── SCAN_HEADER ──────────────────────────────────────────────────────
-        // Called for single-IP scans (fires instead of OVERALL_HEADER).
-        // Same banner.
         case PrintOutputType::SCAN_HEADER: {
             if (print_timestamp) {
                 std::cout << "\n" << "Starting " << color::bold << "Shiv" << color::reset
@@ -309,8 +595,6 @@ static void print_output_unlocked(PrintOutputType type,
             break;
         }
 
-        // ── HOST_HEADER ──────────────────────────────────────────────────────
-        // "Shiv scan report for <hostname> (<ip>)"
         case PrintOutputType::HOST_HEADER: {
             if (!ip.empty()) {
                 std::string hostname = reverse_dns_lookup(ip);
@@ -349,8 +633,6 @@ static void print_output_unlocked(PrintOutputType type,
             break;
         }
 
-        // ── PORT_TABLE_HEADER ────────────────────────────────────────────────
-        // Column header: PORT  STATE  SERVICE
         case PrintOutputType::PORT_TABLE_HEADER: {
             std::cout << color::bold
                       << std::left << std::setw(10) << "PORT"
@@ -360,21 +642,16 @@ static void print_output_unlocked(PrintOutputType type,
             break;
         }
 
-        // ── PORT_RESULT ──────────────────────────────────────────────────────
-        // Every port discovery event (open / filtered few / closed individual).
         case PrintOutputType::PORT_RESULT: {
-            std::string port_str = std::to_string(port) + "/tcp";
+            std::string port_str = std::to_string(port) + l4_suffix();
             std::string extra;
 
-            // AFTER
 	    if (state == "unfiltered") {
 	        extra = "ACK";
 	    } else if (state == "confused") {
-	        // extra intentionally left empty — scan type no longer shown next to service
 	    } else if (window_size > 0) {
 	        extra = "WINDOW:" + std::to_string(window_size);
 	    }
-	    // ← icmp_note (not_shown_message) intentionally NOT put into extra here
 
 	    if (state == "open" || state == "confused" || state == "unfiltered" || show_service) {
 		print_port_line(port_str, state, service, extra);
@@ -382,10 +659,8 @@ static void print_output_unlocked(PrintOutputType type,
             break;
         }
 
-        // ── PORT_RESULT_CUSTOM ───────────────────────────────────────────────
-        // Same layout as PORT_RESULT; handles WINDOW scan and non-SYN closed display.
         case PrintOutputType::PORT_RESULT_CUSTOM: {
-            std::string port_str = std::to_string(port) + "/tcp";
+            std::string port_str = std::to_string(port) + l4_suffix();
             std::string extra;
 
             if (state == "confused") {
@@ -405,15 +680,10 @@ static void print_output_unlocked(PrintOutputType type,
             break;
         }
 
-        // ── SCAN_SUMMARY ─────────────────────────────────────────────────────
-        // In nmap style the port table IS the summary.
-        // NOT_SHOWN_MESSAGE carries filtered/closed counts, so nothing more needed here.
         case PrintOutputType::SCAN_SUMMARY: {
             break;
         }
 
-        // ── SCAN_TIMING ──────────────────────────────────────────────────────
-        // "Duration           : 14.69s"
         case PrintOutputType::SCAN_TIMING: {
             std::cout << std::left << std::setw(15) << "Duration"
                       << ": ";
@@ -445,9 +715,6 @@ static void print_output_unlocked(PrintOutputType type,
             break;
         }
 
-        // ── RTT_INFO ─────────────────────────────────────────────────────────
-        // "RTT                      : 0.274s"
-        // elapsed_seconds is passed in milliseconds (result.learned_rtt_ms).
         case PrintOutputType::RTT_INFO: {
             std::cout << std::left << std::setw(15) << "RTT"
                       << ": ";
@@ -460,12 +727,9 @@ static void print_output_unlocked(PrintOutputType type,
             break;
         }
 
-        // ── MAC_ADDRESS ──────────────────────────────────────────────────────
-        // "MAC Address : aa:bb:cc:dd:ee:ff (Vendor)"
         case PrintOutputType::MAC_ADDRESS: {
 	    if (!mac_address.empty()) {
 		std::string v = vendor;
-		// trim trailing whitespace/newlines from vendor
 		while (!v.empty() && (v.back() == '\n' || v.back() == '\r' || v.back() == ' '))
 		    v.pop_back();
 
@@ -478,8 +742,6 @@ static void print_output_unlocked(PrintOutputType type,
 	    break;
 	}
 
-        // ── OVERALL_COMPLETION ───────────────────────────────────────────────
-        // Emits duration + response-rate stats at the very end (single-IP path).
         case PrintOutputType::OVERALL_COMPLETION: {
             size_t total_ports_scanned = open_count + closed_count + filtered_count;
             double response_rate = total_ports_scanned > 0
@@ -496,8 +758,6 @@ static void print_output_unlocked(PrintOutputType type,
             break;
         }
 
-        // ── THREAD_SUMMARY ───────────────────────────────────────────────────
-        // Final line after all IPs done in multi-IP mode.
         case PrintOutputType::THREAD_SUMMARY: {
             std::cout << "\n" << color::bold << scan_name << color::reset
                       << " done: " << host_count
@@ -510,8 +770,6 @@ static void print_output_unlocked(PrintOutputType type,
             break;
         }
 
-        // ── MULTI_IP_SEPARATOR ───────────────────────────────────────────────
-        // Thin divider between hosts in multi-IP scans.
         case PrintOutputType::MULTI_IP_SEPARATOR: {
             std::cout << "\n" << color::dim
                       << std::string(50, '-')
@@ -519,10 +777,8 @@ static void print_output_unlocked(PrintOutputType type,
             break;
         }
 
-        // ── DOWN_HOSTS_SUMMARY ───────────────────────────────────────────────
-        // "Note: N host(s) down (no ARP response)"
         case PrintOutputType::DOWN_HOSTS_SUMMARY: {
-            if (open_count > 0) {   // open_count is repurposed as down-host count here
+            if (open_count > 0) {
                 if (host_count > 1) {
                     std::cout << color::yellow
                               << "Note: " << open_count
@@ -536,21 +792,19 @@ static void print_output_unlocked(PrintOutputType type,
             }
             break;
         }
-
-        // ── NOT_SHOWN_MESSAGE ────────────────────────────────────────────────
-        // "Not shown      : 994 filtered tcp ports (no-response), 4 closed tcp ports (reset)"
         case PrintOutputType::NOT_SHOWN_MESSAGE: {
 	    if (!not_shown_message.empty()) {
 		std::string msg = not_shown_message;
-
-		// color (reset) → red
 		std::string from_reset = "(reset)";
 		std::string to_reset   = color::red + "(reset)" + color::reset;
 		size_t pos = msg.find(from_reset);
 		if (pos != std::string::npos)
 		    msg.replace(pos, from_reset.size(), to_reset);
-
-		// color (no response) → yellow
+		std::string from_pu = "(port-unreachable)";
+		std::string to_pu   = color::red + "(port-unreachable)" + color::reset;
+		pos = msg.find(from_pu);
+		if (pos != std::string::npos)
+		    msg.replace(pos, from_pu.size(), to_pu);
 		std::string from_noresp = "(no response)";
 		std::string to_noresp   = color::yellow + "(no response)" + color::reset;
 		pos = msg.find(from_noresp);
@@ -563,7 +817,6 @@ static void print_output_unlocked(PrintOutputType type,
 	    break;
 	}
 
-        // ── INTERRUPTION_MESSAGE ─────────────────────────────────────────────
         case PrintOutputType::INTERRUPTION_MESSAGE: {
             std::cout << "\n" << color::red
                       << "Scan interrupted by user."
@@ -571,7 +824,6 @@ static void print_output_unlocked(PrintOutputType type,
             break;
         }
 
-        // ── HOST_STATUS ──────────────────────────────────────────────────────
         case PrintOutputType::HOST_STATUS: {
             break;
         }
@@ -579,7 +831,6 @@ static void print_output_unlocked(PrintOutputType type,
 
     std::cout << std::flush;
 }
-
 
 void print_output(PrintOutputType type,
                  const std::string& ip, uint16_t port, const std::string& state, const std::string& service,
@@ -607,8 +858,8 @@ std::string capture_output(PrintOutputType type,
 {
     std::ostringstream oss;
     {
-        std::lock_guard<std::mutex> lock(cout_mutex);   // held once; the unlocked body is called below
-        struct RdbufGuard {                              // restore cout even if the call throws
+        std::lock_guard<std::mutex> lock(cout_mutex);
+        struct RdbufGuard {
             std::streambuf* old;
             explicit RdbufGuard(std::streambuf* b) : old(std::cout.rdbuf(b)) {}
             ~RdbufGuard() { std::cout.rdbuf(old); }
@@ -622,6 +873,81 @@ std::string capture_output(PrintOutputType type,
     
 }
 
+static size_t state_term_width() {
+    struct winsize ws{};
+    if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_col >= 20 && ws.ws_col <= 1000)
+        return ws.ws_col;
+    if (const char* c = std::getenv("COLUMNS")) {
+        char* end = nullptr;
+        long v = std::strtol(c, &end, 10);
+        if (end != c && v >= 20 && v <= 1000) return static_cast<size_t>(v);
+    }
+    return 80;
+}
+
+static void emit_state_block(std::ostringstream& out, const char* label,
+                             const std::string& col, std::vector<uint16_t> ports) {
+    if (ports.empty()) return;
+    std::sort(ports.begin(), ports.end());
+    ports.erase(std::unique(ports.begin(), ports.end()), ports.end());
+
+    constexpr size_t INLINE_MAX = 10;
+    constexpr size_t LABEL_W    = 15;
+    const size_t     label_len  = strlen(label);
+    out << '\n' << col << label << color::reset
+        << std::string(label_len < LABEL_W ? LABEL_W - label_len : 1, ' ') << ": ";
+
+    if (ports.size() <= INLINE_MAX) {
+        for (size_t i = 0; i < ports.size(); ++i) {
+            if (i) out << ", ";
+            out << ports[i];
+        }
+        out << '\n';
+        return;
+    }
+
+    out << ports.size() << " ports\n";
+    constexpr size_t gap = 2, indent = 2;
+    const size_t digits = std::to_string(ports.back()).size();
+    const size_t width  = state_term_width();
+    size_t cols = (width > indent + digits) ? (width - indent + gap) / (digits + gap) : 1;
+    if (cols < 1) cols = 1;
+    for (size_t i = 0; i < ports.size(); ++i) {
+        if (i % cols == 0) out << std::string(indent, ' ');
+        out << std::right << std::setw(static_cast<int>(digits)) << ports[i];
+        out << ((((i + 1) % cols == 0) || (i + 1 == ports.size())) ? "\n" : std::string(gap, ' '));
+    }
+}
+
+void print_state_ports(RecPross& result, ScanType scan_type) {
+    const uint8_t mask = g_state_mask.load(std::memory_order_relaxed);
+    if (mask == 0) return;
+    auto take = [](std::vector<uint16_t>& v) { std::vector<uint16_t> t; t.swap(v); return t; };
+    std::vector<uint16_t> closed     = take(result.closed_list);
+    std::vector<uint16_t> unfiltered = take(result.unfiltered_list);
+
+    const bool rst_scan = PacketTask::expects_rst_response(scan_type);
+    std::ostringstream out;
+    const bool udp = (scan_type == ScanType::UDP);
+    if (mask & STATE_CLOSED)                                  
+        emit_state_block(out, "closed", color::red, std::move(closed));
+    if ((mask & STATE_FILTERED) && !rst_scan)
+        emit_state_block(out, "filtered", color::yellow, result.filtered_ports);
+    if ((mask & STATE_UNFILTERED) && scan_type == ScanType::ACK)
+        emit_state_block(out, "unfiltered", color::green_yellow, std::move(unfiltered));
+    if (mask & STATE_CONFUSED) {
+        if (udp)
+            emit_state_block(out, "confused", color::yellow, result.open_filtered_ports);
+        else if (rst_scan || !(mask & STATE_FILTERED))
+            emit_state_block(out, "confused", color::yellow, result.filtered_ports);
+    }
+
+    const std::string text = out.str();
+    if (text.empty()) return;
+    std::lock_guard<std::mutex> lock(cout_mutex);
+    std::cout << text << std::flush;
+}
+
 uint32_t get_local_ip(const char *remote_ip) {
     static std::unordered_map<uint32_t, uint32_t> local_ip_cache;
     static std::shared_mutex cache_mutex;
@@ -629,7 +955,6 @@ uint32_t get_local_ip(const char *remote_ip) {
     struct in_addr addr{};
     if (inet_pton(AF_INET, remote_ip, &addr) <= 0) return 0;
 
-    // Use first 3 octets as subnet key (cache per /24)
     uint32_t subnet_key = ntohl(addr.s_addr) >> 8;
 
     {
@@ -662,7 +987,7 @@ static size_t build_hop_by_hop_header(uint8_t* buf, size_t cap,
                                        uint8_t next_header,
                                        const Ipv6ExtHeaderOptions& o) {
     if (!o.use_hop_opts) return 0;
-    size_t pos = 2;   // buf[0]=next header, buf[1]=ext len — filled in at the end
+    size_t pos = 2;
 
     switch (o.hop_kind) {
         case HopOptKind::ALERT:
@@ -696,13 +1021,13 @@ static size_t build_hop_by_hop_header(uint8_t* buf, size_t cap,
         case HopOptKind::UNKNOWN:
             if (pos + 2 <= cap) {
                 buf[pos++] = o.hop_unknown_type;
-                buf[pos++] = 0;                    // zero-length data
+                buf[pos++] = 0;
             }
             break;
         default: break;
     }
 
-    while (pos % 8 != 0) {                         // pad header to a multiple of 8
+    while (pos % 8 != 0) {
         size_t need = 8 - (pos % 8);
         if (need == 1) { buf[pos++] = IP6OPT_PAD1_T; }
         else {
@@ -714,11 +1039,10 @@ static size_t build_hop_by_hop_header(uint8_t* buf, size_t cap,
     }
 
     buf[0] = next_header;
-    buf[1] = static_cast<uint8_t>((pos / 8) - 1);  // ip6h_len: 8-byte units minus first 8
+    buf[1] = static_cast<uint8_t>((pos / 8) - 1);
     return pos;
 }
 
-// Destination Options counterpart of build_hop_by_hop_header().
 static size_t build_dest_options_header(uint8_t* buf, size_t cap,
                                          uint8_t next_header,
                                          const Ipv6ExtHeaderOptions& o) {
@@ -755,7 +1079,7 @@ static size_t build_dest_options_header(uint8_t* buf, size_t cap,
         }
         case DestOptKind::MALFORMED:
             if (pos + 6 <= cap) {
-                buf[pos++] = 0x8E;   // unrecognized type, "discard silently" action bits
+                buf[pos++] = 0x8E;
                 buf[pos++] = 40;
                 memset(buf + pos, 0xAA, 4); pos += 4;
             }
@@ -789,7 +1113,7 @@ static size_t build_routing_header(uint8_t* buf, size_t cap,
                                     uint8_t next_header,
                                     const Ipv6ExtHeaderOptions& o) {
     if (!o.use_route_hdr) return 0;
-    size_t pos = 4;   // [0]=next hdr [1]=hdr ext len [2]=routing type [3]=segments left
+    size_t pos = 4;
     uint8_t routing_type  = 0;
     uint8_t segments_left = 0;
 
@@ -798,17 +1122,17 @@ static size_t build_routing_header(uint8_t* buf, size_t cap,
             routing_type = IP6_ROUTE_TYPE0;
             uint32_t n = std::min(o.route_segments, IP6_ROUTE_SEG_MAX);
             segments_left = static_cast<uint8_t>(n);
-            if (pos + 4 <= cap) { memset(buf + pos, 0, 4); pos += 4; }   // reserved
+            if (pos + 4 <= cap) { memset(buf + pos, 0, 4); pos += 4; }
             for (uint32_t i = 0; i < n && pos + 16 <= cap; ++i) {
-                memset(buf + pos, 0, 16); pos += 16;                    // placeholder waypoint
+                memset(buf + pos, 0, 16); pos += 16;
             }
             break;
         }
         case RouteHdrType::TYPE2: {
             routing_type  = IP6_ROUTE_TYPE2;
-            segments_left = 1;                                         // RFC 6275: always 1
-            if (pos + 4 <= cap)  { memset(buf + pos, 0, 4);  pos += 4; }  // reserved
-            if (pos + 16 <= cap) { memset(buf + pos, 0, 16); pos += 16; } // home address
+            segments_left = 1;
+            if (pos + 4 <= cap)  { memset(buf + pos, 0, 4);  pos += 4; }
+            if (pos + 16 <= cap) { memset(buf + pos, 0, 16); pos += 16; }
             break;
         }
         case RouteHdrType::SRH: {
@@ -818,24 +1142,22 @@ static size_t build_routing_header(uint8_t* buf, size_t cap,
             segments_left = static_cast<uint8_t>(n);
             if (pos + 4 <= cap) {
                 buf[pos++] = last_entry;
-                buf[pos++] = 0;              // flags
-                buf[pos++] = 0; buf[pos++] = 0;  // tag
+                buf[pos++] = 0;
+                buf[pos++] = 0; buf[pos++] = 0;
             }
             for (uint32_t i = 0; i < n && pos + 16 <= cap; ++i) {
-                memset(buf + pos, 0, 16); pos += 16;                    // Segment List[i]
+                memset(buf + pos, 0, 16); pos += 16;
             }
             break;
         }
         case RouteHdrType::INVALID:
             routing_type  = o.route_raw_type;
             segments_left = static_cast<uint8_t>(std::min(o.route_segments, IP6_ROUTE_SEG_MAX));
-            // No type-specific data: an unrecognized routing type with a
-            // bare 4-byte header is itself the test case.
             break;
         default: break;
     }
 
-    while (pos % 8 != 0 && pos < cap) buf[pos++] = 0;   // pad to 8-byte multiple like every other ext hdr here
+    while (pos % 8 != 0 && pos < cap) buf[pos++] = 0;
 
     buf[0] = next_header;
     buf[1] = static_cast<uint8_t>((pos / 8) - 1);
@@ -844,16 +1166,14 @@ static size_t build_routing_header(uint8_t* buf, size_t cap,
     return pos;
 }
 
-// Authentication Header (RFC 4302). ICV is a placeholder (no real key
-// material — this is a probe, not an authenticated session).
 static size_t build_ah_header(uint8_t* buf, size_t cap,
                                uint8_t next_header,
                                const Ipv6ExtHeaderOptions& o,
                                std::mt19937& rng) {
     if (!o.use_ah) return 0;
 
-    size_t icv_len = (o.ah_mode == AhMode::NOICV) ? 0 : 12;  // HMAC-96 style truncated ICV
-    size_t total = 12 + icv_len;                             // fixed fields (1+1+2+4+4) + ICV
+    size_t icv_len = (o.ah_mode == AhMode::NOICV) ? 0 : 12;
+    size_t total = 12 + icv_len;
     if (total > cap) return 0;
     if (total % 8 != 0) {
         size_t pad = 8 - (total % 8);
@@ -864,42 +1184,43 @@ static size_t build_ah_header(uint8_t* buf, size_t cap,
     size_t pos = 0;
     buf[pos++] = next_header;
 
-    uint8_t payload_len = static_cast<uint8_t>((total / 4) - 2);  // RFC 4302 §2.2
-    if (o.ah_mode == AhMode::BADLEN) payload_len = static_cast<uint8_t>(payload_len + 5);  // deliberately wrong
+    uint8_t payload_len = static_cast<uint8_t>((total / 4) - 2);
+    if (o.ah_mode == AhMode::BADLEN) payload_len = static_cast<uint8_t>(payload_len + 5);
     buf[pos++] = payload_len;
-    buf[pos++] = 0; buf[pos++] = 0;                                // reserved
+    buf[pos++] = 0; buf[pos++] = 0;
 
     uint32_t spi = 0x1000u + (rng() & 0xFFFFu);
-    if (o.ah_mode == AhMode::BADSPI) spi = 0;                       // RFC 4302 §2.4: 0 is reserved/invalid
+    if (o.ah_mode == AhMode::BADSPI) spi = 0;
     uint32_t spi_n = htonl(spi);
     memcpy(buf + pos, &spi_n, 4); pos += 4;
 
-    uint32_t seq = (o.ah_mode == AhMode::SEQ0) ? 0 : 1;              // RFC 4302 §2.5.1: real senders never emit 0
+    uint32_t seq = (o.ah_mode == AhMode::SEQ0) ? 0 : 1;
     uint32_t seq_n = htonl(seq);
     memcpy(buf + pos, &seq_n, 4); pos += 4;
 
     for (size_t i = 0; i < icv_len && pos < cap; ++i)
-        buf[pos++] = static_cast<uint8_t>(rng());                   // placeholder ICV
+        buf[pos++] = static_cast<uint8_t>(rng());
 
-    while (pos < total && pos < cap) buf[pos++] = 0;                // pad to computed total
+    while (pos < total && pos < cap) buf[pos++] = 0;
     return pos;
 }
 
 static size_t build_esp_header(uint8_t* buf, size_t cap,
                                 const Ipv6ExtHeaderOptions& o,
-                                std::mt19937& rng) {
+                                std::mt19937& rng,
+                                uint8_t inner_proto = IPPROTO_TCP) {
     if (!o.use_esp) return 0;
 
-    size_t iv_len = 8;                                     // typical block-cipher IV size
+    size_t iv_len = 8;
     if (o.esp_mode == EspMode::NOIV)      iv_len = 0;
-    if (o.esp_mode == EspMode::MALFORMED) iv_len = 3;       // non-block-aligned on purpose
+    if (o.esp_mode == EspMode::MALFORMED) iv_len = 3;
 
-    size_t total = 8 + iv_len + 2;                          // SPI+Seq(8) + IV + padlen(1)+next-hdr(1)
+    size_t total = 8 + iv_len + 2;
     if (total > cap) return 0;
 
     size_t pos = 0;
     uint32_t spi = 0x2000u + (rng() & 0xFFFFu);
-    if (o.esp_mode == EspMode::BADSPI) spi = 0;              // RFC 4303 §2.1: 0 reserved/invalid
+    if (o.esp_mode == EspMode::BADSPI) spi = 0;
     uint32_t spi_n = htonl(spi);
     memcpy(buf + pos, &spi_n, 4); pos += 4;
     uint32_t seq_n = htonl(1);
@@ -908,23 +1229,31 @@ static size_t build_esp_header(uint8_t* buf, size_t cap,
     for (size_t i = 0; i < iv_len && pos < cap; ++i)
         buf[pos++] = static_cast<uint8_t>(rng());
 
-    buf[pos++] = (o.esp_mode == EspMode::BADPAD) ? 0x2A : 0x00;  // pad length (real padding is 1,2,3..N; 0x2A lies)
-    buf[pos++] = IPPROTO_TCP;                                    // trailer's "next header": what follows is TCP
+    buf[pos++] = (o.esp_mode == EspMode::BADPAD) ? 0x2A : 0x00;
+    buf[pos++] = inner_proto;
 
     if (o.esp_mode == EspMode::MALFORMED)
-        pos = std::max<size_t>(pos - 2, 8);   // truncate: declare framing the body doesn't actually have
+        pos = std::max<size_t>(pos - 2, 8);
 
     return pos;
 }
 
-// Exact length of the IPv6 extension-header chain build_packet() will emit.  It calls the very
-// same builders (lengths never depend on the RNG) and mirrors the --chain dup/unknown handling.
+static inline std::string ip4_to_string(const in_addr& a) {
+    char b[INET_ADDRSTRLEN];
+    return inet_ntop(AF_INET, &a, b, sizeof b) ? std::string(b) : std::string("?");
+}
+
+static inline uint32_t probe_ack_advance(ScanType t) {
+    const uint8_t f = PacketTask::get_flags_for_scan_type(t);
+    return (f & (TH_SYN | TH_FIN)) ? 1u : 0u;
+}
+
 size_t estimate_ipv6_ext_bytes(const TcpBuildOptions& opts) {
     const Ipv6ExtHeaderOptions& v6ext = opts.ipv6_ext_opts;
     if (!(v6ext.use_hop_opts || v6ext.use_dest_opts || v6ext.use_route_hdr ||
           v6ext.use_ah || v6ext.use_esp))
         return 0;
-    std::mt19937 rng(0);                       // only fills placeholder bytes
+    std::mt19937 rng(0);
     uint8_t buf[IP6_EXT_HDR_CAP];
     struct Hdr { size_t len; uint8_t proto; };
     std::vector<Hdr> hdrs;
@@ -935,7 +1264,7 @@ size_t estimate_ipv6_ext_bytes(const TcpBuildOptions& opts) {
     add(build_ah_header(buf, IP6_EXT_HDR_CAP, IPPROTO_TCP, v6ext, rng),      IPPROTO_AH);
     add(build_esp_header(buf, IP6_EXT_HDR_CAP, v6ext, rng),                  IPPROTO_ESP);
 
-    constexpr size_t CHAIN_EXTRA_BUFS = 8;     // == IP6_CHAIN_EXTRA_BUFS inside build_packet()
+    constexpr size_t CHAIN_EXTRA_BUFS = 8;
     size_t total = 0;
     for (const auto& h : hdrs) total += h.len;
     if (v6ext.chain_mode == ChainMode::DUP) {
@@ -948,16 +1277,550 @@ size_t estimate_ipv6_ext_bytes(const TcpBuildOptions& opts) {
     if (v6ext.chain_mode == ChainMode::UNKNOWN) total += 8;
     return total;
 }
+static inline uint32_t inet_sum16(const void* p, size_t n, uint32_t sum) {
+    const uint8_t* b = static_cast<const uint8_t*>(p);
+    for (; n >= 2; n -= 2, b += 2) { uint16_t w; std::memcpy(&w, b, 2); sum += w; }
+    if (n) { uint16_t w = 0; std::memcpy(&w, b, 1); sum += w; }
+    return sum;
+}
+static inline uint16_t inet_fold(uint32_t sum) {
+    while (sum >> 16) sum = (sum & 0xFFFFu) + (sum >> 16);
+    return static_cast<uint16_t>(~sum);
+}
+static std::string udp_bytes(std::initializer_list<unsigned> v) {
+    std::string s;
+    s.reserve(v.size());
+    for (unsigned b : v) s.push_back(static_cast<char>(b & 0xFFu));
+    return s;
+}
+
+static const std::unordered_map<uint16_t, std::string>& udp_probe_table() {
+    static const std::unordered_map<uint16_t, std::string> table = {
+        {53,   udp_bytes({0x5A,0x17, 0x10,0x00, 0,0, 0,0, 0,0, 0,0})},
+        {69,   udp_bytes({0,1}) + "shiv-probe" + std::string(1, '\0') + "octet" + std::string(1, '\0')},
+        {111,  udp_bytes({0x53,0x48,0x49,0x56, 0,0,0,0, 0,0,0,2, 0,1,0x86,0xA0, 0,0,0,2,
+                          0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0})},
+        {123,  []{ std::string s(48, '\0'); s[0] = 0x1B;
+                   const unsigned x[8] = {0xE7,0x7A,0x31,0x5B, 0x53,0x48,0x49,0x56};
+                   for (int i = 0; i < 8; ++i) s[40 + i] = static_cast<char>(x[i]);
+                   return s; }()},
+        {137,  std::string("\x82\x28\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x20", 13) + "CK" +
+               std::string(30, 'A') + std::string("\x00\x00\x21\x00\x01", 5)},
+        {161,  std::string("\x30\x29\x02\x01\x00\x04\x06public\xa0\x1c\x02\x04\x00\x00\x00\x01"
+                           "\x02\x01\x00\x02\x01\x00\x30\x0e\x30\x0c\x06\x08\x2b\x06\x01\x02"
+                           "\x01\x01\x01\x00\x05\x00", 43)},
+        {520,  []{ std::string s(24, '\0'); s[0] = 1; s[1] = 1; s[23] = 16; return s; }()},
+        {623,  udp_bytes({0x06,0x00,0xFF,0x06, 0x00,0x00,0x11,0xBE, 0x80,0x00,0x00,0x00})},
+        {1194, udp_bytes({0x38, 1,2,3,4,5,6,7,8, 0, 0,0,0,0})},
+        {1434, udp_bytes({0x02})},
+        {1900, std::string("M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\n"
+                           "MAN: \"ssdp:discover\"\r\nMX: 1\r\nST: ssdp:all\r\n\r\n")},
+        {3478, udp_bytes({0x00,0x01,0x00,0x00, 0x21,0x12,0xA4,0x42,
+                          0x53,0x48,0x49,0x56,0x50,0x52,0x4F,0x42,0x45,0x30,0x31,0x32})},
+        {5060, std::string("OPTIONS sip:nm SIP/2.0\r\nVia: SIP/2.0/UDP nm;branch=foo\r\n"
+                           "From: <sip:nm@nm>;tag=root\r\nTo: <sip:nm2@nm2>\r\nCall-ID: 50000\r\n"
+                           "CSeq: 42 OPTIONS\r\nMax-Forwards: 70\r\nContent-Length: 0\r\n"
+                           "Contact: <sip:nm@nm>\r\nAccept: application/sdp\r\n\r\n")},
+        {5353, udp_bytes({0,0, 0,0, 0,1, 0,0, 0,0, 0,0}) + udp_bytes({9}) + "_services" + udp_bytes({7}) +
+               "_dns-sd" + udp_bytes({4}) + "_udp" + udp_bytes({5}) + "local" + udp_bytes({0, 0,12, 0x80,1})},
+        {5683, udp_bytes({0x40,0x01,0x00,0x01,0xBB}) + ".well-known" + udp_bytes({0x04}) + "core"},
+        {11211, udp_bytes({0,0,0,0,0,1,0,0}) + "stats\r\n"},
+    };
+    return table;
+}
+
+static const std::string& udp_probe_payload(uint16_t port) {
+    static const std::string kEmpty;
+    const auto& t = udp_probe_table();
+    auto it = t.find(port);
+    return it == t.end() ? kEmpty : it->second;
+}
+size_t udp_probe_payload_size(uint16_t port) { return udp_probe_payload(port).size(); }
+const std::string& udp_probe_payload_bytes(uint16_t port) { return udp_probe_payload(port); }
+size_t udp_probe_payload_max_size() {
+    static const size_t m = [] {
+        size_t mx = 0;
+        for (const auto& kv : udp_probe_table()) mx = std::max(mx, kv.second.size());
+        return mx;
+    }();
+    return m;
+}
+
+static bool udp_validate_reply(uint16_t port, const std::string& probe, const uint8_t* p, size_t n) {
+    auto u16 = [&](size_t o) -> unsigned { return (static_cast<unsigned>(p[o]) << 8) | p[o + 1]; };
+    switch (port) {
+    case 53: {                                             
+        if (n < 12 || probe.size() < 2) return false;
+        if (p[0] != static_cast<uint8_t>(probe[0]) || p[1] != static_cast<uint8_t>(probe[1])) return false;
+        const unsigned flags = u16(2);
+        if (!(flags & 0x8000u)) return false;               
+        if (((flags >> 11) & 0xFu) > 5) return false;       
+        if ((flags & 0xFu) > 10) return false;              
+        const unsigned qd = u16(4), an = u16(6), ns = u16(8), ar = u16(10);
+        if (qd > 1) return false;
+        if (!(flags & 0x0200u)) {                          
+            const size_t need = static_cast<size_t>(qd) * 5 + (static_cast<size_t>(an) + ns + ar) * 11;
+            if (need > n - 12) return false;
+        }
+        return true;
+    }
+    case 123: {                                             
+        if (n < 48 || n > 1024) return false;
+        const unsigned mode = p[0] & 7u, vn = (p[0] >> 3) & 7u;
+        if (mode != 4 || vn < 1 || vn > 4) return false;
+        if (p[1] > 16) return false;                        
+        if (probe.size() >= 48 && std::memcmp(p + 24, probe.data() + 40, 8) != 0) return false;
+        return true;
+    }
+    case 137: {                                           
+        if (n < 12 || probe.size() < 2) return false;
+        if (p[0] != static_cast<uint8_t>(probe[0]) || p[1] != static_cast<uint8_t>(probe[1])) return false;
+        const unsigned flags = u16(2);
+        if (!(flags & 0x8000u) || ((flags >> 11) & 0xFu) != 0) return false;
+        const unsigned rcode = flags & 0xFu, qd = u16(4), an = u16(6);
+        if (qd != 0) return false;
+        if (an == 0) return rcode != 0;                    
+        if (an != 1) return false;
+        if (n < 13) return false;
+        size_t pos = 12;
+        if (p[pos] == 0x20) {
+            if (pos + 34 > n || p[pos + 33] != 0) return false;
+            pos += 34;
+        } else if ((p[pos] & 0xC0) == 0xC0) {
+            pos += 2;
+        } else {
+            return false;
+        }
+        if (pos + 11 > n) return false;
+        if (u16(pos) != 0x0021 || u16(pos + 2) != 0x0001) return false;
+        const size_t rdlen = u16(pos + 8);
+        pos += 10;
+        if (rdlen < 1 || pos + rdlen > n) return false;
+        return rdlen >= 1 + static_cast<size_t>(p[pos]) * 18;
+    }
+    case 161: {
+        auto rd = [&](size_t& pos, size_t end, uint8_t& tag, size_t& len) -> bool {
+            if (pos + 2 > end) return false;
+            tag = p[pos++];
+            const uint8_t l = p[pos++];
+            if (l & 0x80) {
+                const size_t nb = l & 0x7F;
+                if (nb == 0 || nb > 2 || pos + nb > end) return false;
+                len = 0;
+                for (size_t i = 0; i < nb; ++i) len = (len << 8) | p[pos++];
+            } else {
+                len = l;
+            }
+            return pos + len <= end;
+        };
+        size_t pos = 0, end = n, len = 0;
+        uint8_t tag = 0;
+        if (!rd(pos, end, tag, len) || tag != 0x30) return false;
+        end = pos + len;                                    
+        if (!rd(pos, end, tag, len) || tag != 0x02 || len != 1 || p[pos] != 0) return false;   
+        pos += len;
+        if (!rd(pos, end, tag, len) || tag != 0x04) return false;                             
+        pos += len;
+        if (!rd(pos, end, tag, len) || tag != 0xA2) return false;                              
+        end = pos + len;
+        if (!rd(pos, end, tag, len) || tag != 0x02 || len < 1 || len > 4) return false;        
+        unsigned long rid = 0;
+        for (size_t i = 0; i < len; ++i) rid = (rid << 8) | p[pos + i];
+        if (rid != 1) return false;                        
+        pos += len;
+        if (!rd(pos, end, tag, len) || tag != 0x02 || len != 1 || p[pos] > 18) return false;   
+        pos += len;
+        if (!rd(pos, end, tag, len) || tag != 0x02 || len < 1 || len > 2) return false;        
+        pos += len;
+        if (!rd(pos, end, tag, len) || tag != 0x30) return false;                              
+        return true;
+    }
+    case 1900: {                                           
+        if (n < 15 || n > 2048) return false;
+        std::string s(reinterpret_cast<const char*>(p), n);
+        if (s.compare(0, 7, "HTTP/1.") != 0 || (s[7] != '0' && s[7] != '1') || s[8] != ' ' ||
+            s.compare(9, 3, "200") != 0) return false;
+        for (unsigned char c : s)
+            if ((c < 0x20 && c != '\t' && c != '\r' && c != '\n') || c == 0x7F) return false;
+        std::string low = s;
+        for (char& c : low) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        return low.find("\r\nst:") != std::string::npos || low.find("\r\nusn:") != std::string::npos ||
+               low.find("\r\nlocation:") != std::string::npos;
+    }
+    default:
+        return true;
+    }
+}
+
+static size_t build_ipv4_options(const TcpBuildOptions& o, uint8_t* out, size_t cap) {
+    size_t n = 0;
+    if (o.use_ip_router_alert && n + 4 <= cap) {
+        out[n++] = 0x94; out[n++] = 0x04; out[n++] = 0x00; out[n++] = 0x00;
+    }
+    if (o.use_ip_security && n + 11 <= cap) {
+        out[n++] = 0x82; out[n++] = 0x0B; out[n++] = o.ip_security_classification;
+        for (int i = 0; i < 8; ++i) out[n++] = 0x00;
+    }
+    while (n % 4 != 0 && n < cap) out[n++] = 0x01;
+    return n;
+}
+
+struct UdpExtEntry { uint8_t* buf; size_t len; uint8_t proto; };
+
+static bool build_udp_ipv6_ext(const TcpBuildOptions& opts, std::mt19937& rng,
+                               uint8_t* out, size_t cap,
+                               size_t& out_len, uint8_t& first_proto) {
+    const Ipv6ExtHeaderOptions& v6ext = opts.ipv6_ext_opts;
+    out_len = 0;
+    first_proto = IPPROTO_UDP;
+
+    constexpr size_t EXTRA = 8;
+    uint8_t hop[IP6_EXT_HDR_CAP], dst[IP6_EXT_HDR_CAP], rt[IP6_EXT_HDR_CAP];
+    uint8_t ah[IP6_EXT_HDR_CAP],  esp[IP6_EXT_HDR_CAP];
+    uint8_t extra[EXTRA][IP6_EXT_HDR_CAP];
+    size_t extra_used = 0, n = 0;
+
+    std::vector<UdpExtEntry> e;
+    e.reserve(12);
+    if ((n = build_hop_by_hop_header(hop, IP6_EXT_HDR_CAP, IPPROTO_UDP, v6ext)))   e.push_back({hop, n, IPPROTO_HOPOPTS});
+    if ((n = build_dest_options_header(dst, IP6_EXT_HDR_CAP, IPPROTO_UDP, v6ext))) e.push_back({dst, n, IPPROTO_DSTOPTS});
+    if ((n = build_routing_header(rt, IP6_EXT_HDR_CAP, IPPROTO_UDP, v6ext)))       e.push_back({rt,  n, IPPROTO_ROUTING});
+    if ((n = build_ah_header(ah, IP6_EXT_HDR_CAP, IPPROTO_UDP, v6ext, rng)))       e.push_back({ah,  n, IPPROTO_AH});
+    if ((n = build_esp_header(esp, IP6_EXT_HDR_CAP, v6ext, rng, IPPROTO_UDP)))     e.push_back({esp, n, IPPROTO_ESP});
+
+    if (v6ext.chain_mode == ChainMode::DUP && v6ext.chain_dup_count > 1) {
+        for (size_t i = 0; i < e.size(); ++i) {
+            if (e[i].proto != v6ext.chain_dup_target) continue;
+            size_t want = std::min<size_t>(v6ext.chain_dup_count - 1, EXTRA - extra_used);
+            std::vector<UdpExtEntry> dups;
+            for (size_t d = 0; d < want; ++d) {
+                uint8_t* slot = extra[extra_used++];
+                memcpy(slot, e[i].buf, e[i].len);
+                dups.push_back({slot, e[i].len, e[i].proto});
+            }
+            e.insert(e.begin() + i + 1, dups.begin(), dups.end());
+            break;
+        }
+    }
+    if (v6ext.chain_mode == ChainMode::UNKNOWN && extra_used < EXTRA) {
+        uint8_t* slot = extra[extra_used++];
+        slot[0] = IPPROTO_UDP;
+        slot[1] = 0;
+        memset(slot + 2, 0, 6);
+        e.push_back({slot, 8, v6ext.chain_unknown_value});
+    }
+
+    if (v6ext.chain_mode == ChainMode::RAND && e.size() > 1) {
+        std::shuffle(e.begin(), e.end(), rng);
+    } else if (v6ext.chain_mode == ChainMode::REVERSE) {
+        std::reverse(e.begin(), e.end());
+    } else if (v6ext.chain_mode == ChainMode::CUSTOM) {
+        std::vector<UdpExtEntry> re;
+        re.reserve(e.size());
+        std::vector<bool> placed(e.size(), false);
+        for (uint8_t proto : v6ext.chain_custom_order)
+            for (size_t i = 0; i < e.size(); ++i)
+                if (!placed[i] && e[i].proto == proto) { re.push_back(e[i]); placed[i] = true; }
+        for (size_t i = 0; i < e.size(); ++i)
+            if (!placed[i]) re.push_back(e[i]);
+        e.swap(re);
+    }
+
+    const size_t cn = e.size();
+    for (size_t i = 0; i + 1 < cn; ++i)
+        if (e[i].proto != IPPROTO_ESP) e[i].buf[0] = e[i + 1].proto;
+
+    auto mark_no_next = [](UdpExtEntry& c) { if (c.proto != IPPROTO_ESP) c.buf[0] = IP6_NO_NEXT_HEADER; };
+    switch (v6ext.stop_mode) {
+        case StopMode::FIRST: if (cn > 0) mark_no_next(e[0]); break;
+        case StopMode::HOP:
+            for (size_t i = 0; i < cn; ++i) if (e[i].proto == IPPROTO_HOPOPTS) { mark_no_next(e[i]); break; }
+            break;
+        case StopMode::ROUTE:
+            for (size_t i = 0; i < cn; ++i) if (e[i].proto == IPPROTO_ROUTING) { mark_no_next(e[i]); break; }
+            break;
+        case StopMode::DEST: {
+            uint32_t seen = 0;
+            for (size_t i = 0; i < cn; ++i) {
+                if (e[i].proto != IPPROTO_DSTOPTS) continue;
+                if (++seen == v6ext.stop_dest_n) { mark_no_next(e[i]); break; }
+            }
+            break;
+        }
+        case StopMode::ALL: for (size_t i = 0; i < cn; ++i) mark_no_next(e[i]); break;
+        default: break;
+    }
+
+    size_t total = 0;
+    for (auto& x : e) total += x.len;
+    if (total > cap) return false;
+    size_t off = 0;
+    for (auto& x : e) { memcpy(out + off, x.buf, x.len); off += x.len; }
+    out_len = total;
+    first_proto = cn ? e[0].proto : static_cast<uint8_t>(IPPROTO_UDP);
+    return true;
+}
+
+static uint16_t udp_partial_badsum(const std::string& type, uint16_t correct,
+                                   const PacketTask& task, uint16_t dport_host,
+                                   std::mt19937& rng) {
+    auto bit = [](unsigned n) { return static_cast<uint16_t>(1u << (n % 16)); };
+    uint16_t r = correct;
+    if      (type == "lower")       r = (correct & 0xFF00) | ((correct ^ 0x00FF) & 0x00FF);
+    else if (type == "upper")       r = (correct & 0x00FF) | ((correct ^ 0xFF00) & 0xFF00);
+    else if (type == "bitflip")     r = correct ^ bit(rng());
+    else if (type == "middle")      r = correct ^ 0x0FF0;
+    else if (type == "swap")        r = static_cast<uint16_t>((correct << 8) | (correct >> 8));
+    else if (type == "incremental") r = static_cast<uint16_t>(correct - 0x0100);
+    else if (type == "pattern") {
+        static thread_local uint8_t idx = 0;
+        static const uint16_t pat[] = {0xC3C3, 0x9696, 0x5A5A, 0xA5A5, 0x3C3C, 0x6969};
+        r = correct ^ pat[idx++ % std::size(pat)];
+    }
+    else if (type == "null")            r = 0x0000;
+    else if (type == "msb")             r = correct ^ 0x8000;
+    else if (type == "lsb3")            r = correct ^ (rng() & 0x0007);
+    else if (type == "rfc1141")         r = correct ^ 0x1000;
+    else if (type == "seq-tied")        r = correct ^ ((task.seq >> 16) & 0xFFFF);
+    else if (type == "port-tied")       r = correct ^ (task.src_port ^ dport_host);
+    else if (type == "timestamp-lie")   r = correct ^ ((task.custom_timestamp >> 16) & 0xFF);
+    else if (type == "ones-complement") r = static_cast<uint16_t>(~correct);
+    else if (type == "walking-bit") {
+        static thread_local uint8_t b = 0;
+        r = correct ^ bit(b++);
+    }
+    else if (type == "entropy")         r = static_cast<uint16_t>(rng() & 0xFFFF);
+    else if (type == "valid-ish")       r = static_cast<uint16_t>(correct + 1);
+    else if (type == "carry-break") {
+        uint32_t s = static_cast<uint32_t>(correct) + 0xFFFFu;
+        s = (s & 0xFFFF) + (s >> 16);
+        r = static_cast<uint16_t>(s & 0xFFFF);
+    }
+    else if (type == "goodbye")         r = correct ^ 0xFFFF;
+    else                                r = correct ^ bit(rng());
+    if (r == correct) r ^= 1;
+    if (r == 0) r = (correct == 0xFFFF) ? 0x0001 : 0xFFFF;
+    return r;
+}
+
+static bool build_udp_packet(const PacketTask& task, char* buf, size_t cap, uint32_t src_ip,
+                             std::mt19937& rng, uint16_t ip_id, uint8_t ttl, uint8_t dscp,
+                             uint16_t ip_flags, const TcpBuildOptions& opts,
+                             size_t& len_out, uint16_t& effective_frag_out,
+                             const uint8_t* src_ip6,
+                             bool debug_send = false) {
+    if (!buf || (task.is_ipv6 && !src_ip6)) return false;
+    const bool v6 = task.is_ipv6;
+
+    std::string rnd;
+    const std::string* pl = &udp_probe_payload(task.dest_port);
+    if (opts.use_custom_data && !opts.custom_data.empty()) {
+        pl = &opts.custom_data;
+    } else if (opts.generate_random_data && opts.data_length > 0) {
+        rnd.resize(opts.data_length);
+        for (auto& c : rnd) c = static_cast<char>(rng());
+        pl = &rnd;
+    }
+
+    uint8_t ip4opt[40];
+    size_t  ip4opt_len = 0;
+    uint8_t ext_chain[IP6_EXT_HDR_CAP * 13];
+    size_t  ext_len = 0;
+    uint8_t first_proto = IPPROTO_UDP;
+    size_t  l3;
+    const bool frag = opts.use_fragmentation || opts.mtu_size > 0;
+    effective_frag_out = 0;
+    if (v6) {
+        if (!build_udp_ipv6_ext(opts, rng, ext_chain, sizeof ext_chain, ext_len, first_proto)) return false;
+        if (frag && ext_len > 0) return false;
+        l3 = sizeof(struct ip6_hdr) + ext_len + (frag ? sizeof(struct ip6_frag) : 0);
+    } else {
+        ip4opt_len = build_ipv4_options(opts, ip4opt, sizeof ip4opt);
+        l3 = sizeof(struct ip) + ip4opt_len;
+    }
+
+    std::string adjusted;
+    if (opts.packet_length_config.enabled) {
+        const size_t natural = l3 + 8 + pl->size();
+        const size_t target  = opts.packet_length_config.target_len;
+        const size_t minpkt  = l3 + 8;
+        const size_t maxpkt  = std::min<size_t>(cap, v6 ? (sizeof(struct ip6_hdr) + 65535) : 65535);
+        if (target > natural) {
+            const size_t nt = std::min(target, maxpkt);
+            if (nt > natural) { adjusted = *pl; adjusted.resize(nt - minpkt, '\0'); pl = &adjusted; }
+        } else if (target < natural && target >= minpkt) {
+            adjusted.assign(*pl, 0, target - minpkt);
+            pl = &adjusted;
+        }
+    }
+
+    const size_t udp_len = 8 + pl->size();
+    const size_t total   = l3 + udp_len;
+    if (udp_len > 65535 || total > cap || (!v6 && total > 65535)) return false;
+
+    std::memset(buf, 0, l3 + 8);
+    char* u = buf + l3;
+    const uint16_t sport = htons(task.src_port);
+    const uint16_t dport = v6 ? task.dest6.sin6_port : task.dest.sin_port;
+    const uint16_t ul    = htons(static_cast<uint16_t>(udp_len));
+    std::memcpy(u, &sport, 2);
+    std::memcpy(u + 2, &dport, 2);
+    std::memcpy(u + 4, &ul, 2);
+    if (!pl->empty()) std::memcpy(u + 8, pl->data(), pl->size());
+
+    const uint8_t tos = opts.use_ip_tos ? opts.custom_ip_tos_byte : static_cast<uint8_t>(dscp << 2);
+    uint32_t sum = 0;
+    uint32_t flow_label = 0;
+    if (v6) {
+        struct ip6_hdr* ip6h = reinterpret_cast<struct ip6_hdr*>(buf);
+        const Ipv6ExtHeaderOptions& v6ext = opts.ipv6_ext_opts;
+        if (v6ext.use_flow_label) {
+            static thread_local uint32_t inc_flow_counter = 0;
+            switch (v6ext.flow_mode) {
+                case FlowLabelMode::FIXED:     flow_label = v6ext.flow_value & IP6_FLOW_LABEL_MAX; break;
+                case FlowLabelMode::RANDOM:    flow_label = static_cast<uint32_t>(rng()) & IP6_FLOW_LABEL_MAX; break;
+                case FlowLabelMode::INCREMENT: flow_label = (++inc_flow_counter) & IP6_FLOW_LABEL_MAX; break;
+                default: break;
+            }
+        } else if (task.has_ip_id_token) {
+            flow_label = 0x80000u | task.ip_id_token;
+        }
+        ip6h->ip6_flow = htonl((6u << 28) | (static_cast<uint32_t>(tos) << 20) | flow_label);
+        ip6h->ip6_plen = htons(static_cast<uint16_t>(total - sizeof(struct ip6_hdr)));
+        ip6h->ip6_nxt  = frag ? IPPROTO_FRAGMENT : first_proto;
+        ip6h->ip6_hlim = ttl;
+        std::memcpy(&ip6h->ip6_src, src_ip6, 16);
+        ip6h->ip6_dst = task.dest6.sin6_addr;
+        if (ext_len) {
+            std::memcpy(buf + sizeof(struct ip6_hdr), ext_chain, ext_len);
+        } else if (frag) {
+            struct ip6_frag* fh = reinterpret_cast<struct ip6_frag*>(buf + sizeof(struct ip6_hdr));
+            fh->ip6f_nxt      = first_proto;
+            fh->ip6f_reserved = 0;
+            fh->ip6f_offlg    = htons(IP6F_MORE_FRAG);
+            fh->ip6f_ident    = htonl(static_cast<uint32_t>(rng()));
+
+            uint16_t raw_step;
+            if (opts.mtu_size > 0) {
+                raw_step = static_cast<uint16_t>(opts.mtu_size - sizeof(struct ip6_hdr) - sizeof(struct ip6_frag));
+                raw_step = static_cast<uint16_t>((raw_step / 8) * 8);
+                if (raw_step < 8) raw_step = 8;
+            } else {
+                raw_step = opts.frag_size;
+                raw_step = static_cast<uint16_t>((raw_step / 8) * 8);
+                if (raw_step < 8) raw_step = 8;
+            }
+            effective_frag_out = raw_step;
+        }
+        const uint32_t l32 = htonl(static_cast<uint32_t>(udp_len)), nh = htonl(IPPROTO_UDP);
+        sum = inet_sum16(src_ip6, 16, 0);
+        sum = inet_sum16(&task.dest6.sin6_addr, 16, sum);
+        sum = inet_sum16(&l32, 4, sum);
+        sum = inet_sum16(&nh, 4, sum);
+    } else {
+        struct ip* iph = reinterpret_cast<struct ip*>(buf);
+        iph->ip_v = 4;
+        iph->ip_hl = static_cast<uint8_t>(l3 / 4);
+        iph->ip_tos = tos;
+        iph->ip_len = htons(static_cast<uint16_t>(total));
+        iph->ip_id  = htons(ip_id);
+        if (frag) {
+            uint16_t raw_step;
+            if (opts.mtu_size > 0) {
+                raw_step = static_cast<uint16_t>(opts.mtu_size - 20);
+                raw_step = static_cast<uint16_t>((raw_step / 8) * 8);
+                if (raw_step < 8) raw_step = 8;
+            } else {
+                raw_step = opts.frag_size;
+                raw_step = static_cast<uint16_t>((raw_step / 2) * 2);
+                if (raw_step < 2) raw_step = 2;
+            }
+            effective_frag_out = raw_step;
+            iph->ip_off = htons(IP_MF);
+        } else {
+            iph->ip_off = htons(ip_flags);
+        }
+        iph->ip_ttl = ttl;
+        iph->ip_p   = IPPROTO_UDP;
+        iph->ip_src.s_addr = src_ip;
+        iph->ip_dst = task.dest.sin_addr;
+        if (ip4opt_len) std::memcpy(buf + sizeof(struct ip), ip4opt, ip4opt_len);
+        const uint16_t proto = htons(IPPROTO_UDP);
+        sum = inet_sum16(&src_ip, 4, 0);
+        sum = inet_sum16(&task.dest.sin_addr.s_addr, 4, sum);
+        sum = inet_sum16(&proto, 2, sum);
+        sum = inet_sum16(&ul, 2, sum);
+    }
+
+    sum = inet_sum16(u, udp_len, sum);
+    uint16_t ck = inet_fold(sum);
+    if (ck == 0) ck = 0xFFFF;
+    const uint16_t good_ck = ck;
+    if (opts.use_badsum) {
+        if (opts.badsum_value_set) {
+            ck = htons(opts.custom_badsum_value);
+        } else {
+            uint16_t bad = static_cast<uint16_t>(~good_ck);
+            if (bad == 0 || bad == good_ck) bad = static_cast<uint16_t>(good_ck ^ 0x5555);
+            ck = bad;
+        }
+    } else if (opts.use_partial_badsum) {
+        ck = htons(udp_partial_badsum(opts.partial_badsum_type, ntohs(good_ck),
+                                      task, ntohs(dport), rng));
+    }
+    std::memcpy(u + 6, &ck, 2);
+
+    if (debug_send) {
+        SentPacketDetails sd;
+        sd.is_udp         = true;
+        sd.is_ipv6        = v6;
+        sd.src_port       = task.src_port;
+        sd.dst_port       = ntohs(dport);
+        sd.dst_ip         = v6 ? format_ipv6(reinterpret_cast<const uint8_t*>(&task.dest6.sin6_addr))
+                               : ip4_to_string(task.dest.sin_addr);
+        sd.ttl            = ttl;
+        sd.ip_header_len  = static_cast<uint8_t>(l3);
+        sd.udp_length     = static_cast<uint16_t>(udp_len);
+        sd.checksum       = ntohs(ck);
+        sd.checksum_mode  = opts.use_badsum ? "badsum"
+                          : opts.use_partial_badsum ? ("partial-badsum:" + opts.partial_badsum_type)
+                          : "normal";
+        sd.payload_len    = static_cast<uint16_t>(pl->size());
+        sd.payload_preview.assign(pl->begin(), pl->begin() + std::min<size_t>(pl->size(), 16));
+        sd.total_packet_len = total;
+        sd.packet_length_adjusted = opts.packet_length_config.enabled;
+        sd.packet_length_target   = opts.packet_length_config.target_len;
+        if (v6) {
+            sd.ip_total_length = static_cast<uint16_t>(total - sizeof(struct ip6_hdr));
+            sd.traffic_class   = tos;
+            sd.next_header     = reinterpret_cast<const struct ip6_hdr*>(buf)->ip6_nxt;
+            sd.flow_label      = flow_label;
+        } else {
+            sd.ip_id           = ip_id;
+            sd.ip_total_length = static_cast<uint16_t>(total);
+            sd.ip_tos          = tos;
+            sd.df_flag         = (ip_flags & IP_DF) != 0;
+            sd.mf_flag         = frag ? true : (ip_flags & IP_MF) != 0;
+            sd.ip_frag_off_raw = frag ? 0 : (ip_flags & 0x1FFF);
+        }
+        sd.fragmented = frag;
+        sd.frag_step  = effective_frag_out;
+        std::lock_guard<std::mutex> lock(sent_debug_mutex);
+        sent_debug_log.push_back(std::move(sd));
+    }
+
+    len_out = total;
+    return true;
+}
+
 bool build_packet(const PacketTask& task, char* packet_buffer, size_t buffer_size,
                   uint32_t src_ip, std::mt19937& rng, uint16_t ip_id, uint16_t win_size,
                   uint8_t ttl, uint8_t dscp, uint16_t ip_flags,
                   const TcpBuildOptions& opts,
                   size_t& packet_len_out, uint16_t& effective_frag_out,
                   bool debug_send = false,
-                  const uint8_t* src_ip6 = nullptr /* 16 bytes, IPv6 tasks only */) {
+                  const uint8_t* src_ip6 = nullptr) {
 
-    // Local aliases: same names the body below has always used, now backed
-    // by the shared opts struct instead of ~26 individual parameters.
     const bool&        use_ip_tos              = opts.use_ip_tos;
     const uint8_t&     custom_ip_tos_byte      = opts.custom_ip_tos_byte;
     const bool&        use_manual_tcp_checksum = opts.use_manual_tcp_checksum;
@@ -1018,25 +1881,25 @@ bool build_packet(const PacketTask& task, char* packet_buffer, size_t buffer_siz
         };
     } templates;
 
-    struct ip      *iph  = nullptr;   // set below, v4 path only
-    struct ip6_hdr *ip6h = nullptr;   // set below, v6 path only
-    struct tcphdr  *tcph = nullptr;   // set by both paths — everything from
-                                       // here to the checksum block is IP-
-                                       // version-agnostic and runs unchanged
-                                       // for both, exactly once.
+    struct ip      *iph  = nullptr;
+    struct ip6_hdr *ip6h = nullptr;
+    struct tcphdr  *tcph = nullptr;
     size_t ip_hdr_len;
-    size_t v6_hop_hdr_len  = 0;   // set inside the is_ipv6 branch below,
-    size_t v6_dest_hdr_len = 0;   // read again ~300 lines later for ip6_nxt chaining
+    size_t v6_hop_hdr_len  = 0;
+    size_t v6_dest_hdr_len = 0;
 
-    uint8_t v6_first_ext_proto = IPPROTO_TCP;   // read again ~140 lines later for ip6_nxt
+    uint8_t v6_first_ext_proto = IPPROTO_TCP;
 
     if (task.is_ipv6) {
         const bool v6_wants_ext = v6ext.use_hop_opts || v6ext.use_dest_opts ||
                                    v6ext.use_route_hdr || v6ext.use_ah || v6ext.use_esp;
-        const bool v6_will_fragment = (use_fragmentation || mtu_size > 0);
+        const bool v6_will_fragment = (use_fragmentation || mtu_size > 0 ||
+                                        v6ext.force_atomic_fragment);
 
         if (v6_wants_ext && v6_will_fragment)
             return false;
+        if (use_fragmentation && v6ext.force_atomic_fragment)
+            return false;  
 
         uint8_t hop_hdr_buf[IP6_EXT_HDR_CAP];
         uint8_t dest_hdr_buf[IP6_EXT_HDR_CAP];
@@ -1052,7 +1915,7 @@ bool build_packet(const PacketTask& task, char* packet_buffer, size_t buffer_siz
         size_t v6_route_len    = build_routing_header(route_hdr_buf, IP6_EXT_HDR_CAP, IPPROTO_TCP, v6ext);
         size_t v6_ah_len       = build_ah_header(ah_hdr_buf, IP6_EXT_HDR_CAP, IPPROTO_TCP, v6ext, rng);
         size_t v6_esp_len      = build_esp_header(esp_hdr_buf, IP6_EXT_HDR_CAP, v6ext, rng);
-        v6_dest_hdr_len        = v6_dest_len;   // keep existing outer variable name/contract
+        v6_dest_hdr_len        = v6_dest_len;
         struct Chain { uint8_t* buf; size_t len; uint8_t proto; };
         std::vector<Chain> entries;
         entries.reserve(12);
@@ -1062,7 +1925,6 @@ bool build_packet(const PacketTask& task, char* packet_buffer, size_t buffer_siz
         if (v6_ah_len)      entries.push_back({ah_hdr_buf,    v6_ah_len,      IPPROTO_AH});
         if (v6_esp_len)     entries.push_back({esp_hdr_buf,   v6_esp_len,     IPPROTO_ESP});
 
-        // ── --chain dup:<hop|dest|route|ah>[:N] ───────────────────────────
         if (v6ext.chain_mode == ChainMode::DUP) {
             for (size_t i = 0; i < entries.size(); ++i) {
                 if (entries[i].proto != v6ext.chain_dup_target) continue;
@@ -1075,17 +1937,17 @@ bool build_packet(const PacketTask& task, char* packet_buffer, size_t buffer_siz
                     dups.push_back({slot, entries[i].len, entries[i].proto});
                 }
                 entries.insert(entries.begin() + i + 1, dups.begin(), dups.end());
-                break;   // only one header type can be duplicated per scan
+                break;
             }
         }
         if (v6ext.chain_mode == ChainMode::UNKNOWN && extra_bufs_used < IP6_CHAIN_EXTRA_BUFS) {
             uint8_t* slot = extra_hdr_bufs[extra_bufs_used++];
-            slot[1] = 0;                 // hdr ext len = 0 -> 8-byte header
+            slot[0] = IPPROTO_TCP;       
+            slot[1] = 0;                 
             memset(slot + 2, 0, 6);
             entries.push_back({slot, 8, v6ext.chain_unknown_value});
         }
 
-        // ── --chain rand / reverse / custom ────────────────────────────────
         if (v6ext.chain_mode == ChainMode::RAND && entries.size() > 1) {
             std::shuffle(entries.begin(), entries.end(), rng);
         } else if (v6ext.chain_mode == ChainMode::REVERSE) {
@@ -1103,7 +1965,7 @@ bool build_packet(const PacketTask& task, char* packet_buffer, size_t buffer_siz
                 }
             }
             for (size_t i = 0; i < entries.size(); ++i)
-                if (!placed[i]) reordered.push_back(entries[i]);   // anything not named in custom: keeps its relative place at the end
+                if (!placed[i]) reordered.push_back(entries[i]);
             entries.swap(reordered);
         }
 
@@ -1163,32 +2025,31 @@ bool build_packet(const PacketTask& task, char* packet_buffer, size_t buffer_siz
 
         tcph = reinterpret_cast<struct tcphdr*>(packet_buffer + ip_hdr_len);
         memset(tcph, 0, sizeof(struct tcphdr));
-        tcph->th_off = 5;   // matches templates.tcp_base's byte 12 (0x50)
+        tcph->th_off = 5;
     } else {
-        // ── IP options (Router Alert / IP Security) ──────────────────────────
-        static constexpr size_t IP_OPTIONS_CAP = 40;   // max header is 60 bytes = 20 + 40
+        static constexpr size_t IP_OPTIONS_CAP = 40;
         uint8_t ip_options[IP_OPTIONS_CAP];
         size_t  ip_opt_len = 0;
 
         if (use_ip_router_alert && ip_opt_len + 4 <= IP_OPTIONS_CAP) {
-            ip_options[ip_opt_len++] = 0x94;   // copied=1, class=0, number=20 (Router Alert)
-            ip_options[ip_opt_len++] = 0x04;   // length
-            ip_options[ip_opt_len++] = 0x00;   // value: 0 = "router shall examine packet"
+            ip_options[ip_opt_len++] = 0x94;
+            ip_options[ip_opt_len++] = 0x04;
+            ip_options[ip_opt_len++] = 0x00;
             ip_options[ip_opt_len++] = 0x00;
         }
 
         if (use_ip_security && ip_opt_len + 11 <= IP_OPTIONS_CAP) {
-            ip_options[ip_opt_len++] = 0x82;   // copied=1, class=0, number=2 (Security, RFC1108)
-            ip_options[ip_opt_len++] = 0x0B;   // length = 11
+            ip_options[ip_opt_len++] = 0x82;
+            ip_options[ip_opt_len++] = 0x0B;
             ip_options[ip_opt_len++] = ip_security_classification;
-            for (int i = 0; i < 8; ++i)        // protection-authority flags + padding
+            for (int i = 0; i < 8; ++i)
                 ip_options[ip_opt_len++] = 0x00;
         }
 
         while (ip_opt_len % 4 != 0 && ip_opt_len < IP_OPTIONS_CAP)
-            ip_options[ip_opt_len++] = 0x01;   // NOP pad to 32-bit boundary (RFC 791)
+            ip_options[ip_opt_len++] = 0x01;
 
-        ip_hdr_len = sizeof(struct ip) + ip_opt_len;   // 20, 24, 28...
+        ip_hdr_len = sizeof(struct ip) + ip_opt_len;
 
         if (buffer_size < ip_hdr_len + sizeof(struct tcphdr))
             return false;
@@ -1213,7 +2074,7 @@ bool build_packet(const PacketTask& task, char* packet_buffer, size_t buffer_siz
     if (use_tfo_cookie && tfo_cookie_random && tfo_cookie_length > 100000) {
         intentional_malformed    = true;
         MAX_TCP_OPTIONS_SIZE     = std::min(static_cast<size_t>(1024),
-                                            buffer_size - sizeof(struct ip)
+                                            buffer_size - ip_hdr_len
                                                         - sizeof(struct tcphdr));
     }
 
@@ -1235,13 +2096,11 @@ bool build_packet(const PacketTask& task, char* packet_buffer, size_t buffer_siz
         options[opt_len++] = window_scale;
     }
 
-
     bool add_sack = sack_permitted;
     if (add_sack && opt_len + 2 <= MAX_TCP_OPTIONS_SIZE) {
         options[opt_len++] = 0x04;
         options[opt_len++] = 0x02;
     }
-
 
     bool add_ts = opts.use_custom_tsval || (timestamp_val != 0);
     if (add_ts && opt_len + 10 <= MAX_TCP_OPTIONS_SIZE) {
@@ -1255,10 +2114,10 @@ bool build_packet(const PacketTask& task, char* packet_buffer, size_t buffer_siz
     
     bool add_mptcp = use_tcp_mptcp;
     if (add_mptcp && opt_len + 12 <= MAX_TCP_OPTIONS_SIZE && opt_len + 12 <= OPTIONS_STACK_CAP) {
-        options[opt_len++] = 30;                 // Kind: MPTCP
-        options[opt_len++] = 12;                 // Length: MP_CAPABLE, sender key only
-        options[opt_len++] = 0x01;               // Subtype=0(MP_CAPABLE) | Version=1
-        options[opt_len++] = 0x00;               // Flags
+        options[opt_len++] = 30;
+        options[opt_len++] = 12;
+        options[opt_len++] = 0x01;
+        options[opt_len++] = 0x00;
         uint64_t sender_key = (static_cast<uint64_t>(rng()) << 32) | rng();
         for (int i = 56; i >= 0; i -= 8)
             options[opt_len++] = static_cast<uint8_t>((sender_key >> i) & 0xFF);
@@ -1268,15 +2127,14 @@ bool build_packet(const PacketTask& task, char* packet_buffer, size_t buffer_siz
     if (add_tcp_ao) {
         size_t ao_total = 4 + tcp_ao_mac_len;
         if (opt_len + ao_total <= MAX_TCP_OPTIONS_SIZE && opt_len + ao_total <= OPTIONS_STACK_CAP) {
-            options[opt_len++] = 29;                              // Kind: TCP-AO
-            options[opt_len++] = static_cast<uint8_t>(ao_total);  // Length
+            options[opt_len++] = 29;
+            options[opt_len++] = static_cast<uint8_t>(ao_total);
             options[opt_len++] = tcp_ao_keyid;
             options[opt_len++] = tcp_ao_rnextkeyid;
             for (uint8_t i = 0; i < tcp_ao_mac_len; ++i)
-                options[opt_len++] = static_cast<uint8_t>(rng());  // placeholder MAC — no real key material, this is a probe not a real authenticated session
+                options[opt_len++] = static_cast<uint8_t>(rng());
         }
     }
-
 
     if (use_tfo_cookie && task.use_tfo_cookie) {
 
@@ -1441,19 +2299,16 @@ bool build_packet(const PacketTask& task, char* packet_buffer, size_t buffer_siz
                         + options_len + data_len;
 
     if (total_packet_len > buffer_size) {
-        if (intentional_malformed) {
-            size_t max_options =
-    		buffer_size - (ip_hdr_len + sizeof(struct tcphdr) + data_len);
-            if (max_options > 0) {
-                options_len     = std::min(options_len, max_options);
-                total_packet_len = ip_hdr_len + sizeof(struct tcphdr)
-                 		 + options_len + data_len;
-            } else {
-                return false;
-            }
-        } else {
+        if (!intentional_malformed) {
             return false;
         }
+        const size_t fixed_len = ip_hdr_len + sizeof(struct tcphdr) + data_len;
+        if (fixed_len >= buffer_size) {
+            return false;
+        }
+        const size_t max_options = buffer_size - fixed_len;
+        options_len      = std::min(options_len, max_options);
+        total_packet_len = fixed_len + options_len;
     }
 
     packet_len_out = total_packet_len;
@@ -1464,7 +2319,7 @@ bool build_packet(const PacketTask& task, char* packet_buffer, size_t buffer_siz
 
         uint32_t flow_label = 0;
         if (v6ext.use_flow_label) {
-            static thread_local uint32_t inc_flow_counter = 0;   // mirrors seq_ip_id_counter's pattern
+            static thread_local uint32_t inc_flow_counter = 0;
             switch (v6ext.flow_mode) {
                 case FlowLabelMode::FIXED:     flow_label = v6ext.flow_value & IP6_FLOW_LABEL_MAX; break;
                 case FlowLabelMode::RANDOM:    flow_label = static_cast<uint32_t>(rng()) & IP6_FLOW_LABEL_MAX; break;
@@ -1474,18 +2329,24 @@ bool build_packet(const PacketTask& task, char* packet_buffer, size_t buffer_siz
         }
         uint32_t vtcfl = (6u << 28) | (static_cast<uint32_t>(tclass) << 20) | flow_label;
         ip6h->ip6_flow = htonl(vtcfl);
-        ip6h->ip6_hlim = ttl;   // hop limit reuses the same --ttl value as v4
+        ip6h->ip6_hlim = ttl;   
         effective_frag_out = 0;
-        if (use_fragmentation || mtu_size > 0) {
+        if (v6ext.force_atomic_fragment) {
+            ip6h->ip6_nxt = IPPROTO_FRAGMENT;
+
+            struct ip6_frag* fh = reinterpret_cast<struct ip6_frag*>(
+                packet_buffer + sizeof(struct ip6_hdr));
+            fh->ip6f_nxt      = v6_first_ext_proto;   
+            fh->ip6f_reserved = 0;
+            fh->ip6f_offlg    = 0;                     
+            fh->ip6f_ident    = htonl(static_cast<uint32_t>(rng()));
+        } else if (use_fragmentation || mtu_size > 0) {
             uint16_t raw_step;
             if (mtu_size > 0) {
-                // MTU path: RFC 8200 offsets are 8-byte units too.
                 raw_step = static_cast<uint16_t>(mtu_size - sizeof(struct ip6_hdr) - sizeof(struct ip6_frag));
                 raw_step = static_cast<uint16_t>((raw_step / 8) * 8);
                 if (raw_step < 8) raw_step = 8;
             } else {
-                // No v4-style sub-8 experimental mode here — the 13-bit
-                // offset field is hard-defined in 8-byte units by the RFC.
                 raw_step = frag_size;
                 raw_step = static_cast<uint16_t>((raw_step / 8) * 8);
                 if (raw_step < 8) raw_step = 8;
@@ -1498,10 +2359,10 @@ bool build_packet(const PacketTask& task, char* packet_buffer, size_t buffer_siz
                 packet_buffer + sizeof(struct ip6_hdr));
             fh->ip6f_nxt      = IPPROTO_TCP;
             fh->ip6f_reserved = 0;
-            fh->ip6f_offlg    = htons(IP6F_MORE_FRAG);           // offset 0, M=1
+            fh->ip6f_offlg    = htons(IP6F_MORE_FRAG);          
             fh->ip6f_ident    = htonl(static_cast<uint32_t>(rng()));
         } else {
-            ip6h->ip6_nxt = v6_first_ext_proto;   // set in the extension-header chain-walk above
+            ip6h->ip6_nxt = v6_first_ext_proto;   
         }
 
         if (src_ip6) memcpy(&ip6h->ip6_src, src_ip6, 16);
@@ -1513,26 +2374,22 @@ bool build_packet(const PacketTask& task, char* packet_buffer, size_t buffer_siz
     iph->ip_len    = htons(static_cast<uint16_t>(total_packet_len));
     iph->ip_id              = htons(ip_id);
     iph->ip_ttl             = ttl;
-    // Compute fragmentation step and set ip_off
     effective_frag_out = 0;
     if (use_fragmentation || mtu_size > 0) {
         uint16_t raw_step;
         if (mtu_size > 0) {
-            // MTU path: must be RFC 791 compliant (8-byte aligned)
             raw_step = static_cast<uint16_t>(mtu_size - 20);
             raw_step = static_cast<uint16_t>((raw_step / 8) * 8);
             if (raw_step < 8) raw_step = 8;
         } else {
-            // Explicit frag_size: allow experimental sub-8 sizes (2, 4, 6)
             raw_step = frag_size;
             raw_step = static_cast<uint16_t>((raw_step / 2) * 2);
             if (raw_step < 2) raw_step = 2;
         }
         effective_frag_out = raw_step;
-        // Set MF bit; the send loop will clear it on the last fragment
         iph->ip_off = htons(IP_MF);
     } else {
-        iph->ip_off = htons(ip_flags);  // normal path, completely unchanged
+        iph->ip_off = htons(ip_flags); 
     }
     iph->ip_src.s_addr      = src_ip;
     iph->ip_dst.s_addr      = task.dest.sin_addr.s_addr;
@@ -1581,8 +2438,6 @@ bool build_packet(const PacketTask& task, char* packet_buffer, size_t buffer_siz
         uint32_t sum = 0;
 
         if (task.is_ipv6) {
-            // RFC 8200 §8.1 pseudo-header: 16+16 byte addrs, 32-bit length
-            // (not 16-bit as in v4), 3 zero bytes, 1-byte next-header.
             pseudo_hdr6 psh6{};
             memcpy(psh6.src, &ip6h->ip6_src, 16);
             memcpy(psh6.dst, &ip6h->ip6_dst, 16);
@@ -1600,8 +2455,11 @@ bool build_packet(const PacketTask& task, char* packet_buffer, size_t buffer_siz
             size_t words = tcp_segment_len / 2;
             for (size_t j = 0; j < words; ++j)
                 sum += ptr16[j];
-            if (tcp_segment_len % 2)
-                sum += ((uint8_t*)tcph)[tcp_segment_len - 1] << 8;
+            if (tcp_segment_len % 2) {
+                uint16_t last_word = 0;
+                memcpy(&last_word, reinterpret_cast<const uint8_t*>(tcph) + tcp_segment_len - 1, 1);
+                sum += last_word;
+            }
         } else {
         struct {
             uint32_t src; uint32_t dst; uint8_t zero; uint8_t protocol; uint16_t tcp_len;
@@ -1623,8 +2481,11 @@ bool build_packet(const PacketTask& task, char* packet_buffer, size_t buffer_siz
 	size_t words = tcp_segment_len / 2;
 	for (size_t j = 0; j < words; ++j)
     		sum += ptr16[j];
-	if (tcp_segment_len % 2)
-    		sum += ((uint8_t*)tcph)[tcp_segment_len - 1] << 8;
+	if (tcp_segment_len % 2) {
+	    uint16_t last_word = 0;
+	    memcpy(&last_word, reinterpret_cast<const uint8_t*>(tcph) + tcp_segment_len - 1, 1);
+	    sum += last_word;
+	}
         }
 	sum = (sum >> 16) + (sum & 0xFFFF);
 	sum += (sum >> 16);
@@ -1732,8 +2593,11 @@ bool build_packet(const PacketTask& task, char* packet_buffer, size_t buffer_siz
 	    for (size_t k = 0; k + 1 < new_tcp_len; k += 2) {
 		uint16_t w; memcpy(&w, tdata + k, 2); sum += w;
 	    }
-	    if (new_tcp_len % 2)
-		sum += tdata[new_tcp_len - 1] << 8;
+	    if (new_tcp_len % 2) {
+	        uint16_t last_word = 0;
+	        memcpy(&last_word, tdata + new_tcp_len - 1, 1);
+	        sum += last_word;
+	    }
 	    sum = (sum >> 16) + (sum & 0xFFFF);
 	    sum += (sum >> 16);
 	    tcph->th_sum = ~static_cast<uint16_t>(sum);
@@ -1748,7 +2612,6 @@ bool build_packet(const PacketTask& task, char* packet_buffer, size_t buffer_siz
                 packet_len_out    = total_packet_len;
                 recompute_tcp_checksum(total_packet_len - ip_hdr_len);
                 iph->ip_len = htons(static_cast<uint16_t>(total_packet_len));
-                fprintf(stderr, "[dbg] len=%zu th_sum=0x%04x\n", total_packet_len, ntohs(tcph->th_sum));
             }
 
         } else if (target < total_packet_len && target >= MIN_PKT) {
@@ -1761,7 +2624,6 @@ bool build_packet(const PacketTask& task, char* packet_buffer, size_t buffer_siz
                 new_total = ip_hdr_len + new_tcp_header_len;
                 tcph->th_off = static_cast<uint8_t>(new_tcp_header_len / 4);
             }
-            // else: cut only removes payload -- th_off already correct.
 
             total_packet_len = new_total;
             packet_len_out   = total_packet_len;
@@ -1770,7 +2632,6 @@ bool build_packet(const PacketTask& task, char* packet_buffer, size_t buffer_siz
         }
 
     }
-    // ── end packet-length ───────────────────────────────────────────────────────────────────────────────────────
     if (debug_send) {
         SentPacketDetails sd;
         if (task.is_ipv6) {
@@ -1780,7 +2641,7 @@ bool build_packet(const PacketTask& task, char* packet_buffer, size_t buffer_siz
             sd.is_ipv6           = true;
             sd.ip_id             = 0;
             sd.ip_total_length   = ntohs(ip6h->ip6_plen);
-            sd.ip_header_len     = static_cast<uint8_t>(ip_hdr_len);   // includes Fragment header when fragmenting
+            sd.ip_header_len     = static_cast<uint8_t>(ip_hdr_len); 
             sd.ttl               = ip6h->ip6_hlim;
             sd.ip_tos            = 0;
             sd.df_flag           = false;
@@ -1793,7 +2654,7 @@ bool build_packet(const PacketTask& task, char* packet_buffer, size_t buffer_siz
             sd.next_header        = ip6h->ip6_nxt;
         } else {
             sd.is_ipv6           = false;
-        sd.dst_ip           = inet_ntoa(task.dest.sin_addr);
+        sd.dst_ip           = ip4_to_string(task.dest.sin_addr);
         sd.dst_port         = ntohs(task.dest.sin_port);
         sd.src_port         = task.src_port;
 
@@ -1853,8 +2714,6 @@ bool build_packet(const PacketTask& task, char* packet_buffer, size_t buffer_siz
     return true;
 }
 
-
-
 int send_tcp_packets(int sock, const std::span<PacketTask> tasks, uint32_t src_ip, 
                      std::mt19937 &rng, PacketBufferPool &pool, uint16_t win_size,struct io_uring *send_ring, size_t batch_size, uint8_t custom_ttl,uint8_t custom_dscp,
                      uint16_t custom_ip_flags,IpIdMode ip_id_mode, uint16_t fixed_ip_id,
@@ -1864,8 +2723,6 @@ int send_tcp_packets(int sock, const std::span<PacketTask> tasks, uint32_t src_i
                      uint64_t* out_bytes_sent, bool debug_send,
                      int sock6, const uint8_t* src_ip6, TxLossCounters* txloss) {
 
-    // Local aliases: same names the body below has always used, now backed
-    // by the shared opts struct instead of ~29 individual parameters.
     const bool&        use_manual_tcp_checksum = opts.use_manual_tcp_checksum;
     const uint16_t&    manual_tcp_checksum     = opts.manual_tcp_checksum;
     const uint8_t&     window_scale            = opts.window_scale;
@@ -1927,6 +2784,7 @@ int send_tcp_packets(int sock, const std::span<PacketTask> tasks, uint32_t src_i
         std::vector<size_t>         packet_lengths;
         std::vector<uint16_t>       frag_steps;
         std::vector<sockaddr_in6>   send_addrs6;
+        std::vector<sockaddr_in>    send_addrs4;
         size_t                      max_capacity = 0;
 
         ThreadLocalBuffers() : max_capacity(0) {}
@@ -1939,6 +2797,7 @@ int send_tcp_packets(int sock, const std::span<PacketTask> tasks, uint32_t src_i
             packet_lengths.resize(required, 0);
             frag_steps.resize(required, 0);
             send_addrs6.resize(required);
+            send_addrs4.resize(required);
             max_capacity = required;
         }
 
@@ -1985,6 +2844,7 @@ int send_tcp_packets(int sock, const std::span<PacketTask> tasks, uint32_t src_i
     size_t* packet_lengths = tls_buffers.packet_lengths.data();
     uint16_t* frag_steps  = tls_buffers.frag_steps.data();
     sockaddr_in6* send_addrs6 = tls_buffers.send_addrs6.data();
+    sockaddr_in*  send_addrs4 = tls_buffers.send_addrs4.data();
     
     for (size_t i = 0; i < num_packets; ++i) {
         char *packet = pool.acquire();
@@ -1997,7 +2857,6 @@ int send_tcp_packets(int sock, const std::span<PacketTask> tasks, uint32_t src_i
             for (size_t j = 0; j < i; ++j) {
                 if (packets[j]) { pool.release(packets[j]); packets[j] = nullptr; }
             }
-            // The caller does NOT retry this chunk, so the whole batch is gone.
             if (txloss)
                 txloss->buffer_pool.fetch_add(num_packets, std::memory_order_relaxed);
             return -1;
@@ -2048,14 +2907,17 @@ int send_tcp_packets(int sock, const std::span<PacketTask> tasks, uint32_t src_i
 		ip_id = ip_id_dist(rng);             
 		break;
 	}
+	if (task.scan_type == ScanType::UDP && task.has_ip_id_token && !task.is_ipv6)
+            ip_id = task.ip_id_token;   
         uint16_t frag_step_i = 0;
         size_t packet_len = 0;
-        bool build_success = build_packet(
-            task, packet, PacketBufferPool::buffer_size, src_ip, rng, ip_id, win_size, ttl, dscp, ip_flags,
-            opts, packet_len, frag_step_i, debug_send, src_ip6
-        );
+        const bool build_success = (task.scan_type == ScanType::UDP)
+            ? build_udp_packet(task, packet, PacketBufferPool::buffer_size, src_ip, rng, ip_id,
+                               ttl, dscp, ip_flags, opts, packet_len, frag_step_i, src_ip6, debug_send)
+            : build_packet(
+                task, packet, PacketBufferPool::buffer_size, src_ip, rng, ip_id, win_size, ttl, dscp, ip_flags,
+                opts, packet_len, frag_step_i, debug_send, src_ip6);
         if (!build_success) {
-            // Same batch-wide loss as pool exhaustion, different cause.
             if (txloss)
                 txloss->build_fail.fetch_add(num_packets, std::memory_order_relaxed);
             if (debug_send) {
@@ -2079,12 +2941,13 @@ int send_tcp_packets(int sock, const std::span<PacketTask> tasks, uint32_t src_i
         iovs[i].iov_len = packet_len;
         if (task.is_ipv6) {
             send_addrs6[i]              = task.dest6;
-            send_addrs6[i].sin6_port    = 0;   // let proto default to inet_num (IPPROTO_RAW)
+            send_addrs6[i].sin6_port    = 0;
             msgs[i].msg_name    = (void *)&send_addrs6[i];
             msgs[i].msg_namelen = sizeof(send_addrs6[i]);
         } else {
-            msgs[i].msg_name    = (void *)&task.dest;
-            msgs[i].msg_namelen = sizeof(task.dest);
+            send_addrs4[i]      = task.dest;
+            msgs[i].msg_name    = (void *)&send_addrs4[i];
+            msgs[i].msg_namelen = sizeof(send_addrs4[i]);
         }
         msgs[i].msg_iov = &iovs[i];
         msgs[i].msg_iovlen = 1;
@@ -2092,14 +2955,11 @@ int send_tcp_packets(int sock, const std::span<PacketTask> tasks, uint32_t src_i
         msgs[i].msg_controllen = 0;
         msgs[i].msg_flags = 0;
     }
-    
-    // ── Batch-build ALL fragments for ALL fragmented packets ──────────────
-    // Non-fragmented packets (frag_steps[i] == 0) are untouched here.
     std::vector<BatchFrag> all_batch_frags;
     all_batch_frags.reserve(num_packets * 8);
 
     for (size_t i = 0; i < num_packets; ++i) {
-        if (frag_steps[i] == 0) continue;   // skip non-fragmented
+        if (frag_steps[i] == 0) continue;
 
         const uint16_t step           = frag_steps[i];
         bool           first_frag     = true;
@@ -2114,7 +2974,7 @@ int send_tcp_packets(int sock, const std::span<PacketTask> tasks, uint32_t src_i
             const struct ip6_frag* orig_fh = reinterpret_cast<const struct ip6_frag*>(
                 packets[i] + ip6_fixed_len);
             const uint8_t  frag_next_hdr = orig_fh->ip6f_nxt;
-            const uint32_t frag_ident    = orig_fh->ip6f_ident;   // already network-order
+            const uint32_t frag_ident    = orig_fh->ip6f_ident;
 
             while (data_off < data_total && !terminate_flag) {
                 size_t   src_off = data_off;
@@ -2131,6 +2991,7 @@ int send_tcp_packets(int sock, const std::span<PacketTask> tasks, uint32_t src_i
                 if (src_off + chunk > data_total) chunk = data_total - src_off;
                 size_t advance = std::min(static_cast<size_t>(step), data_total - data_off);
                 bool   is_last = (data_off + advance >= data_total);
+                if (is_last) chunk = data_total - src_off;
 
                 char* frag_buf = pool.acquire();
                 if (!frag_buf) { collect_failed = true; break; }
@@ -2150,7 +3011,6 @@ int send_tcp_packets(int sock, const std::span<PacketTask> tasks, uint32_t src_i
                 if (!is_last) off_mf |= IP6F_MORE_FRAG;
                 fh->ip6f_offlg    = htons(off_mf);
                 fh->ip6f_ident    = frag_ident;
-                // No IPv6 header checksum to recompute.
 
                 BatchFrag bf;
                 bf.buf             = frag_buf;
@@ -2169,7 +3029,6 @@ int send_tcp_packets(int sock, const std::span<PacketTask> tasks, uint32_t src_i
                 data_off  += advance;
             }
         } else {
-            // ── IPv4 fragmentation ──────────────────────────────────────
             const size_t ip_hlen    = static_cast<size_t>(
                                    reinterpret_cast<struct ip*>(packets[i])->ip_hl) * 4;
             const size_t data_total = packet_lengths[i] - ip_hlen;
@@ -2190,6 +3049,7 @@ int send_tcp_packets(int sock, const std::span<PacketTask> tasks, uint32_t src_i
                 if (src_off + chunk > data_total) chunk = data_total - src_off;
                 size_t advance = std::min(static_cast<size_t>(step), data_total - data_off);
                 bool   is_last = (data_off + advance >= data_total);
+                if (is_last) chunk = data_total - src_off;
 
                 char* frag_buf = pool.acquire();
                 if (!frag_buf) { collect_failed = true; break; }
@@ -2210,9 +3070,8 @@ int send_tcp_packets(int sock, const std::span<PacketTask> tasks, uint32_t src_i
                 bf.total_len       = ip_hlen + chunk;
                 bf.iov             = { frag_buf, ip_hlen + chunk };
                 bf.msg             = {};
-                bf.msg.msg_name    = const_cast<void*>(
-                                         static_cast<const void*>(&tasks[i].dest));
-                bf.msg.msg_namelen = sizeof(tasks[i].dest);
+                bf.msg.msg_name    = static_cast<void*>(&send_addrs4[i]);
+                bf.msg.msg_namelen = sizeof(send_addrs4[i]);
                 bf.msg.msg_iov     = &bf.iov;
                 bf.msg.msg_iovlen  = 1;
                 bf.orig_pkt_idx    = i;
@@ -2223,14 +3082,10 @@ int send_tcp_packets(int sock, const std::span<PacketTask> tasks, uint32_t src_i
             }
         }
 
-        // Release original buffer — fragments own the data now
         pool.release(packets[i]);
         packets[i] = nullptr;
 
         if (collect_failed) {
-            // Pool ran dry partway through this packet's fragments.  Release
-            // only THIS packet's fragments — the rest of the batch is fine and
-            // still goes out.  Charge it to BufferPool: that is the real cause.
             while (!all_batch_frags.empty() &&
                    all_batch_frags.back().orig_pkt_idx == i) {
                 pool.release(all_batch_frags.back().buf);
@@ -2244,10 +3099,7 @@ int send_tcp_packets(int sock, const std::span<PacketTask> tasks, uint32_t src_i
                           << i << " dropped\n";
             }
         } else {
-            // ── Apply per-packet zof / out-of-order reordering ───────────
-            // Find the start index of THIS packet's fragments in all_batch_frags.
-            // They were just appended, so scan backward from the end.
-            size_t grp_end = all_batch_frags.size();          // past-the-end
+            size_t grp_end = all_batch_frags.size();
             size_t grp_start = grp_end;
             while (grp_start > 0 &&
                    all_batch_frags[grp_start - 1].orig_pkt_idx == i) {
@@ -2259,11 +3111,9 @@ int send_tcp_packets(int sock, const std::span<PacketTask> tasks, uint32_t src_i
                 auto grp_begin = all_batch_frags.begin() + grp_start;
                 auto grp_end_it = all_batch_frags.begin() + grp_end;
 
-                // frag_zof: move first fragment to end (zero-offset first → last)
                 if (frag_zof)
                     std::rotate(grp_begin, grp_begin + 1, grp_end_it);
 
-                // frag_out_of_order: shuffle this packet's fragment group
                 if (frag_out_of_order)
                     std::shuffle(grp_begin, grp_end_it, rng);
             }
@@ -2275,8 +3125,8 @@ int send_tcp_packets(int sock, const std::span<PacketTask> tasks, uint32_t src_i
         const unsigned ring_cap = send_ring->sq.ring_entries;
         const size_t   WINDOW   = std::min<size_t>(256 + (rng() % 769), ring_cap - 1);
 
-        size_t next_pkt  = 0;   // next packets[] index to queue
-        int    in_flight = 0;   // SQEs submitted, CQE not yet reaped
+        size_t next_pkt  = 0;
+        int    in_flight = 0;
         auto reap_cqes = [&](bool block) {
             struct io_uring_cqe* cqes[64];
             while (in_flight > 0 && !terminate_flag) {
@@ -2288,9 +3138,9 @@ int send_tcp_packets(int sock, const std::span<PacketTask> tasks, uint32_t src_i
                     struct io_uring_cqe* cqe = nullptr;
                     struct __kernel_timespec ts = {
                         .tv_sec  = 0,
-                        .tv_nsec = 200 * 1000 * 1000   // 200ms
+                        .tv_nsec = 200 * 1000 * 1000
                     };
-                    int ret = io_uring_wait_cqe_timeout(send_ring, &cqe, &ts); // ONE syscall
+                    int ret = io_uring_wait_cqe_timeout(send_ring, &cqe, &ts);
                     if (ret == -ETIME || ret == -EINTR) break;
                     if (ret < 0) {
                         std::cerr << "[TX] io_uring_wait_cqe_timeout: "
@@ -2304,7 +3154,7 @@ int send_tcp_packets(int sock, const std::span<PacketTask> tasks, uint32_t src_i
                         in_flight--;
                         if (buf) pool.release(buf);
 
-                        if (res == -ENETDOWN || res == -ENETUNREACH || res == -ENONET) {
+                        if (tx_res_means_disconnect(res)) {
                             if (!network_disconnect_flag.exchange(true)) {
                                 std::lock_guard<std::mutex> lock(cout_mutex);
                                 std::cerr << "\n[!] Network disconnected — exiting\n";
@@ -2316,6 +3166,7 @@ int send_tcp_packets(int sock, const std::span<PacketTask> tasks, uint32_t src_i
                             total_sent++;
                             local_bytes_sent += static_cast<uint64_t>(res);
                         } else {
+                            g_tx_ts_desync.store(true, std::memory_order_release);
                             if (txloss)
                                 txloss->kernel_reject.fetch_add(1, std::memory_order_relaxed);
                             if (debug_send) {
@@ -2325,11 +3176,10 @@ int send_tcp_packets(int sock, const std::span<PacketTask> tasks, uint32_t src_i
                             }
                         }
                     }
-                    block = false;   // got at least one — switch to peek mode
+                    block = false;
                     continue;
                 }
 
-                // ── Process the whole peeked batch ──────────────────────────
                 bool disconnect = false;
                 for (unsigned k = 0; k < n; ++k) {
                     struct io_uring_cqe* c = cqes[k];
@@ -2338,19 +3188,20 @@ int send_tcp_packets(int sock, const std::span<PacketTask> tasks, uint32_t src_i
                     in_flight--;
                     if (buf) pool.release(buf);
 
-                    if (res == -ENETDOWN || res == -ENETUNREACH || res == -ENONET) {
+                    if (tx_res_means_disconnect(res)) {
                         if (!network_disconnect_flag.exchange(true)) {
                             std::lock_guard<std::mutex> lock(cout_mutex);
                             std::cerr << "\n[!] Network disconnected — exiting\n";
                         }
                         terminate_flag.store(true);
                         disconnect = true;
-                        break;
+                        continue;
                     }
                     if (res >= 0) {
                         total_sent++;
                         local_bytes_sent += static_cast<uint64_t>(res);
                     } else {
+                        g_tx_ts_desync.store(true, std::memory_order_release);
                         if (txloss)
                             txloss->kernel_reject.fetch_add(1, std::memory_order_relaxed);
                         if (debug_send) {
@@ -2366,11 +3217,89 @@ int send_tcp_packets(int sock, const std::span<PacketTask> tasks, uint32_t src_i
                 block = false;
             }
         };
+        // Returns only when the kernel holds no pointer into our buffers, or after
+        // abandoning (leaking) that memory and stopping the scan.
+        auto drain_send_ring = [&](bool frag) {
+            if (in_flight <= 0) return;
 
-        // ── main pipeline loop ─────────────────────────────────────────────
+            // Without SQPOLL we own the unconsumed SQEs: turn them into NOPs.
+            if (!(send_ring->flags & IORING_SETUP_SQPOLL)) {
+                const unsigned pending = io_uring_sq_ready(send_ring);
+                for (unsigned k = 0; k < pending; ++k) {
+                    const unsigned idx = (send_ring->sq.sqe_tail - pending + k)
+                                         & send_ring->sq.ring_mask;
+                    struct io_uring_sqe* s = &send_ring->sq.sqes[idx];
+                    const __u64 ud = s->user_data;
+                    io_uring_prep_nop(s);
+                    s->flags = 0;
+                    s->user_data = ud;
+                }
+            }
+
+            const auto start = std::chrono::steady_clock::now();
+            bool cancel_sent = false, cancel_pending = false;
+            while (in_flight > 0 || cancel_pending) {
+                const auto elapsed = std::chrono::steady_clock::now() - start;
+                if (elapsed >= std::chrono::seconds(5)) break;
+
+                if (!cancel_sent && in_flight > 0 && elapsed >= std::chrono::seconds(1)) {
+                    if (struct io_uring_sqe* s = io_uring_get_sqe(send_ring)) {
+                        io_uring_prep_cancel(s, nullptr, IORING_ASYNC_CANCEL_ANY);
+                        io_uring_sqe_set_data(s, nullptr);   // sends never use null data
+                        cancel_sent = cancel_pending = true;
+                    }
+                }
+                // A failed submit is retried; completions are still reaped below.
+                if (io_uring_sq_ready(send_ring) > 0) io_uring_submit(send_ring);
+
+                struct io_uring_cqe* cqe = nullptr;
+                struct __kernel_timespec ts = { .tv_sec = 0, .tv_nsec = 200'000'000 };
+                const int ret = io_uring_wait_cqe_timeout(send_ring, &cqe, &ts);
+                if (ret == -ETIME || ret == -EINTR) continue;
+                if (ret < 0 || !cqe) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                    continue;
+                }
+                const int res = cqe->res;
+                char* buf = static_cast<char*>(io_uring_cqe_get_data(cqe));
+                io_uring_cqe_seen(send_ring, cqe);
+                if (!buf) { cancel_pending = false; continue; }
+                in_flight--;
+                pool.release(buf);
+                if (res > 0) {
+                    total_sent++;
+                    local_bytes_sent += static_cast<uint64_t>(res);
+                } else {
+                    g_tx_ts_desync.store(true, std::memory_order_release);
+                    if (txloss)
+                        (res == 0 ? txloss->aborted : txloss->kernel_reject)
+                            .fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+            if (in_flight <= 0) return;
+
+            if (txloss)
+                txloss->drain_timeout.fetch_add(static_cast<uint64_t>(in_flight),
+                                                std::memory_order_relaxed);
+            {
+                std::lock_guard<std::mutex> lock(cout_mutex);
+                std::cerr << "[TX] " << in_flight << (frag ? " fragment send(s)" : " send(s)")
+                          << " never completed — leaking their memory and stopping the scan\n";
+            }
+            [[maybe_unused]] auto* l1 = new std::vector<struct msghdr>(std::move(tls_buffers.msgs));
+            [[maybe_unused]] auto* l2 = new std::vector<struct iovec>(std::move(tls_buffers.iovs));
+            [[maybe_unused]] auto* l3 = new std::vector<sockaddr_in>(std::move(tls_buffers.send_addrs4));
+            [[maybe_unused]] auto* l4 = new std::vector<sockaddr_in6>(std::move(tls_buffers.send_addrs6));
+            [[maybe_unused]] auto* l5 = new std::vector<BatchFrag>(std::move(all_batch_frags));
+            all_batch_frags.clear();
+            tls_buffers.max_capacity = 0;
+            pool.abandon_slab();
+            terminate_flag.store(true);
+            in_flight = 0;
+        };
+
         while ((next_pkt < num_packets || in_flight > 0) && !terminate_flag) {
 
-            // Fill SQ: queue packets until we hit WINDOW in-flight or SQ full
             while (next_pkt < num_packets &&
                    in_flight < static_cast<int>(WINDOW) &&
                    !terminate_flag) {
@@ -2381,9 +3310,6 @@ int send_tcp_packets(int sock, const std::span<PacketTask> tasks, uint32_t src_i
                 const uint16_t step = frag_steps[pi];
 
                 if (step == 0) {
-                    // Cheap rejections first: no point burning an SQE, or
-                    // registering a probe in the port state machine, for a
-                    // task we already know we cannot send.
                     if (tasks[pi].is_ipv6 && sock6 < 0) {
                         if (debug_send) {
                             std::lock_guard<std::mutex> lock(cout_mutex);
@@ -2400,8 +3326,6 @@ int send_tcp_packets(int sock, const std::span<PacketTask> tasks, uint32_t src_i
 
                     struct io_uring_sqe* sqe = io_uring_get_sqe(send_ring);
                     if (!sqe) {
-                        // NOT loss.  The outer loop submits, reaps and refills;
-                        // this packet goes out on the next pass.
                         if (debug_send) {
                             std::lock_guard<std::mutex> lock(cout_mutex);
                             std::cerr << "[DBG-TX2] SQ full at pkt idx=" << pi
@@ -2426,7 +3350,7 @@ int send_tcp_packets(int sock, const std::span<PacketTask> tasks, uint32_t src_i
                         io_uring_prep_sendmsg(sqe, sock, &msgs[pi], 0);
                     }
                     io_uring_sqe_set_data(sqe, packets[pi]);
-                    packets[pi] = nullptr;  // ownership now in SQE user_data
+                    packets[pi] = nullptr;
                     in_flight++;
                     next_pkt++;
 
@@ -2434,7 +3358,7 @@ int send_tcp_packets(int sock, const std::span<PacketTask> tasks, uint32_t src_i
                     next_pkt++;
                 }
             }
-            const bool will_block = (in_flight >= static_cast<int>(WINDOW));
+            const bool will_block = (in_flight >= static_cast<int>(WINDOW)) || (next_pkt >= num_packets && in_flight > 0);
             if (io_uring_sq_ready(send_ring) > 0 || will_block) {
                 if (will_block) {
                     struct io_uring_cqe* cqe = nullptr;
@@ -2455,35 +3379,10 @@ int send_tcp_packets(int sock, const std::span<PacketTask> tasks, uint32_t src_i
                 }
             }
 
-            // Reap whatever's ready — non-blocking, since blocking (if any)
-            // already happened above.
-            reap_cqes(/*block=*/false);
+            reap_cqes(false);
         }
 
-        {
-            while (in_flight > 0) {
-                struct io_uring_cqe* cqe = nullptr;
-                struct __kernel_timespec ts = { .tv_sec = 0,
-                                                .tv_nsec = 200 * 1000 * 1000 };
-                int ret = io_uring_wait_cqe_timeout(send_ring, &cqe, &ts);
-                if (ret == -ETIME || ret == -EINTR || ret < 0 || !cqe) {
-                    if (txloss && in_flight > 0) {
-                        txloss->drain_timeout.fetch_add(
-                            static_cast<uint64_t>(in_flight), std::memory_order_relaxed);
-                        if (debug_send) {
-                            std::lock_guard<std::mutex> lock(cout_mutex);
-                            std::cerr << "[DBG-TX7] drain timeout, " << in_flight
-                                      << " CQE(s) unreaped — buffers stranded\n";
-                        }
-                    }
-                    break;
-                }
-                char* buf = static_cast<char*>(io_uring_cqe_get_data(cqe));
-                io_uring_cqe_seen(send_ring, cqe);
-                in_flight--;
-                if (buf) pool.release(buf);
-            }
-        }
+        drain_send_ring(false);
 
         {
             size_t abandoned = 0;
@@ -2497,10 +3396,8 @@ int send_tcp_packets(int sock, const std::span<PacketTask> tasks, uint32_t src_i
             if (txloss && abandoned)
                 txloss->aborted.fetch_add(abandoned, std::memory_order_relaxed);
         }
-        // ── Send all pre-built fragments via io_uring ─────────────────────
         if (!all_batch_frags.empty()) {
 
-            // Fix iov pointers invalidated by vector reallocation during build.
             for (auto& bf : all_batch_frags)
                 bf.msg.msg_iov = &bf.iov;
             size_t reg_prev_idx = SIZE_MAX;
@@ -2509,7 +3406,6 @@ int send_tcp_packets(int sock, const std::span<PacketTask> tasks, uint32_t src_i
 
             while ((frag_next < frag_total || in_flight > 0) && !terminate_flag) {
 
-                // Fill SQ up to WINDOW
                 while (frag_next < frag_total &&
                        in_flight < static_cast<int>(WINDOW) &&
                        !terminate_flag) {
@@ -2532,7 +3428,6 @@ int send_tcp_packets(int sock, const std::span<PacketTask> tasks, uint32_t src_i
 
                     struct io_uring_sqe* sqe = io_uring_get_sqe(send_ring);
                     if (!sqe) {
-                        // NOT loss — same reasoning as DBG-TX2 above.
                         if (debug_send) {
                             std::lock_guard<std::mutex> lock(cout_mutex);
                             std::cerr << "[DBG-TX3] SQ full (frag path) idx=" << frag_next
@@ -2564,13 +3459,12 @@ int send_tcp_packets(int sock, const std::span<PacketTask> tasks, uint32_t src_i
                     } else {
                         io_uring_prep_sendmsg(sqe, sock, &bf.msg, 0);
                     }
-                    // Pass buf pointer as user_data so reap_cqes can release it.
                     io_uring_sqe_set_data(sqe, bf.buf);
-                    bf.buf = nullptr;  // ownership transferred to SQE
+                    bf.buf = nullptr;
                     in_flight++;
                     frag_next++;
                 }
-            const bool will_block = (in_flight >= static_cast<int>(WINDOW));
+            const bool will_block = (in_flight >= static_cast<int>(WINDOW)) || (frag_next >= frag_total && in_flight > 0);
             if (io_uring_sq_ready(send_ring) > 0 || will_block) {
                 if (will_block) {
                     struct io_uring_cqe* cqe = nullptr;
@@ -2581,9 +3475,6 @@ int send_tcp_packets(int sock, const std::span<PacketTask> tasks, uint32_t src_i
                                   << strerror(-ret) << "\n";
                         break;
                     }
-                    // cqe (if any) is left unseen on purpose — reap_cqes()'s
-                    // peek_batch_cqe() below will pick it up along with any
-                    // siblings that completed in the same wakeup.
                 } else {
                     int submitted = io_uring_submit(send_ring);
                     if (submitted < 0) {
@@ -2594,34 +3485,10 @@ int send_tcp_packets(int sock, const std::span<PacketTask> tasks, uint32_t src_i
                 }
             }
 
-            // Reap whatever's ready — non-blocking, since blocking (if any)
-            // already happened above.
-            reap_cqes(/*block=*/false);
+            reap_cqes(false);
         }
 
-            // Hard drain: reap remaining fragment CQEs even if terminate_flag set.
-            while (in_flight > 0) {
-                struct io_uring_cqe* cqe = nullptr;
-                struct __kernel_timespec ts = { .tv_sec = 0,
-                                                .tv_nsec = 200 * 1000 * 1000 };
-                int ret = io_uring_wait_cqe_timeout(send_ring, &cqe, &ts);
-                if (ret == -ETIME || ret == -EINTR || ret < 0 || !cqe) {
-                    if (txloss && in_flight > 0) {
-                        txloss->drain_timeout.fetch_add(
-                            static_cast<uint64_t>(in_flight), std::memory_order_relaxed);
-                        if (debug_send) {
-                            std::lock_guard<std::mutex> lock(cout_mutex);
-                            std::cerr << "[DBG-TX7] frag drain timeout, " << in_flight
-                                      << " CQE(s) unreaped — buffers stranded\n";
-                        }
-                    }
-                    break;
-                }
-                char* buf = static_cast<char*>(io_uring_cqe_get_data(cqe));
-                io_uring_cqe_seen(send_ring, cqe);
-                in_flight--;
-                if (buf) pool.release(buf);
-            }
+            drain_send_ring(true);
         }
         {
             size_t frag_abandoned = 0;
@@ -2659,9 +3526,8 @@ int send_tcp_packets(int sock, const std::span<PacketTask> tasks, uint32_t src_i
 
 struct PendingTxTs { int32_t pidx; uint32_t generation; };
 
-
 static void drain_tx_errqueue(int sock, struct io_uring* ring, std::mutex& ring_mtx,
-                               bool* sqe_pending,                     // [GlobalSendCtx::kErrqBatchDepth]
+                               bool* sqe_pending,
                                char cmsg_bufs[][512], size_t cmsg_buf_len,
                                char data_bufs[][256], size_t data_buf_len,
                                struct iovec* iovs, struct msghdr* msgs,
@@ -2676,12 +3542,11 @@ static void drain_tx_errqueue(int sock, struct io_uring* ring, std::mutex& ring_
     std::lock_guard<std::mutex> ring_lock(ring_mtx);
 
     for (;;) {
-        // 1) Top up every idle slot, then push them all in ONE io_uring_submit().
         bool submitted_any = false;
         for (size_t i = 0; i < GlobalSendCtx::kErrqBatchDepth; ++i) {
             if (sqe_pending[i]) continue;
             struct io_uring_sqe* sqe = io_uring_get_sqe(ring);
-            if (!sqe) break;  // ring momentarily full — pick up the rest next call
+            if (!sqe) break;
             iovs[i].iov_base = data_bufs[i];
             iovs[i].iov_len  = data_buf_len;
             std::memset(&msgs[i], 0, sizeof(msgs[i]));
@@ -2698,7 +3563,6 @@ static void drain_tx_errqueue(int sock, struct io_uring* ring, std::mutex& ring_
         }
         if (submitted_any) io_uring_submit(ring);
 
-        // 2) Harvest whatever's ready. No submit() call in here — that's the win.
         bool got_any = false;
         struct io_uring_cqe* cqe = nullptr;
         while (io_uring_peek_cqe(ring, &cqe) == 0 && cqe) {
@@ -2706,16 +3570,16 @@ static void drain_tx_errqueue(int sock, struct io_uring* ring, std::mutex& ring_
             int    res = cqe->res;
             io_uring_cqe_seen(ring, cqe);
             cqe = nullptr;
-            sqe_pending[i] = false;
-            got_any = true;
             if (i >= GlobalSendCtx::kErrqBatchDepth) continue;
-	    if (res < 0) {
-	        if (res != -EAGAIN) {
-		    std::lock_guard<std::mutex> lock(cout_mutex);
-		    std::cerr << "[DBG-TX6] errqueue recvmsg res=" << res << " (" << strerror(-res) << ")\n";
-	        }
-	        continue;
-	    }
+            sqe_pending[i] = false;
+            if (res < 0) {
+                if (res != -EAGAIN) {
+                    std::lock_guard<std::mutex> lock(cout_mutex);
+                    std::cerr << "[DBG-TX6] errqueue recvmsg res=" << res << " (" << strerror(-res) << ")\n";
+                }
+                continue;
+            }
+            got_any = true;
 
             uint32_t seq = 0;
             bool have_seq = false;
@@ -2733,6 +3597,7 @@ static void drain_tx_errqueue(int sock, struct io_uring* ring, std::mutex& ring_
                 }
             }
             if (!have_seq || !tss || (tss->ts[0].tv_sec == 0 && tss->ts[0].tv_nsec == 0)) continue;
+            if (g_tx_ts_desync.load(std::memory_order_acquire)) continue;  // IDs unreliable
 
             PendingTxTs pending{};
             {
@@ -2758,8 +3623,7 @@ static void drain_tx_errqueue(int sock, struct io_uring* ring, std::mutex& ring_
             confirmed_count.fetch_add(1, std::memory_order_relaxed);
         }
 
-        if (!got_any) return;   // ring's caught up — resume next call
-        // else: loop back, re-top-up the slots we just freed, submit again as a batch
+        if (!got_any) return;
     }
 }
 
@@ -2767,16 +3631,92 @@ namespace {
 struct RxScratch {
     static constexpr size_t BATCH    = 2048;
     static constexpr size_t MIXED    = 32;
-    static constexpr size_t ICMP_CAP = 64;      // was 8
+    static constexpr size_t ICMP_CAP = 64;
     std::unique_ptr<RawPacket[]> batch   {new RawPacket[BATCH]};
     std::unique_ptr<RawPacket[]> mixed   {new RawPacket[MIXED]};
     std::unique_ptr<RawPacket[]> icmp    {new RawPacket[ICMP_CAP]};
     std::unique_ptr<RawPacket[]> icmpv6  {new RawPacket[ICMP_CAP]};
 };
-}   // namespace
+}
+
+namespace {
+
+constexpr size_t kMaxIcmpWarnings             = 64;
+constexpr bool   kStrictQuotedSource          = true;
+constexpr bool   kResolveAdminIcmpImmediately = true;
+
+uint16_t icmp_quote_checksum(const uint8_t* p, size_t len) {
+    uint32_t sum = 0;
+    while (len > 1) {
+        sum += (static_cast<uint32_t>(p[0]) << 8) | static_cast<uint32_t>(p[1]);
+        p   += 2;
+        len -= 2;
+    }
+    if (len) sum += static_cast<uint32_t>(p[0]) << 8;
+    while (sum >> 16) sum = (sum & 0xFFFFu) + (sum >> 16);
+    return static_cast<uint16_t>(~sum & 0xFFFFu);
+}
+
+bool icmp4_checksum_ok(const uint8_t* icmp, size_t len) {
+    return icmp_quote_checksum(icmp, len) == 0;
+}
+
+uint16_t icmp_be16(const uint8_t* p) {
+    return static_cast<uint16_t>((static_cast<uint16_t>(p[0]) << 8) | p[1]);
+}
+
+uint32_t icmp_be32(const uint8_t* p) {
+    return (static_cast<uint32_t>(p[0]) << 24) | (static_cast<uint32_t>(p[1]) << 16) |
+           (static_cast<uint32_t>(p[2]) << 8)  |  static_cast<uint32_t>(p[3]);
+}
+
+bool icmp6_locate_l4(const uint8_t* quoted, size_t avail, uint8_t want_proto, size_t& l4_off) {
+    if (avail < sizeof(struct ip6_hdr)) return false;
+    uint8_t nxt = quoted[6];
+    size_t  off = sizeof(struct ip6_hdr);
+    for (int hops = 0; hops < 8; ++hops) {
+        if (nxt == want_proto) {
+            if (off + 8 > avail) return false;
+            l4_off = off;
+            return true;
+        }
+        switch (nxt) {
+            case IPPROTO_HOPOPTS:
+            case IPPROTO_DSTOPTS:
+            case IPPROTO_ROUTING: {
+                if (off + 8 > avail) return false;
+                const size_t hl = (static_cast<size_t>(quoted[off + 1]) + 1) * 8;
+                if (off + hl > avail) return false;
+                nxt  = quoted[off];
+                off += hl;
+                break;
+            }
+            case IPPROTO_FRAGMENT: {
+                if (off + 8 > avail) return false;
+                if ((icmp_be16(quoted + off + 2) & 0xFFF8u) != 0) return false;
+                nxt  = quoted[off];
+                off += 8;
+                break;
+            }
+            case IPPROTO_AH: {
+                if (off + 8 > avail) return false;
+                const size_t hl = (static_cast<size_t>(quoted[off + 1]) + 2) * 4;
+                if (off + hl > avail) return false;
+                nxt  = quoted[off];
+                off += hl;
+                break;
+            }
+            default:
+                return false;
+        }
+    }
+    return false;
+}
+
+}
 
 RecPross receive_response(const char *dest_ip, std::span<const int> ports, uint32_t local_ip,
-                      std::mt19937 &rng, PacketBufferPool &pool, int send_sock, uint16_t source_port, uint16_t retry_source_port, uint32_t seq_num, uint16_t win_size, bool print_individual_closed_filtered, bool 
+                      std::mt19937 &rng, PacketBufferPool &pool, int send_sock, uint16_t source_port, uint32_t seq_num, uint16_t win_size, bool print_individual_closed_filtered, bool 
                       print_filtered_if_few,
                       struct io_uring *send_ring, bool fast_scan, size_t batch_size, ScanType scan_type,uint8_t custom_ttl, uint8_t custom_dscp,uint16_t custom_ip_flags, IpIdMode ip_id_mode, uint16_t fixed_ip_id,
                       const TcpBuildOptions& opts,
@@ -2912,7 +3852,6 @@ RecPross receive_response(const char *dest_ip, std::span<const int> ports, uint3
     std::vector<std::atomic<bool>>  port_rtt_measured(ports.size());
     std::vector<uint16_t> idx_to_port(ports.size());
 
-    // Running counter for the dense index space.
     size_t next_idx = 0;
     std::random_device _rd;
     const uint64_t sip_k0 = (static_cast<uint64_t>(_rd()) << 32) | _rd();
@@ -2938,7 +3877,7 @@ RecPross receive_response(const char *dest_ip, std::span<const int> ports, uint3
         std::memcpy(msg, tok_ip, tok_ip_len);
         msg[tok_ip_len]     = static_cast<uint8_t>(port & 0xff);
         msg[tok_ip_len + 1] = static_cast<uint8_t>(port >> 8);
-        const size_t len = tok_ip_len + 2;            // 6 (v4) or 18 (v6)
+        const size_t len = tok_ip_len + 2;
         size_t i = 0;
         for (; i + 8 <= len; i += 8) {
             uint64_t m; std::memcpy(&m, msg + i, 8);
@@ -2953,12 +3892,50 @@ RecPross receive_response(const char *dest_ip, std::span<const int> ports, uint3
         return static_cast<uint32_t>(h ^ (h >> 32));
     };
     const bool use_token = (seq_num == 0);
+    const bool udp_scan = (scan_type == ScanType::UDP);
+    const bool probe_has_ack = (PacketTask::get_flags_for_scan_type(scan_type) & TH_ACK) != 0;
+    const uint32_t probe_payload_len =
+        (use_custom_data && !custom_data.empty()) ? static_cast<uint32_t>(custom_data.size())
+                                                  : (generate_random_data ? data_length : 0u);
     std::vector<std::atomic<uint64_t>> tx_ts_table(ports.size());
+    const bool udp_user_payload = (use_custom_data && !custom_data.empty()) ||
+                                  (generate_random_data && data_length > 0);
+    const bool udp_validate = udp_scan && !udp_user_payload &&
+                              !opts.packet_length_config.enabled;
+    auto udp_custom_validatable = [&](uint16_t p) -> bool {
+        if (!udp_scan || !use_custom_data || custom_data.empty() || opts.packet_length_config.enabled)
+            return false;
+        switch (p) {
+            case 53: case 137: return custom_data.size() >= 12;
+            case 123:          return custom_data.size() >= 48;
+            default:           return false;
+        }
+    };
+    const bool udp_idtok    = kUdpIpIdToken && udp_scan && !target_is_ipv6 &&
+                              ip_id_mode == IpIdMode::RANDOM;   
+    auto udp_ip_id_for = [&](uint16_t dport_, uint16_t sport_) -> uint16_t {
+        const uint32_t t = compute_token(dport_);
+        return static_cast<uint16_t>((t ^ (t >> 16) ^ (static_cast<uint32_t>(sport_) * 40503u)) & 0xFFFFu);
+    };
+    const bool udp_flowtok  = kUdpIpIdToken && udp_scan && target_is_ipv6 &&
+                              !opts.ipv6_ext_opts.use_flow_label;
+    auto udp_flow_for = [&](uint16_t dport_, uint16_t sport_) -> uint32_t {
+        return 0x80000u | static_cast<uint32_t>(udp_ip_id_for(dport_, sport_));
+    };
+    auto udp_expected_silent = [&](uint16_t p) -> bool {
+        return udp_scan && !udp_user_payload && udp_probe_payload_size(p) == 0;
+    };
+    auto udp_now_us = []() -> int64_t {
+        return std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+    };
     for (auto& slot : tx_ts_table) slot.store(0, std::memory_order_relaxed);
     std::vector<std::atomic<uint64_t>> real_tx_ts_us(ports.size());
     for (auto& slot : real_tx_ts_us) slot.store(0, std::memory_order_relaxed);
     std::vector<std::atomic<bool>> replied_this_attempt(ports.size());
     for (auto& r : replied_this_attempt) r.store(false, std::memory_order_relaxed);
+    std::vector<std::atomic<bool>> evidence_counted(ports.size());
+    for (auto& e : evidence_counted) e.store(false, std::memory_order_relaxed);
     std::mutex tx_seq_map_mutex;
     std::unordered_map<uint32_t, PendingTxTs> id_to_pidx_v4;
     std::unordered_map<uint32_t, PendingTxTs> id_to_pidx_v6;
@@ -2968,9 +3945,6 @@ RecPross receive_response(const char *dest_ip, std::span<const int> ports, uint3
     for (auto& p : tx_ts_precise) p.store(false, std::memory_order_relaxed);
     std::atomic<size_t> confirmed_tx_count{0};
     TxLossCounters txloss;
-    // SO_RXQ_OVFL and friends are cumulative per socket, and the reader thread
-    // is shared across targets — so snapshot here and diff at the end rather
-    // than reading them as absolute per-scan figures.
     const uint64_t rx_ovfl_v4_base    = g_recv ? g_recv->rx_kernel_ovfl_v4.load(std::memory_order_relaxed)    : 0;
     const uint64_t rx_ovfl_v6_base    = g_recv ? g_recv->rx_kernel_ovfl_v6.load(std::memory_order_relaxed)    : 0;
     const uint64_t rx_ovfl_icmp_base  = g_recv ? g_recv->rx_kernel_ovfl_icmp.load(std::memory_order_relaxed)  : 0;
@@ -2998,7 +3972,7 @@ RecPross receive_response(const char *dest_ip, std::span<const int> ports, uint3
     struct HeapEntry {
         TP       deadline;
         uint16_t port;
-        bool     is_sentinel = false;   // true only for the phase-1 fallback marker
+        bool     is_sentinel = false;
         bool operator>(const HeapEntry& o) const { return deadline > o.deadline; }
     };
     std::priority_queue<HeapEntry,
@@ -3022,7 +3996,7 @@ RecPross receive_response(const char *dest_ip, std::span<const int> ports, uint3
     gate_pending_ports.reserve(ports.size());
     bool phase1_sentinel_armed = false;
 
-    const auto& service_map = read_services_from_file("/usr/share/nmap/nmap-services");
+    const auto& service_map = read_services_from_file("/usr/share/shiv/iana_services.txt", g_udp_mode.load(std::memory_order_relaxed));
     moodycamel::BlockingConcurrentQueue<PacketTask> packet_queue;
     std::atomic<size_t> local_packets_sent(0);
     const size_t total_ports_count = ports.size();
@@ -3030,9 +4004,12 @@ RecPross receive_response(const char *dest_ip, std::span<const int> ports, uint3
     std::mt19937 sender_rng(rng() ^ static_cast<uint32_t>(
         std::chrono::steady_clock::now().time_since_epoch().count()));
     BandwidthLimiterState local_bandwidth_state;
-    if (!bandwidth_state) local_bandwidth_state.configure(bandwidth_config);   // standalone caller fallback
+    if (!bandwidth_state) local_bandwidth_state.configure(bandwidth_config);  
     BandwidthLimiterState& bws = bandwidth_state ? *bandwidth_state : local_bandwidth_state;
     const size_t bw_est = estimate_packet_wire_bytes(opts, scan_type, target_is_ipv6);
+    auto bw_est_for = [&](uint16_t port) -> size_t {
+        return udp_scan ? estimate_packet_wire_bytes(opts, scan_type, target_is_ipv6, port) : bw_est;
+    };
 
     auto sender_thread_func = [&]() {
         std::vector<PacketTask> tasks_vec(batch_size);
@@ -3093,13 +4070,15 @@ RecPross receive_response(const char *dest_ip, std::span<const int> ports, uint3
             for (size_t off = 0; off < count && !terminate_flag; off += chunk_limit) {
                 const size_t chunk_count = std::min(chunk_limit, count - off);
 
+                uint64_t bw_chunk_est = 0;
                 if (bandwidth_config.enabled) {
-                    // Handshake follow-ups (ACK, FIN|ACK, final ACK) come straight from
-                    // process_response() and were never scheduled: charge them now.
-                    size_t bw_unpaid = 0;
-                    for (size_t k = 0; k < chunk_count; ++k)
-                        if (!tasks_vec[off + k].bw_prepaid) ++bw_unpaid;
-                    if (bw_unpaid) bws.debit(static_cast<uint64_t>(bw_unpaid) * bw_est);
+                    uint64_t bw_unpaid_bytes = 0;
+                    for (size_t k = 0; k < chunk_count; ++k) {
+                        const uint64_t e = bw_est_for(tasks_vec[off + k].dest_port);
+                        bw_chunk_est += e;
+                        if (!tasks_vec[off + k].bw_prepaid) bw_unpaid_bytes += e;
+                    }
+                    if (bw_unpaid_bytes) bws.debit(bw_unpaid_bytes);
                 }
                 uint64_t chunk_bytes_sent = 0;
                 int sent_count = send_tcp_packets(send_sock,
@@ -3113,9 +4092,9 @@ RecPross receive_response(const char *dest_ip, std::span<const int> ports, uint3
                     on_pre_submit, &chunk_bytes_sent, debug_send, sock6, src_ip6,
                     &txloss);
 
-                if (bandwidth_config.enabled)     // true-up: actual L3 bytes (CQE res) vs what was reserved/debited
+                if (bandwidth_config.enabled)
                     bws.settle(static_cast<int64_t>(chunk_bytes_sent) -
-                               static_cast<int64_t>(chunk_count * bw_est));
+                               static_cast<int64_t>(bw_chunk_est));
 
                 if (sent_count < 0) {
                     std::string msg = "Failed to send packet sub-batch (off=" +
@@ -3226,6 +4205,15 @@ RecPross receive_response(const char *dest_ip, std::span<const int> ports, uint3
     auto live_retry_cap = [&]() -> int {
         return retry_budget.dynamic_max_retries.load(std::memory_order_relaxed);
     };
+    auto port_retry_cap = [&](uint16_t port) -> int {
+        const int base = live_retry_cap();
+        if (!udp_scan) return base;
+        if (retry_budget.udp_check_starvation(udp_now_us())) return 0;
+        const bool silent_port   = udp_expected_silent(port);
+        const bool host_has_icmp = retry_budget.udp_icmp_replies.load(std::memory_order_relaxed) > 0;
+        if (host_has_icmp) return silent_port ? 0 : std::min(base, 2);
+        return silent_port ? std::min(base, 1) : base;
+    };
 
     for (int port : ports) {
         if (port <= 0 || port > 65535) continue;
@@ -3240,7 +4228,7 @@ RecPross receive_response(const char *dest_ip, std::span<const int> ports, uint3
             }
         }
         if (bandwidth_config.enabled) {
-            auto bw_t = bws.reserve(bw_est, std::max(virtual_now, std::chrono::steady_clock::now()));
+            auto bw_t = bws.reserve(bw_est_for(static_cast<uint16_t>(port)), std::max(virtual_now, std::chrono::steady_clock::now()));
             if (bw_t > virtual_now) virtual_now = bw_t;
         }
 
@@ -3262,7 +4250,7 @@ RecPross receive_response(const char *dest_ip, std::span<const int> ports, uint3
         idx_to_port[next_idx]   = static_cast<uint16_t>(port);
         PortState& ps = port_states_arr[next_idx];
         ps.src_port               = src_port_val;
-        ps.record_src_port(src_port_val, 0);   // initial send is always attempt 0
+        ps.record_src_port(src_port_val, 0);
         ps.seq                    = seq;
         ps.ack_seq                = 0;
         ps.connection_established = false;
@@ -3314,17 +4302,19 @@ RecPross receive_response(const char *dest_ip, std::span<const int> ports, uint3
                                    uint64_t cap_epoch_us,
                                    int64_t kernel_rx_us, int64_t tx_us,
                                    int retry_idx, double rtt,
-                                   const PortState& pstate) -> PacketDetails {
+                                   const PortState& pstate, uint8_t rx_hop_limit = 0) -> PacketDetails {
     PacketDetails details{};
 
-    if (!iph || !tcph || bytes < static_cast<int>(sizeof(struct ip) + sizeof(struct tcphdr)))
+    const bool is_v6_pkt = (iph == nullptr);
+    const int  min_ip    = is_v6_pkt ? 0 : static_cast<int>(sizeof(struct ip));
+    if (!tcph || bytes < min_ip + static_cast<int>(sizeof(struct tcphdr)))
         return details;
 
-    const int iphdrlen = static_cast<int>(iph->ip_hl) * 4;
-    if (iphdrlen < static_cast<int>(sizeof(struct ip)) || iphdrlen > bytes)
+    const int iphdrlen = is_v6_pkt ? 0 : static_cast<int>(iph->ip_hl) * 4;
+    if (!is_v6_pkt && (iphdrlen < min_ip || iphdrlen > bytes))
         return details;
 
-    const char* packet_start = reinterpret_cast<const char*>(iph);
+    const char* packet_start = is_v6_pkt ? buffer : reinterpret_cast<const char*>(iph);
     const char* tcp_start    = reinterpret_cast<const char*>(tcph);
     details.ip_header_len = static_cast<uint8_t>(iphdrlen);
     details.raw_packet.assign(
@@ -3340,35 +4330,38 @@ RecPross receive_response(const char *dest_ip, std::span<const int> ports, uint3
         iphdrlen + tcphdrlen > bytes)
         return details;
 
-    // ── raw packet copy ───────────────────────────────────────────────────
     details.raw_packet.assign(
         reinterpret_cast<const uint8_t*>(buffer),
         reinterpret_cast<const uint8_t*>(buffer) + bytes);
 
-    // ── IP header fields ──────────────────────────────────────────────────
-    details.ip_total_length  = ntohs(iph->ip_len);
-    details.ip_header_len    = static_cast<uint8_t>(iphdrlen);
-    details.ip_tos           = iph->ip_tos;
-    details.ip_frag_off_raw  = ntohs(iph->ip_off);
-    details.ip_mf_flag       = (ntohs(iph->ip_off) & IP_MF) != 0;
-    details.ip_protocol      = iph->ip_p;
-    details.ip_checksum      = ntohs(iph->ip_sum);
-    details.ip_id            = ntohs(iph->ip_id);
-    details.ttl              = iph->ip_ttl;
-    details.df_flag          = (ntohs(iph->ip_off) & IP_DF) != 0;
-    details.has_df           = true;
-    details.ip_checksum_valid = true;  // sentinel: "not verified"
+    if (!is_v6_pkt) {
+        details.ip_total_length  = ntohs(iph->ip_len);
+        details.ip_header_len    = static_cast<uint8_t>(iphdrlen);
+        details.ip_tos           = iph->ip_tos;
+        details.ip_frag_off_raw  = ntohs(iph->ip_off);
+    	details.ip_mf_flag       = (ntohs(iph->ip_off) & IP_MF) != 0;
+    	details.ip_protocol      = iph->ip_p;
+    	details.ip_checksum      = ntohs(iph->ip_sum);
+    	details.ip_id            = ntohs(iph->ip_id);
+    	details.ttl              = iph->ip_ttl;
+    	details.df_flag          = (ntohs(iph->ip_off) & IP_DF) != 0;
+    	details.has_df           = true;
+    	details.ip_checksum_valid = true;
 
-    // src/dst IPs
-    {
-        char buf[INET_ADDRSTRLEN];
-        inet_ntop(AF_INET, &iph->ip_src, buf, sizeof(buf));
-        details.src_ip = buf;
-        inet_ntop(AF_INET, &iph->ip_dst, buf, sizeof(buf));
-        details.dst_ip = buf;
+    	{
+        	char buf[INET_ADDRSTRLEN];
+        	inet_ntop(AF_INET, &iph->ip_src, buf, sizeof(buf));
+        	details.src_ip = buf;
+        	inet_ntop(AF_INET, &iph->ip_dst, buf, sizeof(buf));
+        	details.dst_ip = buf;
+    	}
+    }
+    else {
+       details.ttl = rx_hop_limit;
+       if (dest_ip)  details.src_ip = dest_ip;
+       if (src_ip6)  details.dst_ip = format_ipv6(src_ip6);
     }
 
-    // ── TCP header fields ─────────────────────────────────────────────────
     details.tcp_header_len   = static_cast<uint8_t>(tcphdrlen);
     details.tcp_flags        = tcph->th_flags;
     details.seq_num          = ntohl(tcph->th_seq);
@@ -3376,16 +4369,15 @@ RecPross receive_response(const char *dest_ip, std::span<const int> ports, uint3
     details.window_size      = ntohs(tcph->th_win);
     details.checksum         = ntohs(tcph->th_sum);
     details.tcp_data_offset  = tcph->th_off;
-    details.tcp_reserved_bits= 0; // bits 4-6 of byte 12 (reserved in modern stacks)
+    details.tcp_reserved_bits= 0;
     details.tcp_urg_ptr      = ntohs(tcph->th_urp);
     details.src_port         = ntohs(tcph->th_sport);
     details.dst_port         = ntohs(tcph->th_dport);
     details.port             = ntohs(tcph->th_sport);
     details.length           = static_cast<uint16_t>(bytes - iphdrlen - tcphdrlen);
     details.payload_len      = details.length;
-    details.tcp_checksum_valid = true;  // sentinel: "not verified"
+    details.tcp_checksum_valid = true;
 
-    // ── TCP options ───────────────────────────────────────────────────────
     details.has_window_scale = false;
     details.has_sack         = false;
     details.has_timestamp    = false;
@@ -3406,13 +4398,13 @@ RecPross receive_response(const char *dest_ip, std::span<const int> ports, uint3
         while (pos < oplen) {
             const uint8_t kind = opt[pos];
 
-            if (kind == 0) {  // EOL
+            if (kind == 0) {
                 details.has_eol  = true;
                 details.eol_offset = static_cast<uint8_t>(pos);
                 details.tcp_option_layout += "EOL ";
                 break;
             }
-            if (kind == 1) {  // NOP
+            if (kind == 1) {
                 details.nop_count++;
                 details.has_nops = true;
                 details.tcp_option_layout += "NOP ";
@@ -3424,7 +4416,7 @@ RecPross receive_response(const char *dest_ip, std::span<const int> ports, uint3
             if (olen < 2 || pos + olen > oplen) break;
 
             switch (kind) {
-                case 2:  // MSS
+                case 2:
                     if (olen >= 4) {
                         details.has_mss  = true;
                         details.mss_value = static_cast<uint16_t>(
@@ -3432,19 +4424,19 @@ RecPross receive_response(const char *dest_ip, std::span<const int> ports, uint3
                         details.tcp_option_layout += "MSS ";
                     }
                     break;
-                case 3:  // Window Scale
+                case 3:
                     if (olen >= 3) {
                         details.window_scale     = opt[pos+2];
                         details.has_window_scale = true;
                         details.tcp_option_layout += "WS ";
                     }
                     break;
-                case 4:  // SACK Permitted
+                case 4:
                     details.sack_permitted = true;
                     details.has_sack       = true;
                     details.tcp_option_layout += "SACK-OK ";
                     break;
-                case 5:  // SACK blocks
+                case 5:
                     {
                         details.has_sack_blocks = true;
                         details.tcp_option_layout += "SACK ";
@@ -3463,7 +4455,7 @@ RecPross receive_response(const char *dest_ip, std::span<const int> ports, uint3
                         }
                     }
                     break;
-                case 8:  // Timestamp
+                case 8:
                     if (olen >= 10) {
                         details.tsval = (static_cast<uint32_t>(opt[pos+2]) << 24) |
                                         (static_cast<uint32_t>(opt[pos+3]) << 16) |
@@ -3477,7 +4469,7 @@ RecPross receive_response(const char *dest_ip, std::span<const int> ports, uint3
                         details.tcp_option_layout += "TS ";
                     }
                     break;
-                case 34:  // TFO
+                case 34:
                     if (olen >= 3) {
                         const int cookie_len = static_cast<int>(olen) - 2;
                         if (cookie_len > 0) {
@@ -3502,20 +4494,16 @@ RecPross receive_response(const char *dest_ip, std::span<const int> ports, uint3
             }
             pos += olen;
         }
-        // trim trailing space
         if (!details.tcp_option_layout.empty() && details.tcp_option_layout.back() == ' ')
             details.tcp_option_layout.pop_back();
     }
 
-    // ── payload ───────────────────────────────────────────────────────────
     if (details.length > 0) {
         const char* pl_start = tcp_start + tcphdrlen;
         const int   pl_avail = bytes - iphdrlen - tcphdrlen;
-        // raw (up to full payload)
         details.tcp_payload_raw.assign(
             reinterpret_cast<const uint8_t*>(pl_start),
             reinterpret_cast<const uint8_t*>(pl_start) + pl_avail);
-        // printable preview (up to 64 bytes)
         const int preview = std::min(pl_avail, 64);
         if (preview > 0) {
             bool printable = true;
@@ -3538,7 +4526,6 @@ RecPross receive_response(const char *dest_ip, std::span<const int> ports, uint3
         }
     }
 
-    // ── timing & probe context ────────────────────────────────────────────
     details.capture_epoch_us = cap_epoch_us;
     details.kernel_rx_ts_us  = kernel_rx_us;
     details.user_rx_ts_us    = static_cast<int64_t>(
@@ -3549,7 +4536,6 @@ RecPross receive_response(const char *dest_ip, std::span<const int> ports, uint3
     details.rtt_ewma_ms      = pstate.ewma_rtt;
     details.retry_index      = retry_idx;
 
-    // ── sent probe parameters (from PortState) ─────────────────────────────
     details.sent_ttl         = custom_ttl;
     details.sent_ws          = window_scale;
     details.sent_tsval       = pstate.sent_tsval;
@@ -3559,13 +4545,11 @@ RecPross receive_response(const char *dest_ip, std::span<const int> ports, uint3
     details.sent_ack         = pstate.ack_seq;
     details.sent_dscp        = custom_dscp;
     details.sent_ip_tos      = use_ip_tos ? custom_ip_tos_byte : 0;
-    details.sent_df          = false;           // set to true if your build sets DF on probes
+    details.sent_df          = false;           
     details.sent_sack_permitted = sack_permitted;
     details.sent_window_size = win_size;
 
-    // ── hop distance estimate ──────────────────────────────────────────────
-    // Common initial TTLs: 64, 128, 255
-    {
+    if (details.ttl != 0) {
         const uint8_t r = details.ttl;
         uint8_t init = (r <= 64) ? 64 : (r <= 128 ? 128 : 255);
         details.hop_distance_est = static_cast<int>(init) - static_cast<int>(r);
@@ -3579,15 +4563,273 @@ RecPross receive_response(const char *dest_ip, std::span<const int> ports, uint3
     std::atomic<size_t> active_count(active_ports.size());
     retry_budget.active_ports.fetch_add(active_ports.size(), std::memory_order_relaxed); 
     std::atomic<size_t> ports_in_retry{0};
+    auto abort_release_counters = [&]() {
+        for (uint16_t p : active_ports) {
+            const int32_t i = port_to_idx[p];
+            if (i < 0) continue;
+            if (port_final[i].exchange(true, std::memory_order_acq_rel)) continue;
+            retry_budget.active_ports.fetch_sub(1, std::memory_order_relaxed);
+            active_count.fetch_sub(1, std::memory_order_relaxed);
+            PortState& s = port_states_arr[i];
+            if (s.counted_in_retry) {
+                s.counted_in_retry = false;
+                ports_in_retry.fetch_sub(1, std::memory_order_relaxed);
+                retry_budget.ports_in_retry.fetch_sub(1, std::memory_order_relaxed);
+            }
+        }
+    };
+    auto drain_tx_ts_now = [&]() {
+        if (!g_send) return;
+        if (!target_is_ipv6) {
+            if (g_send->errq_ring_v4_valid)
+                drain_tx_errqueue(send_sock, &g_send->errq_ring_v4, g_send->errq_v4_mtx,
+                                   g_send->errq_v4_pending,
+                                   g_send->errq_v4_cmsg_buf, sizeof(g_send->errq_v4_cmsg_buf[0]),
+                                   g_send->errq_v4_data_buf, sizeof(g_send->errq_v4_data_buf[0]),
+                                   g_send->errq_v4_iov, g_send->errq_v4_msg, g_send->errq_v4_addr,
+                                   tx_seq_map_mutex, id_to_pidx_v4, tx_ts_table, tx_ts_precise,
+                                   port_generation, confirmed_tx_count);
+        } else if (sock6 >= 0 && g_send->errq_ring_v6_valid) {
+            drain_tx_errqueue(sock6, &g_send->errq_ring_v6, g_send->errq_v6_mtx,
+                               g_send->errq_v6_pending,
+                               g_send->errq_v6_cmsg_buf, sizeof(g_send->errq_v6_cmsg_buf[0]),
+                               g_send->errq_v6_data_buf, sizeof(g_send->errq_v6_data_buf[0]),
+                               g_send->errq_v6_iov, g_send->errq_v6_msg, g_send->errq_v6_addr,
+                               tx_seq_map_mutex, id_to_pidx_v6, tx_ts_table, tx_ts_precise,
+                               port_generation, confirmed_tx_count);
+        }
+    };
+
+    auto udp_resolve = [&](int32_t idx, uint16_t port, uint16_t sport, bool is_open, int64_t rx_us,
+                           uint8_t icmp_type = 0, uint8_t icmp_code = 0,
+                           IcmpPeer replier = IcmpPeer{}) {
+        PortState& st = port_states_arr[idx];
+        const int64_t arrival_us = (rx_us > 0) ? rx_us : udp_now_us();
+        if (is_open) retry_budget.udp_data_replies.fetch_add(1, std::memory_order_relaxed);
+        else         retry_budget.note_udp_icmp(arrival_us);
+        const bool throttled = !is_open && retry_budget.udp_icmp_throttled.load(std::memory_order_relaxed);
+        if (port_final[idx].load(std::memory_order_acquire)) return;
+        if (st.reported_state != PortState::PortReportedState::None) return;
+        const int  attempt = st.attempt_for_src_port(sport);
+        const bool late    = attempt < st.retry_count;   
+        if (!replied_this_attempt[idx].exchange(true, std::memory_order_acq_rel))
+            g_confirmed_reply_count.fetch_add(1, std::memory_order_relaxed);
+        if (!evidence_counted[idx].exchange(true, std::memory_order_acq_rel)) {
+            if (is_open || (!throttled && !late))
+                retry_budget.note_reply(attempt);
+        }
+        if (!port_rtt_measured[idx].load(std::memory_order_relaxed) && attempt == st.retry_count && !throttled) {
+            if (!tx_ts_precise[idx].load(std::memory_order_acquire)) drain_tx_ts_now();
+            uint64_t stored = tx_ts_precise[idx].load(std::memory_order_acquire)
+                                  ? tx_ts_table[idx].load(std::memory_order_acquire) : 0;
+            if (stored == 0)
+                stored = real_tx_ts_us[idx].load(std::memory_order_acquire);
+            if (stored != 0) {
+                const auto tx_ref = std::chrono::steady_clock::time_point(
+                    std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                        std::chrono::microseconds(stored)));
+                const auto rx_time = (rx_us > 0)
+                    ? steady_from_system(std::chrono::system_clock::time_point(
+                          std::chrono::duration_cast<std::chrono::system_clock::duration>(
+                              std::chrono::microseconds(rx_us))))
+                    : std::chrono::steady_clock::now();
+                const double rtt_ms =
+                    std::chrono::duration_cast<std::chrono::microseconds>(rx_time - tx_ref).count() / 1000.0;
+                if (rtt_ms > 0.0 && rtt_ms < 30000.0) {
+                    const int ms = std::max(1, static_cast<int>(std::lround(rtt_ms)));
+                    const bool was_measured =
+                        global_rtt_tracker.has_measurement.load(std::memory_order_relaxed);
+                    global_rtt_tracker.update(ms);
+                    st.ewma_rtt = rtt_ms;
+                    st.rtt_measured = true;
+                    port_rtt_measured[idx].store(true, std::memory_order_relaxed);
+                    if (!was_measured && !gate_pending_ports.empty()) {
+                        const auto now = std::chrono::steady_clock::now();
+                        for (uint16_t p : gate_pending_ports) deadline_heap.push({now, p});
+                        gate_pending_ports.clear();
+                    }
+                }
+            }
+        }
+        if (auto pd = result.packet_details.find(port); pd != result.packet_details.end()) {
+            pd->second.rtt_ms      = st.rtt_measured ? st.ewma_rtt : 0.0;
+            pd->second.rtt_ewma_ms = pd->second.rtt_ms;
+        }
+
+        st.final_state_determined = true;
+        st.reported_state = is_open ? PortState::PortReportedState::Open
+                                    : PortState::PortReportedState::Closed;
+        if (is_open) {
+            result.open_ports.push_back(port);
+        } else {
+            result.closed_ports++;
+            if (state_wanted(STATE_CLOSED)) result.closed_list.push_back(port);
+            result.icmp_filter_reasons[port] =
+                RecPross::IcmpFilterInfo{ IcmpFilterReason::PortUnreachable, replier, icmp_type, icmp_code };
+        }
+        if (is_open || print_individual_closed_filtered) {
+            const std::string svc = service_map.count(port) ? service_map.at(port) : "unknown";
+            const char* stn = is_open ? "open" : "closed";
+            if (tl_port_output_buf)
+                *tl_port_output_buf += capture_output(PrintOutputType::PORT_RESULT, "", port, stn, svc,
+                                          "UDP", 0, 0, 0, 0, 0, 0, "", "", 0.0, "", false, true);
+            else
+                print_output(PrintOutputType::PORT_RESULT, "", port, stn, svc,
+                             "UDP", 0, 0, 0, 0, 0, 0, "", "", 0.0, "", false, true);
+        }
+        port_final[idx].store(true, std::memory_order_release);
+        active_count.fetch_sub(1, std::memory_order_relaxed);
+        retry_budget.active_ports.fetch_sub(1, std::memory_order_relaxed);
+        tx_ts_table[idx].store(0, std::memory_order_release);
+        probe_outstanding[idx].store(false, std::memory_order_release);
+        if (st.counted_in_retry) {
+            st.counted_in_retry = false;
+            ports_in_retry.fetch_sub(1, std::memory_order_relaxed);
+            retry_budget.ports_in_retry.fetch_sub(1, std::memory_order_relaxed);
+        }
+        strack_log(port, is_open ? StrackFinalState::Open : StrackFinalState::Closed,
+                   attempt, sport, st.rtt_measured ? st.ewma_rtt : -1.0, !is_open, st);
+    };
+
+    auto udp_on_reply = [&](const RawPacket& rp) {
+        const char* b = reinterpret_cast<const char*>(rp.data);
+        const int   n = rp.len;
+        const char* u = nullptr;
+        const struct ip* iph4 = nullptr;
+        int l4_avail = 0;
+        if (rp.pkt_type == RawPacket::PktType::TCP6) {
+            if (!target_is_ipv6 || n < static_cast<int>(sizeof(struct udphdr))) return;
+            u = b; l4_avail = n;
+        } else {
+            if (target_is_ipv6 || n < static_cast<int>(sizeof(struct ip))) return;
+            iph4 = reinterpret_cast<const struct ip*>(b);
+            const int hl = iph4->ip_hl * 4;
+            if (hl < static_cast<int>(sizeof(struct ip)) ||
+                n < hl + static_cast<int>(sizeof(struct udphdr))) return;
+            if (iph4->ip_p != IPPROTO_UDP || iph4->ip_dst.s_addr != local_ip ||
+                iph4->ip_src.s_addr != dest.sin_addr.s_addr) return;
+            u = b + hl; l4_avail = n - hl;
+        }
+        uint16_t sp = 0, dp = 0;
+        std::memcpy(&sp, u, 2);
+        std::memcpy(&dp, u + 2, 2);
+        const uint16_t dport = ntohs(sp), our_sport = ntohs(dp);
+        const uint8_t  rx_ttl = iph4 ? iph4->ip_ttl : 0;
+        if (dport == 0) return;
+
+        const int32_t idx = port_to_idx[dport];
+        if (idx < 0) {
+            if (debug_demux) {
+                demux_counts.unknown_port++;
+                demux_log("DROP unknown-port", dport, "udp reply for a port not in this scan",
+                          our_sport, 0, -1, rx_ttl, false);
+            }
+            return;
+        }
+        if (!port_states_arr[idx].accepts_src_port(our_sport)) {
+            if (debug_demux) {
+                demux_counts.bad_src_port++;
+                demux_log("DROP bad-src-port", dport,
+                          "src_port=" + std::to_string(our_sport) + " was never used to probe this port",
+                          our_sport, 0, port_states_arr[idx].attempt_for_src_port(our_sport), rx_ttl, false);
+            }
+            return;
+        }
+        if (udp_validate || udp_custom_validatable(dport)) {
+            uint16_t ulen_n = 0;
+            std::memcpy(&ulen_n, u + 4, 2);
+            const int declared = static_cast<int>(ntohs(ulen_n));
+            const int plen_v   = std::max(0, std::min(l4_avail, declared) - 8);
+            const uint8_t* pl_v = reinterpret_cast<const uint8_t*>(u) + 8;
+            const std::string probe_sent = udp_validate ? udp_probe_payload(dport) : std::string(custom_data);
+            if (!udp_validate_reply(dport, probe_sent, pl_v, static_cast<size_t>(plen_v))) {
+                if (debug_demux) {
+                    demux_counts.bad_token++;
+                    demux_log("DROP bad-payload", dport,
+                              "udp reply failed the service header/ID/structure check",
+                              our_sport, 0, port_states_arr[idx].attempt_for_src_port(our_sport), rx_ttl, false);
+                }
+                return;
+            }
+        }
+        if (debug_demux) {
+            demux_counts.matched++;
+            const int a = port_states_arr[idx].attempt_for_src_port(our_sport);
+            demux_log("MATCH", dport,
+                      "idx=" + std::to_string(idx) + " attempt=" + std::to_string(a) +
+                      " (retry_count now=" + std::to_string(port_states_arr[idx].retry_count) + ")" +
+                      " ttl=" + std::to_string(rx_ttl),
+                      our_sport, 0, a, rx_ttl, false);
+        }
+
+        if (want_full_details && !port_final[idx].load(std::memory_order_acquire)) {
+            PacketDetails d{};
+            d.is_udp = true;
+            d.port = dport; d.src_port = dport; d.dst_port = our_sport;
+            d.src_ip = dest_ip;
+            if (iph4) {
+                char ab[INET_ADDRSTRLEN];
+                inet_ntop(AF_INET, &iph4->ip_dst, ab, sizeof(ab));
+                d.dst_ip          = ab;
+                d.ip_header_len   = static_cast<uint8_t>(iph4->ip_hl * 4);
+                d.ip_total_length = ntohs(iph4->ip_len);
+                d.ip_id           = ntohs(iph4->ip_id);
+                d.ttl             = iph4->ip_ttl;
+                d.ip_tos          = iph4->ip_tos;
+                d.ip_protocol     = iph4->ip_p;
+                d.ip_checksum     = ntohs(iph4->ip_sum);
+                d.df_flag         = (ntohs(iph4->ip_off) & IP_DF) != 0;
+                d.has_df          = true;
+                d.ip_mf_flag      = (ntohs(iph4->ip_off) & IP_MF) != 0;
+                d.ip_frag_off_raw = ntohs(iph4->ip_off);
+                const uint8_t r = d.ttl;
+                const uint8_t init = (r <= 64) ? 64 : (r <= 128 ? 128 : 255);
+                d.hop_distance_est = static_cast<int>(init) - static_cast<int>(r);
+            }
+            uint16_t ulen = 0, uck = 0;
+            std::memcpy(&ulen, u + 4, 2);
+            std::memcpy(&uck,  u + 6, 2);
+            d.udp_length = ntohs(ulen);
+            d.checksum   = ntohs(uck);
+            const int plen = std::max(0, std::min<int>(l4_avail, d.udp_length) - 8);
+            d.payload_len = d.length = static_cast<uint16_t>(plen);
+            if (plen > 0) {
+                const uint8_t* pl = reinterpret_cast<const uint8_t*>(u) + 8;
+                d.tcp_payload_raw.assign(pl, pl + plen);
+                const int preview = std::min(plen, 64);
+                bool printable = true;
+                for (int i = 0; i < preview; ++i)
+                    if (!std::isprint(pl[i]) && !std::isspace(pl[i])) { printable = false; break; }
+                if (printable) d.payload.assign(reinterpret_cast<const char*>(pl), preview);
+                else for (int i = 0; i < preview; ++i) {
+                    char hx[3]; std::snprintf(hx, sizeof(hx), "%02X", pl[i]);
+                    d.payload += hx;
+                    if (i + 1 < preview) d.payload += ":";
+                }
+                d.has_payload = true;
+            }
+            d.raw_packet.assign(rp.data, rp.data + n);
+            d.kernel_rx_ts_us  = rp.kernel_rx_us;
+            d.capture_epoch_us = rp.kernel_rx_us > 0 ? static_cast<uint64_t>(rp.kernel_rx_us)
+                : static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+                      std::chrono::system_clock::now().time_since_epoch()).count());
+            d.retry_index = port_states_arr[idx].attempt_for_src_port(our_sport);
+            d.sent_ttl    = custom_ttl;
+            result.packet_details[dport] = std::move(d);
+        }
+        if (result.received_ttl == 0 && rx_ttl != 0) result.received_ttl = rx_ttl;
+
+        udp_resolve(idx, dport, our_sport, true, rp.kernel_rx_us);
+    };
     bool needs_submit = false;
     constexpr int64_t IDLE_NO_DEADLINE_WAIT_NS = 250 * 1000 * 1000; 
     constexpr int64_t IDLE_WAIT_MIN_NS         = 2   * 1000 * 1000;
-    constexpr int64_t DEADLINE_COALESCE_NS     = 3   * 1000 * 1000;  // fallback, keep for 0-retry case
+    constexpr int64_t DEADLINE_COALESCE_NS     = 3   * 1000 * 1000;
     auto adaptive_coalesce_ns = [&](size_t live) -> int64_t {
-        if (live > 500) return 3'000'000;    // 3ms  — bulk phase, still protects against burst
-        if (live > 200) return 5'000'000;    // 5ms  — was the >20 tier
-        if (live > 0)   return 20'000'000;   // 20ms — tail, unchanged
-        return DEADLINE_COALESCE_NS;         // nothing in flight
+        if (live > 500) return 3'000'000;
+        if (live > 200) return 5'000'000;
+        if (live > 0)   return 20'000'000;
+        return DEADLINE_COALESCE_NS;
     };
     auto next_jitter_drain_time = std::chrono::steady_clock::now();
     thread_local RxScratch rx_scratch;
@@ -3595,7 +4837,6 @@ RecPross receive_response(const char *dest_ip, std::span<const int> ports, uint3
     RawPacket* mixed       = rx_scratch.mixed.get();
     RawPacket* icmp_pkts   = rx_scratch.icmp.get();
     RawPacket* icmpv6_pkts = rx_scratch.icmpv6.get();
-    // fixes 7/8: per-target consumer health, reported via RecPross
     uint64_t drain_budget_hits = 0;
     size_t   queue_hwm = 0;
     constexpr auto DRAIN_BUDGET = std::chrono::milliseconds(2);
@@ -3628,8 +4869,9 @@ RecPross receive_response(const char *dest_ip, std::span<const int> ports, uint3
                 auto now_wait = std::chrono::steady_clock::now();
                 int64_t until_next_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
                                              deadline_heap.top().deadline - now_wait).count();
-
+                
                 int64_t grid_ns = adaptive_coalesce_ns(ports_in_retry.load(std::memory_order_relaxed));
+                if (until_next_ns <= 0) break;
                 int64_t bucketed_ns = ((until_next_ns / grid_ns) + 1) * grid_ns;
 
                 wait_ns = std::max(bucketed_ns, IDLE_WAIT_MIN_NS);
@@ -3648,7 +4890,7 @@ RecPross receive_response(const char *dest_ip, std::span<const int> ports, uint3
                 clock_nanosleep(CLOCK_MONOTONIC, 0, reinterpret_cast<struct timespec*>(&ts), nullptr);
             }
             got = my_queue->try_dequeue_bulk(pkt_batch, 32);
-            break;  // re-check active_count / process whatever we got, same as before
+            break;
         }
         size_t icmp_got = 0;
         size_t icmpv6_got = 0;
@@ -3657,7 +4899,7 @@ RecPross receive_response(const char *dest_ip, std::span<const int> ports, uint3
             RawPacket& rp   = pkt_batch[pi];
             if (rp.pkt_type == RawPacket::PktType::ICMP) {
                 if (icmp_got < RxScratch::ICMP_CAP) icmp_pkts[icmp_got++] = std::move(rp);
-                else my_queue->enqueue(std::move(rp));   // seen again next pass, never lost
+                else my_queue->enqueue(std::move(rp));
                 continue;
             }
             if (rp.pkt_type == RawPacket::PktType::ICMPV6) {
@@ -3665,13 +4907,17 @@ RecPross receive_response(const char *dest_ip, std::span<const int> ports, uint3
                 else my_queue->enqueue(std::move(rp));
                 continue;
             }
+            if (udp_scan) {
+                udp_on_reply(rp);
+                continue;
+            }
             int        bytes = rp.len;
             const char* buffer = reinterpret_cast<const char*>(rp.data);
 
             struct tcphdr* tcph = nullptr;
-            struct ip*     iph_for_details = nullptr;   // nullptr for v6 (no IP header in payload)
+            struct ip*     iph_for_details = nullptr;
             uint16_t       dest_port = 0, our_sport = 0;
-            uint8_t        ttl_for_debug = 0;   // v6: unavailable without IPV6_RECVHOPLIMIT cmsg (not yet wired) — 0 is a debug-only placeholder, never used for scan logic
+            uint8_t        ttl_for_debug = (rp.pkt_type == RawPacket::PktType::TCP6) ? rp.hop_limit : 0;
             bool           gate_passed = false;
 
             if (rp.pkt_type == RawPacket::PktType::TCP6) {
@@ -3728,37 +4974,54 @@ RecPross receive_response(const char *dest_ip, std::span<const int> ports, uint3
                 }
 
                 if (use_token) {
-                    uint8_t flags = tcph->th_flags;
+                    const uint8_t flags = tcph->th_flags;
                     if (flags & TH_ACK) {
-                        uint32_t expected_ack = port_states_arr[didx].seq + 1;
-                        uint32_t got_ack      = ntohl(tcph->th_ack);
-                        bool ack_ok = (got_ack == expected_ack) ||
-                            (port_states_arr[didx].fin_sent && got_ack == expected_ack + 1);
-                        if (__builtin_expect(!ack_ok, 0)) {
+                        const uint32_t ack_num      = ntohl(tcph->th_ack);
+                        const uint32_t expected_ack = port_states_arr[didx].seq + probe_ack_advance(scan_type);
+                        const bool fin_phase_ok =
+                            port_states_arr[didx].connection_established &&
+                            port_states_arr[didx].fin_sent &&
+                            ack_num == expected_ack + 1;
+                        if (ack_num != expected_ack &&
+                            !fin_phase_ok &&
+                            !(probe_payload_len && ack_num == expected_ack + probe_payload_len)) {
                             if (debug_demux) {
                                 demux_counts.bad_token++;
                                 demux_log("DROP bad-token", dest_port,
-                                           "ack=" + std::to_string(got_ack) +
+                                           "ACK mismatch ack=" + std::to_string(ack_num) +
                                            " expected=" + std::to_string(expected_ack) +
-                                           " (spoofed or stale reply), flags=" +
-                                           demux_flags_str(flags),
+                                           " flags=" + demux_flags_str(flags),
                                            our_sport, flags,
-                                           port_states_arr[didx].attempt_for_src_port(our_sport), ttl_for_debug, false);
+                                           port_states_arr[didx].attempt_for_src_port(our_sport),
+                                           ttl_for_debug, false);
                             }
                             continue;
                         }
                     } else if (flags & TH_RST) {
-                        if (!probe_outstanding[didx].load(std::memory_order_acquire)) {
+                        if (!probe_has_ack ||
+                            ntohl(tcph->th_seq) != port_states_arr[didx].seq) {
                             if (debug_demux) {
-                                demux_counts.stale_rst++;
-                                demux_log("DROP stale-rst", dest_port,
-                                           "no outstanding probe for this port, flags=" +
+                                demux_counts.bad_token++;
+                                demux_log("DROP bad-token", dest_port,
+                                           "bare RST failed seq check, flags=" +
                                            demux_flags_str(flags),
                                            our_sport, flags,
-                                           port_states_arr[didx].attempt_for_src_port(our_sport), ttl_for_debug, false);
+                                           port_states_arr[didx].attempt_for_src_port(our_sport),
+                                           ttl_for_debug, false);
                             }
                             continue;
                         }
+                    } else {
+                        if (debug_demux) {
+                            demux_counts.bad_token++;
+                            demux_log("DROP bad-token", dest_port,
+                                       "reply has neither ACK nor RST, flags=" +
+                                       demux_flags_str(flags),
+                                       our_sport, flags,
+                                       port_states_arr[didx].attempt_for_src_port(our_sport),
+                                       ttl_for_debug, false);
+                        }
+                        continue;
                     }
                 }
 
@@ -3778,6 +5041,10 @@ RecPross receive_response(const char *dest_ip, std::span<const int> ports, uint3
                     if (replied_this_attempt[didx].compare_exchange_strong(expected, true,
                             std::memory_order_acq_rel)) {
                         g_confirmed_reply_count.fetch_add(1, std::memory_order_relaxed);
+                    }
+                    if (!evidence_counted[didx].exchange(true, std::memory_order_acq_rel)) {
+                        retry_budget.note_reply(
+                            port_states_arr[didx].attempt_for_src_port(our_sport));
                     }
                 }
 
@@ -3803,12 +5070,10 @@ RecPross receive_response(const char *dest_ip, std::span<const int> ports, uint3
                     details = extract_packet_details(
                         iph_for_details, tcph, bytes, buffer, cap_epoch,
                         kernel_rx_us_val, tx_us_val,
-                        pstate_ref.retry_count, rtt_here, pstate_ref);
-                } else if (iph_for_details &&
-                           bytes >= static_cast<int>(sizeof(struct ip) + sizeof(struct tcphdr)) &&
-                           iph_for_details->ip_hl * 4 >= static_cast<int>(sizeof(struct ip)) &&
-                           iph_for_details->ip_hl * 4 <= bytes) {
-                    details.ttl       = iph_for_details->ip_ttl;
+                        pstate_ref.retry_count, rtt_here, pstate_ref, rp.hop_limit);
+                } else if (!iph_for_details &&
+                           rp.pkt_type == RawPacket::PktType::TCP6 &&
+                           bytes >= static_cast<int>(sizeof(struct tcphdr))) {
                     details.tcp_flags = tcph->th_flags;
                 }
                 result.packet_details[dest_port] = details;
@@ -3838,9 +5103,6 @@ RecPross receive_response(const char *dest_ip, std::span<const int> ports, uint3
                         bool is_ipv6_pkt = (rp.pkt_type == RawPacket::PktType::TCP6);
 
                         if (!tx_ts_precise[didx].load(std::memory_order_acquire) && g_send) {
-                            // Last non-blocking chance to catch an already-arrived
-                            // kernel TX timestamp before we decide this reply has
-                            // no usable sample.
                             if (!is_ipv6_pkt && g_send->errq_ring_v4_valid) {
                                 drain_tx_errqueue(send_sock, &g_send->errq_ring_v4, g_send->errq_v4_mtx,
                                                    g_send->errq_v4_pending,
@@ -3952,72 +5214,188 @@ RecPross receive_response(const char *dest_ip, std::span<const int> ports, uint3
             }
         }
 
+        const auto add_icmp_warning = [&](IcmpFilterReason wr, std::string wm, const IcmpPeer& who) {
+            for (const auto& w : result.icmp_warnings) {
+                if (std::get<0>(w) == wr && std::get<2>(w) == who) return;
+            }
+            if (result.icmp_warnings.size() >= kMaxIcmpWarnings) {
+                ++result.icmp_warnings_dropped;
+                return;
+            }
+            result.icmp_warnings.emplace_back(wr, std::move(wm), who);
+        };
+        const auto emit_icmp_fatal = [&](const std::string& msg) {
+            if (tl_port_output_buf) {
+                *tl_port_output_buf += msg;
+            } else {
+                std::lock_guard<std::mutex> lk(cout_mutex);
+                std::cerr << msg;
+            }
+        };
         {
             for (size_t ip = 0; ip < icmp_got; ++ip) {
-                const RawPacket& rp        = icmp_pkts[ip];
-                const char*      icmp_buf  = reinterpret_cast<const char*>(rp.data);
-                const ssize_t    icmp_nb   = static_cast<ssize_t>(rp.len);
+                const RawPacket& rp       = icmp_pkts[ip];
+                const char*      icmp_buf = reinterpret_cast<const char*>(rp.data);
+                const int        icmp_nb  = rp.len;
 
-                // (1) Outer IP header
-                if (icmp_nb < static_cast<ssize_t>(sizeof(struct ip))) continue;
+                if (icmp_nb < static_cast<int>(sizeof(struct ip))) continue;
                 const struct ip* outer_iph    = reinterpret_cast<const struct ip*>(icmp_buf);
                 const int        outer_iphlen = outer_iph->ip_hl * 4;
+                if (outer_iph->ip_v != 4) continue;
                 if (outer_iphlen < static_cast<int>(sizeof(struct ip))) continue;
-                if (icmp_nb < outer_iphlen + static_cast<int>(sizeof(struct icmphdr))) continue;
+                if (outer_iph->ip_p != IPPROTO_ICMP) continue;
+                const int outer_total = static_cast<int>(ntohs(outer_iph->ip_len));
+                if (outer_total > icmp_nb) continue;
+                if (outer_total < outer_iphlen + static_cast<int>(sizeof(struct icmphdr))) continue;
+                if (!icmp4_checksum_ok(rp.data + outer_iphlen,
+                                       static_cast<size_t>(outer_total - outer_iphlen))) {
+                    if (debug_demux) {
+                        demux_counts.bad_token++;
+                        demux_log("DROP bad-icmp-checksum", 0,
+                                  "ICMP checksum does not verify (corrupted or forged)",
+                                  0, 0, -1, outer_iph->ip_ttl, true);
+                    }
+                    continue;
+                }
 
                 const struct icmphdr* icmph = reinterpret_cast<const struct icmphdr*>(
                     icmp_buf + outer_iphlen);
-
                 const uint8_t icmp_type = icmph->type;
                 const uint8_t code      = icmph->code;
+                if (icmp_type != 3 && icmp_type != 11 && icmp_type != 12 && icmp_type != 40) continue;
 
-                // Reconstruct icmp_src for logging (from outer IP src)
                 sockaddr_in icmp_src{};
                 icmp_src.sin_family      = AF_INET;
                 icmp_src.sin_addr.s_addr = outer_iph->ip_src.s_addr;
+                const IcmpPeer replier   = IcmpPeer::from_v4(outer_iph->ip_src);
 
-                // ── Fatal: type 1 code 0 — No Route to Destination ───────────
-                if (icmp_type == 1 && code == 0) {
-                    std::string msg = "[ICMP FATAL] Type 1 Code 0: No Route to Destination"
-                                       " from " + std::string(inet_ntoa(icmp_src.sin_addr)) +
-                                       " — aborting scan of " + std::string(dest_ip) + "\n";
-                    if (tl_port_output_buf) {
-                        *tl_port_output_buf += msg;
-                    } else {
-                        std::lock_guard<std::mutex> lk(cout_mutex);
-                        std::cerr << msg;
+                const int inner_off = outer_iphlen + static_cast<int>(sizeof(struct icmphdr));
+                if (outer_total < inner_off + static_cast<int>(sizeof(struct ip)) + 8) continue;
+                const struct ip* inner_iph    = reinterpret_cast<const struct ip*>(icmp_buf + inner_off);
+                const int        inner_iphlen = inner_iph->ip_hl * 4;
+                if (inner_iph->ip_v != 4) continue;
+                if (inner_iphlen < static_cast<int>(sizeof(struct ip))) continue;
+                if (outer_total < inner_off + inner_iphlen + 8) continue;
+                if (inner_iph->ip_dst.s_addr != dest.sin_addr.s_addr) continue;
+                if (kStrictQuotedSource && inner_iph->ip_src.s_addr != local_ip) continue;
+                if (inner_iph->ip_p != (udp_scan ? IPPROTO_UDP : IPPROTO_TCP)) continue;
+                const bool inner_first = (ntohs(inner_iph->ip_off) & IP_OFFMASK) == 0;
+
+                uint16_t inner_src_port = 0;
+                uint16_t blocked_port   = 0;
+                int32_t  bidx           = -1;
+                if (inner_first) {
+                    const uint8_t* l4 = rp.data + inner_off + inner_iphlen;
+                    inner_src_port    = icmp_be16(l4);
+                    blocked_port      = icmp_be16(l4 + 2);
+                    const uint32_t inner_seq = icmp_be32(l4 + 4);
+                    if (blocked_port == 0) continue;
+                    bidx = port_to_idx[blocked_port];
+                    if (bidx < 0) {
+                        if (debug_demux) {
+                            demux_counts.unknown_port++;
+                            demux_log("DROP unknown-port (icmp)", blocked_port,
+                                       "not part of this scan, icmp_code=" + std::to_string(code),
+                                       inner_src_port, 0, -1, outer_iph->ip_ttl, true);
+                        }
+                        continue;
                     }
-                    dl_credit_unsent();
-                    shutdown_sender_thread();
-                    return result;
+                    const PortState& qstate = port_states_arr[bidx];
+                    if (!qstate.accepts_src_port(inner_src_port)) {
+                        if (debug_demux) {
+                            demux_counts.bad_src_port++;
+                            demux_log("DROP bad-src-port (icmp)", blocked_port,
+                                       "embedded src_port=" + std::to_string(inner_src_port) +
+                                       " was never used to probe this port, icmp_code=" +
+                                       std::to_string(code),
+                                       inner_src_port, 0, qstate.attempt_for_src_port(inner_src_port),
+                                       outer_iph->ip_ttl, true);
+                        }
+                        continue;
+                    }
+                    if (udp_idtok && inner_iph->ip_p == IPPROTO_UDP &&
+                        ntohs(inner_iph->ip_id) != udp_ip_id_for(blocked_port, inner_src_port)) {
+                        if (debug_demux) {
+                            demux_counts.bad_token++;
+                            demux_log("DROP bad-token (icmp)", blocked_port,
+                                       "embedded IP ID=" + std::to_string(ntohs(inner_iph->ip_id)) +
+                                       " does not match our UDP probe token (spoofed, stale or NAT-rewritten ICMP), icmp_code=" +
+                                       std::to_string(code),
+                                       inner_src_port, 0, qstate.attempt_for_src_port(inner_src_port),
+                                       outer_iph->ip_ttl, true);
+                        }
+                        continue;
+                    }
+                    if (udp_scan && !udp_idtok && !opts.packet_length_config.enabled) {
+                        const uint32_t exp_ulen = 8u + (udp_user_payload
+                            ? probe_payload_len
+                            : static_cast<uint32_t>(udp_probe_payload_size(blocked_port)));
+                        if (icmp_be16(l4 + 4) != exp_ulen) {
+                            if (debug_demux) {
+                                demux_counts.bad_token++;
+                                demux_log("DROP bad-udp-len (icmp)", blocked_port,
+                                           "quoted UDP length does not match our probe (spoofed or stale ICMP)",
+                                           inner_src_port, 0, qstate.attempt_for_src_port(inner_src_port),
+                                           outer_iph->ip_ttl, true);
+                            }
+                            continue;
+                        }
+                    }
+                    if (!udp_scan && inner_seq != qstate.seq) {
+                        if (debug_demux) {
+                            demux_counts.bad_token++;
+                            demux_log("DROP bad-token (icmp)", blocked_port,
+                                       "embedded seq=" + std::to_string(inner_seq) +
+                                       " expected=" + std::to_string(qstate.seq) +
+                                       " (spoofed or stale ICMP), icmp_code=" + std::to_string(code),
+                                       inner_src_port, 0, qstate.attempt_for_src_port(inner_src_port),
+                                       outer_iph->ip_ttl, true);
+                        }
+                        continue;
+                    }
                 }
 
-                // ── Warnings: type 11 — Time Exceeded ────────────────────────
-                if (icmp_type == 11 && (code == 0 || code == 1)) {
-                    const char* wm = (code == 0)
-                        ? "TTL Expired in Transit (ICMP type 11 code 0)"
-                        : "Fragment Reassembly Time Exceeded (ICMP type 11 code 1)";
-                    IcmpFilterReason wr = (code == 0)
-                        ? IcmpFilterReason::TtlExpired
-                        : IcmpFilterReason::FragReassemblyTimeout;
-                    result.icmp_warnings.emplace_back(wr, std::string(wm), outer_iph->ip_src);
+                if (icmp_type == 11) {
+                    if (code == 0 || code == 1) {
+                        add_icmp_warning(
+                            code == 0 ? IcmpFilterReason::TtlExpired : IcmpFilterReason::FragReassemblyTimeout,
+                            code == 0 ? std::string("TTL Expired in Transit (ICMP type 11 code 0)")
+                                      : std::string("Fragment Reassembly Time Exceeded (ICMP type 11 code 1)"),
+                            replier);
+                    }
                     continue;
                 }
 
-                // ── Warning: type 40 code 0 — Bad SPI ────────────────────────
-                if (icmp_type == 40 && code == 0) {
-                    result.icmp_warnings.emplace_back(
-                        IcmpFilterReason::BadSpi,
-                        std::string("Bad SPI (Security Parameters Index)"
-                                    " (ICMP type 40 code 0)"),
-                        outer_iph->ip_src);
+                if (icmp_type == 12) {
+                    add_icmp_warning(
+                        IcmpFilterReason::ParamProblem,
+                        "IP Parameter Problem at byte " +
+                            std::to_string(static_cast<unsigned>(rp.data[outer_iphlen + 4])) +
+                            " (ICMP type 12 code " + std::to_string(static_cast<unsigned>(code)) + ")",
+                        replier);
                     continue;
                 }
 
-                // Everything below is type 3 (Destination Unreachable) only.
-                if (icmp_type != 3) continue;
+                if (icmp_type == 40) {
+                    if (code == 0) {
+                        add_icmp_warning(
+                            IcmpFilterReason::BadSpi,
+                            std::string("Bad SPI (Security Parameters Index) (ICMP type 40 code 0)"),
+                            replier);
+                    }
+                    continue;
+                }
 
-                // ── Fatal type 3 codes ────────────────────────────────────────
+                if (code == 4) {
+                    const unsigned next_hop_mtu = icmp_be16(rp.data + outer_iphlen + 6);
+                    std::string fm = "Fragmentation Needed, DF set (ICMP type 3 code 4)";
+                    if (next_hop_mtu != 0) fm += ", next-hop MTU " + std::to_string(next_hop_mtu);
+                    add_icmp_warning(IcmpFilterReason::FragNeeded, std::move(fm), replier);
+                    continue;
+                }
+
+                if (!inner_first) continue;
+
                 switch (code) {
                     case 2: case 5: case 6: case 7: case 8: case 14: {
                         const char* fm = "";
@@ -4029,94 +5407,60 @@ RecPross receive_response(const char *dest_ip, std::span<const int> ports, uint3
                             case 8:  fm = "Source Host Isolated (ICMP type 3 code 8)";          break;
                             case 14: fm = "Host Precedence Violation (ICMP type 3 code 14)";    break;
                         }
-                        {
-                            std::string msg = std::string("[ICMP FATAL] ") + fm +
-                                               " from " + std::string(inet_ntoa(icmp_src.sin_addr)) +
-                                               " — aborting scan of " + std::string(dest_ip) + "\n";
-                            if (tl_port_output_buf) {
-                                *tl_port_output_buf += msg;
-                            } else {
-                                std::lock_guard<std::mutex> lk(cout_mutex);
-                                std::cerr << msg;
-                            }
-                        }
+                        emit_icmp_fatal(std::string("[ICMP FATAL] ") + fm +
+                                        " from " + ip4_to_string(icmp_src.sin_addr) +
+                                        " — aborting scan of " + std::string(dest_ip) + "\n");
                         dl_credit_unsent();
-                        shutdown_sender_thread();
-                        return result;
+			shutdown_sender_thread();
+			abort_release_counters();
+			result.packets_sent   = local_packets_sent.load(std::memory_order_relaxed);
+			result.aborted_fatal  = true;
+			return result;
                     }
                     default: break;
                 }
 
-                // ── Warning: type 3 code 4 — Fragmentation Needed, DF set ────
-                if (code == 4) {
-                    result.icmp_warnings.emplace_back(
-                        IcmpFilterReason::FragNeeded,
-                        std::string("Fragmentation Needed, DF set (ICMP type 3 code 4)"),
-                        outer_iph->ip_src);
-                    continue;
-                }
+                if (code != 0 && code != 1 && code != 3 && code != 9 && code != 10 &&
+                    code != 11 && code != 12 && code != 13 && code != 15) continue;
 
-                // Only codes 9, 10, 13 proceed to inner-header parse.
-                if (code != 9 && code != 10 && code != 13) continue;
-
-                // (2) Inner IP header + 8-byte TCP stub
-                const int inner_off = outer_iphlen + static_cast<int>(sizeof(struct icmphdr));
-                if (icmp_nb < inner_off + static_cast<int>(sizeof(struct ip)) + 8) continue;
-
-                const struct ip* inner_iph    = reinterpret_cast<const struct ip*>(
-                    icmp_buf + inner_off);
-                const int        inner_iphlen = inner_iph->ip_hl * 4;
-                if (icmp_nb < inner_off + inner_iphlen + 8) continue;
-
-                // Verify original probe was aimed at our target
-                if (inner_iph->ip_dst.s_addr != dest.sin_addr.s_addr) continue;
-                const uint8_t* tcp_start =
-                    reinterpret_cast<const uint8_t*>(icmp_buf) + inner_off + inner_iphlen;
-                const uint16_t inner_src_port =
-                    ntohs(*reinterpret_cast<const uint16_t*>(tcp_start));
-                const uint16_t blocked_port =
-                    ntohs(*reinterpret_cast<const uint16_t*>(tcp_start + 2));
-                const uint32_t inner_seq =
-                    ntohl(*reinterpret_cast<const uint32_t*>(tcp_start + 4));
-
-                if (blocked_port == 0) continue;
-
-                const int32_t bidx = port_to_idx[blocked_port];
-                if (bidx < 0) {
-                    if (debug_demux) {
-                        demux_counts.unknown_port++;
-                        demux_log("DROP unknown-port (icmp)", blocked_port,
-                                   "not part of this scan, icmp_code=" + std::to_string(code),
-                                   inner_src_port, 0, -1, outer_iph->ip_ttl, true);
-                    }
-                    continue;
-                }
                 PortState& state = port_states_arr[bidx];
-                if (!state.accepts_src_port(inner_src_port)) {
-                    if (debug_demux) {
-                        demux_counts.bad_src_port++;
-                        demux_log("DROP bad-src-port (icmp)", blocked_port,
-                                   "embedded src_port=" + std::to_string(inner_src_port) +
-                                   " was never used to probe this port, icmp_code=" +
-                                   std::to_string(code),
-                                   inner_src_port, 0, state.attempt_for_src_port(inner_src_port), outer_iph->ip_ttl, true);
-                    }
-                    continue;
-                }
-                if (use_token && inner_seq != state.seq) {
-                    if (debug_demux) {
-                        demux_counts.bad_token++;
-                        demux_log("DROP bad-token (icmp)", blocked_port,
-                                   "embedded seq=" + std::to_string(inner_seq) +
-                                   " expected=" + std::to_string(state.seq) +
-                                   " (spoofed or stale ICMP), icmp_code=" + std::to_string(code),
-                                   inner_src_port, 0, state.attempt_for_src_port(inner_src_port), outer_iph->ip_ttl, true);
-                    }
-                    continue;
-                }
-                if (port_final[bidx].load(std::memory_order_acquire)) continue;
 
-                if (!skip_retries && !global_rtt_tracker.should_mark_filtered(state.retry_count, live_retry_cap())) continue;
+                if (udp_scan && code == 3 && outer_iph->ip_src.s_addr == dest.sin_addr.s_addr) {
+                    if (debug_demux) {
+                        demux_counts.matched++;
+                        demux_log("MATCH (icmp-port-unreach)", blocked_port,
+                                  "idx=" + std::to_string(bidx) + " attempt=" +
+                                  std::to_string(state.attempt_for_src_port(inner_src_port)),
+                                  inner_src_port, 0, state.attempt_for_src_port(inner_src_port),
+                                  outer_iph->ip_ttl, true);
+                    }
+                    if (want_full_details) {
+                        PacketDetails d{};
+                        d.is_udp = true; d.is_icmp_reply = true;
+                        d.icmp_type = icmp_type; d.icmp_code = code;
+                        d.port = blocked_port; d.src_port = blocked_port; d.dst_port = inner_src_port;
+                        d.src_ip = ip4_to_string(outer_iph->ip_src);
+                        d.dst_ip = ip4_to_string(outer_iph->ip_dst);
+                        d.ip_header_len   = static_cast<uint8_t>(outer_iphlen);
+                        d.ip_total_length = ntohs(outer_iph->ip_len);
+                        d.ip_id = ntohs(outer_iph->ip_id);
+                        d.ttl   = outer_iph->ip_ttl;
+                        d.ip_protocol = outer_iph->ip_p;
+                        d.raw_packet.assign(rp.data, rp.data + rp.len);
+                        d.retry_index = state.attempt_for_src_port(inner_src_port);
+                        d.sent_ttl = custom_ttl;
+                        result.packet_details[blocked_port] = std::move(d);
+                    }
+                    if (result.received_ttl == 0) result.received_ttl = outer_iph->ip_ttl;
+                    udp_resolve(bidx, blocked_port, inner_src_port, false, rp.kernel_rx_us, icmp_type, code, replier);
+                    continue;
+                }
+
+                const bool admin_code   = (code == 9 || code == 10 || code == 13);
+                const bool token_bound  = udp_scan ? udp_idtok : use_token;
+                const bool resolve_now  = kResolveAdminIcmpImmediately && admin_code && token_bound;
+                if (!resolve_now && !skip_retries &&
+                    !global_rtt_tracker.should_mark_filtered(state.retry_count, port_retry_cap(blocked_port))) continue;
                 if (state.reported_state != PortState::PortReportedState::None) continue;
 
                 if (debug_demux) {
@@ -4154,11 +5498,38 @@ RecPross receive_response(const char *dest_ip, std::span<const int> ports, uint3
                         code_str = "ICMP type 3 code 13: comm-admin-prohibited"
                                    " (iptables REJECT / firewall policy)";
                         break;
+                    case 0:
+                        reason   = IcmpFilterReason::NetUnreachable;
+                        code_str = "ICMP type 3 code 0: network unreachable"
+                                   " (router has no route to subnet)";
+                        break;
+                    case 1:
+                        reason   = IcmpFilterReason::HostUnreachable;
+                        code_str = "ICMP type 3 code 1: host unreachable"
+                                   " (router cannot reach host / ARP failed)";
+                        break;
+                    case 3:
+                        reason   = IcmpFilterReason::PortUnreachable;
+                        code_str = "ICMP type 3 code 3: port unreachable"
+                                   " (nothing listening or firewall REJECT)";
+                        break;
+                    case 11:
+                        reason   = IcmpFilterReason::TosNetUnreachable;
+                        code_str = "ICMP type 3 code 11: network unreachable for TOS";
+                        break;
+                    case 12:
+                        reason   = IcmpFilterReason::TosHostUnreachable;
+                        code_str = "ICMP type 3 code 12: host unreachable for TOS";
+                        break;
+                    case 15:
+                        reason   = IcmpFilterReason::PrecedenceCutoff;
+                        code_str = "ICMP type 3 code 15: precedence cutoff in effect";
+                        break;
                     default: break;
                 }
 
                 result.filtered_ports.push_back(blocked_port);
-                result.icmp_filter_reasons[blocked_port] = { reason, outer_iph->ip_src };
+                result.icmp_filter_reasons[blocked_port] = { reason, replier, icmp_type, code };
                 state.reported_state         = PortState::PortReportedState::Filtered;
                 state.final_state_determined = true;
                 port_final[bidx].store(true, std::memory_order_release);
@@ -4180,7 +5551,7 @@ RecPross receive_response(const char *dest_ip, std::span<const int> ports, uint3
                         *tl_port_output_buf +=
                             std::string("│   ├─ 🔴 Port ") +
                             std::to_string(blocked_port) +
-                            "/tcp  filtered  [" + code_str + "]\n";
+                            std::string(l4_suffix()) + "  filtered  [" + code_str + "]\n";
                     }
                 }
             }
@@ -4189,71 +5560,38 @@ RecPross receive_response(const char *dest_ip, std::span<const int> ports, uint3
             for (size_t i6 = 0; i6 < icmpv6_got; ++i6) {
                 const RawPacket& rp6   = icmpv6_pkts[i6];
                 const uint8_t*   i6buf = rp6.data;
-                const ssize_t    i6nb  = static_cast<ssize_t>(rp6.len);
+                const int        i6nb  = rp6.len;
 
                 constexpr int ICMP6_HDR_LEN = 8;
                 if (i6nb < ICMP6_HDR_LEN) continue;
 
                 const uint8_t i6_type = i6buf[0];
                 const uint8_t i6_code = i6buf[1];
-
-                struct in_addr i6_replier{};
-
-                if (i6_type == 1 && i6_code == 0) {
-                    std::string msg = "[ICMPv6 FATAL] Type 1 Code 0: No Route to Destination"
-                                       " — aborting scan of " + std::string(dest_ip) + "\n";
-                    if (tl_port_output_buf) {
-                        *tl_port_output_buf += msg;
-                    } else {
-                        std::lock_guard<std::mutex> lk(cout_mutex);
-                        std::cerr << msg;
-                    }
-                    dl_credit_unsent();
-                    shutdown_sender_thread();
-                    return result;
-                }
-
-                if (i6_type == 2) {
-                    result.icmp_warnings.emplace_back(
-                        IcmpFilterReason::FragNeeded,
-                        std::string("Packet Too Big (ICMPv6 type 2 code 0)"),
-                        i6_replier);
-                    continue;
-                }
-
-                if (i6_type == 3 && (i6_code == 0 || i6_code == 1)) {
-                    const char* w6 = (i6_code == 0)
-                        ? "Hop Limit Exceeded in Transit (ICMPv6 type 3 code 0)"
-                        : "Fragment Reassembly Time Exceeded (ICMPv6 type 3 code 1)";
-                    IcmpFilterReason wr6 = (i6_code == 0)
-                        ? IcmpFilterReason::TtlExpired
-                        : IcmpFilterReason::FragReassemblyTimeout;
-                    result.icmp_warnings.emplace_back(wr6, std::string(w6), i6_replier);
-                    continue;
-                }
-
-                if (i6_type != 1) continue;
-                if (i6_code != 1 && i6_code != 5 && i6_code != 6) continue;
+                if (i6_type < 1 || i6_type > 4) continue;
                 if (!target_is_ipv6) continue;
 
-                if (i6nb < ICMP6_HDR_LEN +
-                        static_cast<int>(sizeof(struct ip6_hdr)) + 8) continue;
+                IcmpPeer replier6;
+                if (rp6.src_family == AF_INET6) replier6 = IcmpPeer::from_v6_bytes(rp6.src_addr);
+
+                if (i6nb < ICMP6_HDR_LEN + static_cast<int>(sizeof(struct ip6_hdr)) + 8) continue;
 
                 const struct ip6_hdr* inner6 =
                     reinterpret_cast<const struct ip6_hdr*>(i6buf + ICMP6_HDR_LEN);
-                if (inner6->ip6_nxt != IPPROTO_TCP) continue;
+                if ((inner6->ip6_vfc >> 4) != 6) continue;
                 if (std::memcmp(&inner6->ip6_dst, &dest6.sin6_addr,
                                 sizeof(struct in6_addr)) != 0) continue;
+                if (kStrictQuotedSource && src_ip6 &&
+                    std::memcmp(&inner6->ip6_src, src_ip6, sizeof(struct in6_addr)) != 0) continue;
 
-                const uint8_t* t6 = i6buf + ICMP6_HDR_LEN + sizeof(struct ip6_hdr);
-                uint16_t raw16 = 0;
-                uint32_t raw32 = 0;
-                std::memcpy(&raw16, t6, sizeof(raw16));
-                const uint16_t inner6_src_port = ntohs(raw16);
-                std::memcpy(&raw16, t6 + 2, sizeof(raw16));
-                const uint16_t blocked6_port = ntohs(raw16);
-                std::memcpy(&raw32, t6 + 4, sizeof(raw32));
-                const uint32_t inner6_seq = ntohl(raw32);
+                size_t l4_off = 0;
+                if (!icmp6_locate_l4(i6buf + ICMP6_HDR_LEN, static_cast<size_t>(i6nb - ICMP6_HDR_LEN),
+                                     static_cast<uint8_t>(udp_scan ? IPPROTO_UDP : IPPROTO_TCP),
+                                     l4_off)) continue;
+
+                const uint8_t*  t6             = i6buf + ICMP6_HDR_LEN + l4_off;
+                const uint16_t  inner6_src_port = icmp_be16(t6);
+                const uint16_t  blocked6_port   = icmp_be16(t6 + 2);
+                const uint32_t  inner6_seq      = icmp_be32(t6 + 4);
 
                 if (blocked6_port == 0) continue;
 
@@ -4281,7 +5619,7 @@ RecPross receive_response(const char *dest_ip, std::span<const int> ports, uint3
                     }
                     continue;
                 }
-                if (use_token && inner6_seq != state6.seq) {
+                if (!udp_scan && inner6_seq != state6.seq) {
                     if (debug_demux) {
                         demux_counts.bad_token++;
                         demux_log("DROP bad-token (icmpv6)", blocked6_port,
@@ -4294,10 +5632,104 @@ RecPross receive_response(const char *dest_ip, std::span<const int> ports, uint3
                     }
                     continue;
                 }
-                if (port_final[b6idx].load(std::memory_order_acquire)) continue;
+                if (udp_flowtok && (ntohl(inner6->ip6_flow) & 0xFFFFFu) !=
+                                       udp_flow_for(blocked6_port, inner6_src_port)) {
+                    if (debug_demux) {
+                        demux_counts.bad_token++;
+                        demux_log("DROP bad-token (icmpv6)", blocked6_port,
+                                   "embedded flow label does not match our UDP probe token"
+                                   " (spoofed, stale or rewritten ICMPv6), icmpv6_code=" +
+                                   std::to_string(i6_code),
+                                   inner6_src_port, 0,
+                                   state6.attempt_for_src_port(inner6_src_port), 0, true);
+                    }
+                    continue;
+                }
+                if (udp_scan && !udp_flowtok && !opts.packet_length_config.enabled) {
+                    const uint32_t exp_ulen6 = 8u + (udp_user_payload
+                        ? probe_payload_len
+                        : static_cast<uint32_t>(udp_probe_payload_size(blocked6_port)));
+                    if (icmp_be16(t6 + 4) != exp_ulen6) {
+                        if (debug_demux) {
+                            demux_counts.bad_token++;
+                            demux_log("DROP bad-udp-len (icmpv6)", blocked6_port,
+                                       "quoted UDP length does not match our probe (spoofed or stale ICMPv6)",
+                                       inner6_src_port, 0,
+                                       state6.attempt_for_src_port(inner6_src_port), 0, true);
+                        }
+                        continue;
+                    }
+                }
 
-                if (!skip_retries && !global_rtt_tracker.should_mark_filtered(state6.retry_count,
-                                                             live_retry_cap())) continue;
+                if (i6_type == 1 && i6_code == 0) {
+                    emit_icmp_fatal("[ICMPv6 FATAL] Type 1 Code 0: No Route to Destination from " +
+                                    replier6.str() + " — aborting scan of " +
+                                    std::string(dest_ip) + "\n");
+                    dl_credit_unsent();
+                    shutdown_sender_thread();
+                    return result;
+                }
+
+                if (i6_type == 2) {
+                    const uint32_t pmtu = icmp_be32(i6buf + 4);
+                    std::string pm = "Packet Too Big (ICMPv6 type 2 code 0)";
+                    if (pmtu != 0) pm += ", next-hop MTU " + std::to_string(pmtu);
+                    add_icmp_warning(IcmpFilterReason::FragNeeded, std::move(pm), replier6);
+                    continue;
+                }
+
+                if (i6_type == 3) {
+                    if (i6_code == 0 || i6_code == 1) {
+                        add_icmp_warning(
+                            i6_code == 0 ? IcmpFilterReason::TtlExpired : IcmpFilterReason::FragReassemblyTimeout,
+                            i6_code == 0 ? std::string("Hop Limit Exceeded in Transit (ICMPv6 type 3 code 0)")
+                                         : std::string("Fragment Reassembly Time Exceeded (ICMPv6 type 3 code 1)"),
+                            replier6);
+                    }
+                    continue;
+                }
+
+                if (i6_type == 4) {
+                    add_icmp_warning(
+                        IcmpFilterReason::ParamProblem,
+                        "IPv6 Parameter Problem at offset " + std::to_string(icmp_be32(i6buf + 4)) +
+                            " (ICMPv6 type 4 code " + std::to_string(static_cast<unsigned>(i6_code)) + ")",
+                        replier6);
+                    continue;
+                }
+
+                if (i6_code != 1 && i6_code != 2 && i6_code != 3 && i6_code != 4 &&
+                    i6_code != 5 && i6_code != 6) continue;
+
+                if (udp_scan && i6_code == 4 && replier6.matches_v6(dest6.sin6_addr)) {
+                    if (debug_demux) {
+                        demux_counts.matched++;
+                        demux_log("MATCH (icmpv6-port-unreach)", blocked6_port,
+                                  "idx=" + std::to_string(b6idx) + " attempt=" +
+                                  std::to_string(state6.attempt_for_src_port(inner6_src_port)),
+                                  inner6_src_port, 0, state6.attempt_for_src_port(inner6_src_port), 0, true);
+                    }
+                    if (want_full_details) {
+                        PacketDetails d{};
+                        d.is_udp = true; d.is_icmp_reply = true;
+                        d.icmp_type = i6_type; d.icmp_code = i6_code;
+                        d.port = blocked6_port; d.src_port = blocked6_port; d.dst_port = inner6_src_port;
+                        d.src_ip = dest_ip;
+                        d.raw_packet.assign(rp6.data, rp6.data + rp6.len);
+                        d.retry_index = state6.attempt_for_src_port(inner6_src_port);
+                        d.sent_ttl = custom_ttl;
+                        result.packet_details[blocked6_port] = std::move(d);
+                    }
+                    udp_resolve(b6idx, blocked6_port, inner6_src_port, false, rp6.kernel_rx_us, i6_type, i6_code, replier6);
+                    continue;
+                }
+
+                const bool admin_code6  = (i6_code == 1 || i6_code == 5 || i6_code == 6);
+                const bool token_bound6 = udp_scan ? udp_flowtok : use_token;
+                const bool resolve_now6 = kResolveAdminIcmpImmediately && admin_code6 && token_bound6;
+                if (!resolve_now6 && !skip_retries &&
+                    !global_rtt_tracker.should_mark_filtered(state6.retry_count,
+                                                             port_retry_cap(blocked6_port))) continue;
                 if (state6.reported_state != PortState::PortReportedState::None) continue;
 
                 if (debug_demux) {
@@ -4325,6 +5757,19 @@ RecPross receive_response(const char *dest_ip, std::span<const int> ports, uint3
                         code6_str = "ICMPv6 type 1 code 1: comm-admin-prohibited"
                                     " (ip6tables REJECT / firewall policy)";
                         break;
+                    case 2:
+                        reason6   = IcmpFilterReason::BeyondScope;
+                        code6_str = "ICMPv6 type 1 code 2: beyond scope of source address";
+                        break;
+                    case 3:
+                        reason6   = IcmpFilterReason::AddrUnreachable;
+                        code6_str = "ICMPv6 type 1 code 3: address unreachable";
+                        break;
+                    case 4:
+                        reason6   = IcmpFilterReason::PortUnreachable;
+                        code6_str = "ICMPv6 type 1 code 4: port unreachable"
+                                    " (ip6tables REJECT / nothing listening)";
+                        break;
                     case 5:
                         reason6   = IcmpFilterReason::HostAdminProhibited;
                         code6_str = "ICMPv6 type 1 code 5: source address failed"
@@ -4339,7 +5784,7 @@ RecPross receive_response(const char *dest_ip, std::span<const int> ports, uint3
                 }
 
                 result.filtered_ports.push_back(blocked6_port);
-                result.icmp_filter_reasons[blocked6_port] = { reason6, i6_replier };
+                result.icmp_filter_reasons[blocked6_port] = { reason6, replier6, i6_type, i6_code };
                 state6.reported_state         = PortState::PortReportedState::Filtered;
                 state6.final_state_determined = true;
                 port_final[b6idx].store(true, std::memory_order_release);
@@ -4361,7 +5806,7 @@ RecPross receive_response(const char *dest_ip, std::span<const int> ports, uint3
                         *tl_port_output_buf +=
                             std::string("│   ├─ 🔴 Port ") +
                             std::to_string(blocked6_port) +
-                            "/tcp  filtered  [" + code6_str + "]\n";
+                            std::string(l4_suffix()) + "  filtered  [" + code6_str + "]\n";
                     }
                 }
             }
@@ -4389,8 +5834,6 @@ RecPross receive_response(const char *dest_ip, std::span<const int> ports, uint3
                 deadline_heap.pop();
 
                 if (entry.is_sentinel) {
-                    // Phase-1 fallback: no real RTT ever arrived by the deadline.
-                    // Release every parked port to schedule normally off the seed RTT.
                     for (uint16_t pending_port : gate_pending_ports) {
                         deadline_heap.push({now, pending_port});
                     }
@@ -4440,7 +5883,7 @@ RecPross receive_response(const char *dest_ip, std::span<const int> ports, uint3
 
                     if (target_is_ipv6) {
                         ready_batch.push_back(PacketTask(
-                            single_dest6, state.src_port, state.seq, 0, tcp_flags,
+                            single_dest6, state.src_port, state.seq, (use_token && probe_has_ack) ? state.seq : 0u, tcp_flags,
                             std::string(), state.syn_sent_time, state.sent_tsval, scan_type,
                             state.sent_tsval, 0, true, window_scale, mss_value, timestamp_val,
                             timestamp_ecr_custom, nops_count, sack_permitted, custom_data,
@@ -4451,7 +5894,7 @@ RecPross receive_response(const char *dest_ip, std::span<const int> ports, uint3
                         ));
                     } else {
                     ready_batch.push_back(PacketTask(
-                        single_dest, state.src_port, state.seq, 0, tcp_flags,
+                        single_dest, state.src_port,state.seq, (use_token && probe_has_ack) ? state.seq : 0u, tcp_flags,
                         std::string(), state.syn_sent_time, state.sent_tsval, scan_type,
                         state.sent_tsval, 0, true, window_scale, mss_value, timestamp_val,
                         timestamp_ecr_custom, nops_count, sack_permitted, custom_data,
@@ -4462,6 +5905,11 @@ RecPross receive_response(const char *dest_ip, std::span<const int> ports, uint3
                     ));
                     }
                     ready_batch.back().bw_prepaid = true;
+                    if (udp_idtok || udp_flowtok) {
+                        ready_batch.back().ip_id_token     = udp_ip_id_for(port, state.src_port);
+                        ready_batch.back().has_ip_id_token = true;
+                    }
+                    if (udp_scan) retry_budget.udp_probes_sent.fetch_add(1, std::memory_order_relaxed);
 
                     deadline_heap.push({now + std::chrono::milliseconds(state.timeout_ms), port});
                     continue; 
@@ -4485,7 +5933,7 @@ RecPross receive_response(const char *dest_ip, std::span<const int> ports, uint3
 
                     if (target_is_ipv6) {
                         ready_batch.push_back(PacketTask(
-                            single_dest6, state.src_port, state.seq, 0, tcp_flags,
+                            single_dest6, state.src_port,state.seq, (use_token && probe_has_ack) ? state.seq : 0u, tcp_flags,
                             std::string(), state.syn_sent_time, state.sent_tsval, scan_type,
                             state.sent_tsval, 0, true, window_scale, mss_value, timestamp_val,
                             timestamp_ecr_custom, nops_count, sack_permitted, custom_data,
@@ -4496,7 +5944,7 @@ RecPross receive_response(const char *dest_ip, std::span<const int> ports, uint3
                         ));
                     } else {
                     ready_batch.push_back(PacketTask(
-                        single_dest, state.src_port, state.seq, 0, tcp_flags,
+                        single_dest, state.src_port,state.seq, (use_token && probe_has_ack) ? state.seq : 0u, tcp_flags,
                         std::string(), state.syn_sent_time, state.sent_tsval, scan_type,
                         state.sent_tsval, 0, true, window_scale, mss_value, timestamp_val,
                         timestamp_ecr_custom, nops_count, sack_permitted, custom_data,
@@ -4507,13 +5955,17 @@ RecPross receive_response(const char *dest_ip, std::span<const int> ports, uint3
                     ));
                     }
                     ready_batch.back().bw_prepaid = true;
+                    if (udp_idtok || udp_flowtok) {
+                        ready_batch.back().ip_id_token     = udp_ip_id_for(port, state.src_port);
+                        ready_batch.back().has_ip_id_token = true;
+                    }
                     if (rate_config.enabled) rs.rate_window_sent++;
 
                     int next_to = global_rtt_tracker.get_timeout_for_retry(state.retry_count);
                     next_to = std::max(MIN_TIMEOUT_MS, std::min(next_to, MAX_TIMEOUT_MS));
                     deadline_heap.push({now + std::chrono::milliseconds(next_to), port});
 
-                } else if (!skip_retries && !global_rtt_tracker.should_mark_filtered(state.retry_count, live_retry_cap())
+                } else if (!skip_retries && !global_rtt_tracker.should_mark_filtered(state.retry_count, port_retry_cap(port))
                            && dl_retry_stage_fits(state.retry_count + 1)) {
 
                     {
@@ -4521,8 +5973,13 @@ RecPross receive_response(const char *dest_ip, std::span<const int> ports, uint3
                         int chk_timeout_ms = global_rtt_tracker.get_timeout_for_retry(state.retry_count);
                         chk_timeout_ms = std::max(MIN_TIMEOUT_MS, std::min(chk_timeout_ms, MAX_TIMEOUT_MS));
                         if (real_us == 0) {
-                            deadline_heap.push({now + std::chrono::milliseconds(5), port});
-                            continue;
+                            const auto unsent_for    = now - state.syn_sent_time;
+                            const auto give_up_after = std::chrono::milliseconds(
+                                std::max(2000, chk_timeout_ms * 2));
+                            if (unsent_for < give_up_after) {
+                                deadline_heap.push({now + std::chrono::milliseconds(5), port});
+                                continue;
+                            }
                         }
                         auto real_tx_tp = std::chrono::steady_clock::time_point(
                             std::chrono::microseconds(static_cast<int64_t>(real_us)));
@@ -4533,7 +5990,6 @@ RecPross receive_response(const char *dest_ip, std::span<const int> ports, uint3
                         }
                     }
 
-                    // Phase-1 gate: only the very first retry decision for a port
                     if (state.retry_count == 0 &&
                         !global_rtt_tracker.has_measurement.load(std::memory_order_relaxed) &&
                         now < phase1_deadline) {
@@ -4543,6 +5999,11 @@ RecPross receive_response(const char *dest_ip, std::span<const int> ports, uint3
                         }
                         gate_pending_ports.push_back(port);
                         continue;
+                    }
+                    if (rate_config.enabled && rate_config.dynamic_mode &&
+                        now >= rs.rate_window_start +
+                               std::chrono::microseconds(rate_config.window_us)) {
+                        rate_reset_window();
                     }
                     if (rate_config.enabled &&
                         rs.rate_window_sent >= rs.rate_window_target) {
@@ -4554,14 +6015,12 @@ RecPross receive_response(const char *dest_ip, std::span<const int> ports, uint3
                         }
                         rate_reset_window();
                     }
-                    // (bandwidth is now reserved below, where dispatch_time is final, so the
-                    //  reservation and the real send happen at the same instant)
 
                     state.retry_count++;
                     state.start_time    = now;
                     state.syn_sent_time = now;
                     state.sent_tsval    = generate_tcp_tsval() + state.tsval_offset;
-                    state.retries_cap = live_retry_cap();
+                    state.retries_cap = port_retry_cap(port);
                     if (state.retry_count < 6 && sport_range_cfg.stage_is_range[state.retry_count]) {
                         state.src_port = pick_unique_ephemeral_port(rng,
                             sport_range_cfg.stage_min[state.retry_count],
@@ -4574,7 +6033,10 @@ RecPross receive_response(const char *dest_ip, std::span<const int> ports, uint3
                     }
                     state.record_src_port(state.src_port, state.retry_count);
                     size_t pir;
-                    if (state.retry_count == 1) {
+                    const bool udp_not_loss = udp_scan &&
+                        (udp_expected_silent(port) ||
+                         retry_budget.udp_icmp_throttled.load(std::memory_order_relaxed));
+                    if (state.retry_count == 1 && !udp_not_loss) {
                         pir = ports_in_retry.fetch_add(1, std::memory_order_relaxed) + 1;
                         retry_budget.ports_in_retry.fetch_add(1, std::memory_order_relaxed);
                         state.counted_in_retry = true;
@@ -4584,17 +6046,19 @@ RecPross receive_response(const char *dest_ip, std::span<const int> ports, uint3
 		    uint64_t timeout_us = static_cast<uint64_t>(
 		        global_rtt_tracker.get_timeout_for_retry(state.retry_count)) * 1000ULL;
 		    size_t global_active = retry_budget.active_ports.load(std::memory_order_relaxed);
-		    double filtered_ratio = static_cast<double>(retry_budget.ports_in_retry.load(std::memory_order_relaxed)) /
+                    double filtered_ratio = static_cast<double>(retry_budget.ports_in_retry.load(std::memory_order_relaxed)) /
 		        static_cast<double>(global_active > 0 ? global_active : 1);
-		        
+
 		    filtered_ratio = std::min(filtered_ratio, 1.0);
+		    if (retry_budget.rescued_replies.load(std::memory_order_relaxed) == 0)
+		        filtered_ratio = 0.0;
 		    retry_budget.update_congestion(filtered_ratio);
 
 		    const uint64_t MIN_DELAY_US = g_cong_tune.retry_delay_min_us;
 		    const uint64_t MAX_DELAY_US = g_cong_tune.retry_delay_max_us;
 		    uint64_t rtt_floor_us = timeout_us / std::max<uint32_t>(1, g_cong_tune.rtt_floor_div);
 		    uint64_t min_delay_us = std::max(MIN_DELAY_US, rtt_floor_us);
-		    min_delay_us = std::min(min_delay_us, MAX_DELAY_US);   // floor can never exceed the ceiling
+		    min_delay_us = std::min(min_delay_us, MAX_DELAY_US);   
 
 		    double   ratio_curved = cong_curve(filtered_ratio);
 		    uint64_t delay_us = min_delay_us +
@@ -4602,9 +6066,6 @@ RecPross receive_response(const char *dest_ip, std::span<const int> ports, uint3
                         const uint64_t max_delay_us = MAX_DELAY_US;
 		    
                     state.retry_send_deferred = true;
-
-                    // Relax the watermark floor once load has dropped — otherwise a past
-                    // burst's spacing keeps holding new retries hostage after it's over.
                     if (pir <= 20) {
                         next_retry_dispatch_time = std::min(
                             next_retry_dispatch_time, now + std::chrono::milliseconds(20));
@@ -4614,16 +6075,27 @@ RecPross receive_response(const char *dest_ip, std::span<const int> ports, uint3
                     auto staggered_time      = std::max(next_retry_dispatch_time, desired_time);
                     auto watermark_cap       = now + std::chrono::microseconds(max_delay_us);
                     auto dispatch_time       = std::min(staggered_time, watermark_cap);
-                    next_retry_dispatch_time = dispatch_time;          // congestion stagger only
+                    next_retry_dispatch_time = dispatch_time;
                     auto send_time           = dispatch_time;
-                    if (bandwidth_config.enabled)                      // the byte budget is a hard limit: it wins over watermark_cap
-                        send_time = std::max(send_time, bws.reserve(bw_est, dispatch_time));
+                    if (bandwidth_config.enabled)
+                        send_time = std::max(send_time, bws.reserve(bw_est_for(port), dispatch_time));
                     deadline_heap.push({send_time, port});
 
                 } else {
-                    if (state.reported_state == PortState::PortReportedState::None) {
-                        result.filtered_ports.push_back(port);
-                        state.reported_state = PortState::PortReportedState::Filtered;
+                   if (state.reported_state == PortState::PortReportedState::None) {
+                        if (udp_scan) {
+                            result.open_filtered_ports.push_back(port);
+                            state.reported_state = PortState::PortReportedState::OpenFiltered;
+                            demux_log("UDP confused", port,
+                                      retry_budget.udp_icmp_throttled.load(std::memory_order_relaxed)
+                                          ? std::string("no reply")
+                                          : std::string("no UDP reply and no ICMP port-unreachable after ") +
+                                            std::to_string(state.retry_count + 1) + " probe(s)",
+                                      state.src_port, 0, state.retry_count, 0, false);
+                        } else {
+                            result.filtered_ports.push_back(port);
+                            state.reported_state = PortState::PortReportedState::Filtered;
+                        }
                         strack_log(port, StrackFinalState::Filtered, -1, 0, -1.0, false,state);
                     }
                     state.final_state_determined = true;
@@ -4642,7 +6114,6 @@ RecPross receive_response(const char *dest_ip, std::span<const int> ports, uint3
                     std::make_move_iterator(ready_batch.begin()), ready_batch.size());
             }
         }
-        // ── end heap processing ───────────────────────────────────────────
 
     }
 
@@ -4683,7 +6154,7 @@ RecPross receive_response(const char *dest_ip, std::span<const int> ports, uint3
                                g_send->errq_v6_data_buf, sizeof(g_send->errq_v6_data_buf[0]),
                                g_send->errq_v6_iov, g_send->errq_v6_msg, g_send->errq_v6_addr,
                                tx_seq_map_mutex, id_to_pidx_v6, tx_ts_table, tx_ts_precise, port_generation, confirmed_tx_count);
-        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            std::this_thread::sleep_for(std::chrono::microseconds(200));
     }
     result.packets_sent = local_packets_sent.load(std::memory_order_relaxed);
     if (debug_send) {
@@ -4699,7 +6170,7 @@ RecPross receive_response(const char *dest_ip, std::span<const int> ports, uint3
     result.loss_aborted       = txloss.aborted.load(std::memory_order_relaxed);
     if (g_recv) {
         auto rx_delta = [](uint64_t now, uint64_t base) -> uint64_t {
-            return now > base ? now - base : 0;   // counters only ever climb
+            return now > base ? now - base : 0;
         };
         result.rx_kernel_ovfl  = rx_delta(g_recv->rx_kernel_ovfl_v4.load(std::memory_order_relaxed),    rx_ovfl_v4_base)
                                 + rx_delta(g_recv->rx_kernel_ovfl_v6.load(std::memory_order_relaxed),    rx_ovfl_v6_base)
@@ -4731,7 +6202,6 @@ RecPross receive_response(const char *dest_ip, std::span<const int> ports, uint3
 void display_packet_details(const PacketDetails& d, bool debug_enabled) {
     if (!debug_enabled) return;
 
-    // ── helpers ────────────────────────────────────────────────────────────
     auto yn = [](bool v) -> std::string {
         return v ? (color::green + "Yes" + color::reset)
                  : (color::red   + "No"  + color::reset);
@@ -4789,12 +6259,10 @@ void display_packet_details(const PacketDetails& d, bool debug_enabled) {
     oss << color::cyan << "╚══════════════════════════════════════════════════════\n"
               << color::reset;
 
-    // ── Section 1: Endpoint Info ───────────────────────────────────────────
     oss << color::cyan << "🌐 Endpoints\n" << color::reset;
     oss << "Src IP:Port  : " << color::yellow << d.src_ip << ":" << d.src_port << color::reset << "\n";
     oss << "Dst IP:Port  : " << color::yellow << d.dst_ip << ":" << d.dst_port << color::reset << "\n";
 
-    // ── Section 2: IP Header ───────────────────────────────────────────────
     oss << color::cyan << "🔵 IP Header\n" << color::reset;
     oss << "IP ID        : " << color::yellow << d.ip_id         << color::reset << "\n";
     oss << "Total Length : " << color::yellow << d.ip_total_length << " B" << color::reset << "\n";
@@ -4809,7 +6277,6 @@ void display_packet_details(const PacketDetails& d, bool debug_enabled) {
               << "  valid=" << yn(d.ip_checksum_valid) << "\n";
     oss << "Hop Distance : " << color::yellow << d.hop_distance_est << " hops" << color::reset << "\n";
 
-    // ── Section 3: TCP Header ──────────────────────────────────────────────
     oss << color::cyan << "🟢 TCP Header\n" << color::reset;
     oss << "Src Port     : " << color::yellow << d.src_port      << color::reset << "\n";
     oss << "Flags        : " << color::yellow << tcp_flags_str(d.tcp_flags)
@@ -4823,7 +6290,6 @@ void display_packet_details(const PacketDetails& d, bool debug_enabled) {
     oss << "Checksum     : " << color::yellow << hex16(d.checksum) << color::reset
               << "  valid=" << yn(d.tcp_checksum_valid) << "\n";
 
-    // ── Section 4: TCP Options ─────────────────────────────────────────────
     oss << color::cyan << "⚙️  TCP Options\n" << color::reset;
     oss << "Layout       : " << color::yellow
               << (d.tcp_option_layout.empty() ? "(none)" : d.tcp_option_layout)
@@ -4865,7 +6331,6 @@ void display_packet_details(const PacketDetails& d, bool debug_enabled) {
     }
     oss << "\n";
 
-    // ── Section 5: Payload ─────────────────────────────────────────────────
     oss << color::cyan << "📄 Payload\n" << color::reset;
     oss << "Length       : " << color::yellow << d.payload_len << " B" << color::reset << "\n";
     oss << "Has Payload  : " << yn(d.has_payload) << "\n";
@@ -4889,7 +6354,6 @@ void display_packet_details(const PacketDetails& d, bool debug_enabled) {
         oss << "\n";
     }
 
-    // ── Section 6: Timing ─────────────────────────────────────────────────
     oss << color::cyan << "⏱️  Timing\n" << color::reset;
     oss << "Capture Epoch   : " << color::yellow << d.capture_epoch_us << " µs" << color::reset << "\n";
     oss << "Kernel RX TS    : " << color::yellow << d.kernel_rx_ts_us  << " µs" << color::reset << "\n";
@@ -4901,7 +6365,6 @@ void display_packet_details(const PacketDetails& d, bool debug_enabled) {
     oss << "RTT Outlier     : " << yn(d.rtt_outlier) << "\n";
     oss << "TTL Outlier     : " << yn(d.ttl_outlier) << "\n";
 
-    // ── Section 7: Probe Context ───────────────────────────────────────────
     oss << color::cyan << "🔬 Sent Probe\n" << color::reset;
     oss << "Retry Index  : " << color::yellow << d.retry_index << color::reset << "\n";
     oss << "Flags        : " << color::yellow << tcp_flags_str(d.sent_flags)
@@ -4918,7 +6381,6 @@ void display_packet_details(const PacketDetails& d, bool debug_enabled) {
     oss << "DF           : " << yn(d.sent_df)           << "\n";
     oss << "SACK-OK      : " << yn(d.sent_sack_permitted) << "\n";
 
-    // ── Section 8: Classification ──────────────────────────────────────────
     oss << color::cyan << "🏷️  Classification\n" << color::reset;
     oss << "Flow Hash    : " << color::yellow << hex32(d.flow_hash) << color::reset << "\n";
     oss << "Probe ID     : " << color::yellow << d.probe_id         << color::reset << "\n";
@@ -4942,7 +6404,6 @@ void display_packet_details(const PacketDetails& d, bool debug_enabled) {
     }
     oss << "\n";
 
-    // ── Section 9: Raw Packet Hex Dump ─────────────────────────────────────
     oss << color::cyan << "🧮 Raw Packet (first 64 B)\n" << color::reset;
     {
         size_t show = std::min(d.raw_packet.size(), size_t(64));
@@ -5017,6 +6478,73 @@ void display_packet_details(const PacketDetails& d, bool debug_enabled) {
     std::cout << oss.str();
 }
 
+void display_udp_packet_details(const PacketDetails& d, bool debug_enabled) {
+    if (!debug_enabled) return;
+    auto hex16 = [](uint16_t v) {
+        std::ostringstream ss;
+        ss << "0x" << std::hex << std::setw(4) << std::setfill('0') << v;
+        return ss.str();
+    };
+
+    std::ostringstream oss;
+    oss << "\n" << color::cyan << "╔══════════════════════════════════════════════════════\n"
+        << "║ 📦 Packet Details for Port " << d.port << "/udp" << color::reset << "\n"
+        << color::cyan << "╚══════════════════════════════════════════════════════\n" << color::reset;
+
+    oss << color::cyan << "🌐 Endpoints\n" << color::reset;
+    oss << "Src IP:Port  : " << color::yellow << d.src_ip << ":" << d.src_port << color::reset << "\n";
+    oss << "Dst IP:Port  : " << color::yellow << d.dst_ip << ":" << d.dst_port << color::reset << "\n";
+    oss << "Verdict      : ";
+    if (d.is_icmp_reply)
+        oss << color::red << "closed" << color::reset << " (ICMP type " << int(d.icmp_type)
+            << " code " << int(d.icmp_code) << ": port unreachable)\n";
+    else
+        oss << color::green << "open" << color::reset << " (UDP datagram received)\n";
+
+    if (d.ip_header_len) {
+        oss << color::cyan << "🔵 IP Header\n" << color::reset;
+        oss << "IP ID        : " << color::yellow << d.ip_id << color::reset << "\n";
+        oss << "Total Length : " << color::yellow << d.ip_total_length << " B" << color::reset << "\n";
+        oss << "Header Len   : " << color::yellow << int(d.ip_header_len) << " B" << color::reset << "\n";
+        oss << "TTL          : " << color::yellow << int(d.ttl) << color::reset << "\n";
+        oss << "Protocol     : " << color::yellow << int(d.ip_protocol) << color::reset << "\n";
+        oss << "DF Flag      : " << (d.df_flag ? color::green + "Set" : color::red + "Not Set") << color::reset << "\n";
+        oss << "Hop Distance : " << color::yellow << d.hop_distance_est << " hops" << color::reset << "\n";
+    }
+
+    if (!d.is_icmp_reply) {
+        oss << color::cyan << "🟣 UDP Header\n" << color::reset;
+        oss << "Length       : " << color::yellow << d.udp_length << " B" << color::reset << "\n";
+        oss << "Checksum     : " << color::yellow << hex16(d.checksum) << color::reset << "\n";
+        oss << color::cyan << "📄 Payload\n" << color::reset;
+        oss << "Length       : " << color::yellow << d.payload_len << " B" << color::reset << "\n";
+        oss << "Preview      : ";
+        if (d.payload.empty()) oss << color::dim << "(empty)" << color::reset;
+        else oss << color::yellow << d.payload.substr(0, 64) << (d.payload.size() > 64 ? "..." : "") << color::reset;
+        oss << "\n";
+    }
+
+    oss << color::cyan << "⏱️  Timing\n" << color::reset;
+    oss << "Kernel RX TS : " << color::yellow << d.kernel_rx_ts_us << " µs" << color::reset << "\n";
+    oss << "RTT          : " << color::yellow << std::fixed << std::setprecision(3) << d.rtt_ms << " ms" << color::reset << "\n";
+    oss << "Retry Index  : " << color::yellow << d.retry_index << color::reset << "\n";
+
+    oss << color::cyan << "🧮 Raw Packet (first 64 B)\n" << color::reset;
+    {
+        size_t show = std::min(d.raw_packet.size(), size_t(64));
+        for (size_t i = 0; i < show; ++i) {
+            if (i % 16 == 0) oss << "│   ";
+            char hx[3]; std::snprintf(hx, sizeof(hx), "%02X", d.raw_packet[i]);
+            oss << color::dim << hx << color::reset << (((i + 1) % 16 == 0 || i + 1 == show) ? "\n" : " ");
+        }
+        if (d.raw_packet.size() > 64) oss << "│   ... (" << d.raw_packet.size() << " B total)\n";
+    }
+    oss << "\n";
+
+    std::lock_guard<std::mutex> lock(cout_mutex);
+    std::cout << oss.str();
+}
+
 void display_sent_packet_details(const SentPacketDetails& d, bool debug_enabled) {
     if (!debug_enabled) return;
 
@@ -5042,6 +6570,27 @@ void display_sent_packet_details(const SentPacketDetails& d, bool debug_enabled)
     oss << color::cyan << "║ 🚀 Sent Packet — " << d.dst_ip << ":" << d.dst_port
               << " (src " << d.src_port << ")" << color::reset << "\n";
     oss << color::cyan << "╚══════════════════════════════════════════════════════\n" << color::reset;
+    
+    if (d.is_udp) {
+        oss << color::cyan << "🟣 UDP Header\n" << color::reset;
+        oss << "Length       : " << color::yellow << d.udp_length << " B" << color::reset << "\n";
+        oss << "Checksum     : " << color::yellow << hex16(d.checksum) << color::reset
+            << "  mode=" << color::yellow << d.checksum_mode << color::reset << "\n";
+        oss << color::cyan << "📄 Payload / Sizing\n" << color::reset;
+        oss << "Payload Len  : " << color::yellow << d.payload_len << " B" << color::reset << "\n";
+        oss << "Total Pkt    : " << color::yellow << d.total_packet_len << " B" << color::reset << "\n";
+        if (d.payload_len > 0) {
+            oss << "Preview Hex  : ";
+            for (size_t i = 0; i < d.payload_preview.size(); ++i) {
+                char hx[3]; std::snprintf(hx, sizeof(hx), "%02X", d.payload_preview[i]);
+                oss << color::yellow << hx << color::reset << " ";
+            }
+            oss << "\n";
+        }
+        std::lock_guard<std::mutex> lock(cout_mutex);
+        std::cout << oss.str();
+        return;
+    }
 
     if (d.is_ipv6) {
         oss << color::cyan << "🔵 IPv6 Header\n" << color::reset;
@@ -5132,10 +6681,14 @@ void flush_sent_packet_debug() {
     }
         
     const uint32_t ack_num = ntohl(tcph->th_ack);
-    const uint32_t expected_ack = state.seq + 1;
+    const uint32_t expected_ack = state.seq + probe_ack_advance(scan_type);
+    const uint32_t probe_payload_len =
+        (use_custom_data && !custom_data.empty()) ? static_cast<uint32_t>(custom_data.size())
+                                                  : (generate_random_data ? data_length : 0u);
 
     if (!state.connection_established &&
-        (tcph->th_flags & TH_ACK) && ack_num != expected_ack) {
+         (tcph->th_flags & TH_ACK) && ack_num != expected_ack &&
+        !(probe_payload_len && ack_num == expected_ack + probe_payload_len)) {
         return false;
     }
     switch(scan_type) {
@@ -5220,6 +6773,7 @@ void flush_sent_packet_debug() {
             
                 if (state.reported_state == PortState::PortReportedState::None) {
                     result.closed_ports++;
+                    if (state_wanted(STATE_CLOSED)) result.closed_list.push_back(dest_port);
                     state.reported_state = PortState::PortReportedState::Closed;
                     if (print_individual_closed_filtered) {
                         std::string scan_name = "";
@@ -5264,6 +6818,7 @@ void flush_sent_packet_debug() {
             if (tcph->th_flags & TH_RST) {
                 if (state.reported_state == PortState::PortReportedState::None) {
                     result.closed_ports++;
+                    if (state_wanted(STATE_CLOSED)) result.closed_list.push_back(dest_port);
                     state.reported_state = PortState::PortReportedState::Closed;
                     if (print_individual_closed_filtered) {
                         std::string scan_name = "";
@@ -5298,6 +6853,7 @@ void flush_sent_packet_debug() {
             if (tcph->th_flags & TH_RST) {
                 if (state.reported_state == PortState::PortReportedState::None) {
                     result.open_ports.push_back(dest_port);
+                    if (state_wanted(STATE_UNFILTERED)) result.unfiltered_list.push_back(dest_port);
                     state.reported_state = PortState::PortReportedState::Open;
                     std::string service = service_map.count(dest_port) ? service_map.at(dest_port) : "unknown";
                     if (output_buf) {
@@ -5332,6 +6888,7 @@ void flush_sent_packet_debug() {
                         }
                     } else if (likely_closed) {
                         result.closed_ports++;
+                        if (state_wanted(STATE_CLOSED)) result.closed_list.push_back(dest_port);
                         state.reported_state = PortState::PortReportedState::Closed;
                         if (print_individual_closed_filtered) {
                             std::string service = service_map.count(dest_port) ? service_map.at(dest_port) : "unknown";
@@ -5356,7 +6913,6 @@ void flush_sent_packet_debug() {
         case ScanType::PSH:
         case ScanType::HANUMAN:
         case ScanType::KAKABHUSUNDI: {
-            // Check for SYN-ACK-ECE response (open port for KAKABHUSUNDI)
             if ((tcph->th_flags & (TH_SYN | TH_ACK)) == (TH_SYN | TH_ACK) && 
                 !state.connection_established) {
                 
@@ -5429,10 +6985,10 @@ void flush_sent_packet_debug() {
                 }
                 return true;
             }
-            // Check for RST response (closed port)
             else if (tcph->th_flags & TH_RST) {
                 if (state.reported_state == PortState::PortReportedState::None) {
                     result.closed_ports++;
+                    if (state_wanted(STATE_CLOSED)) result.closed_list.push_back(dest_port);
                     state.reported_state = PortState::PortReportedState::Closed;
                     
                     if (print_individual_closed_filtered) {
@@ -5488,6 +7044,7 @@ void flush_sent_packet_debug() {
             } else if (tcph->th_flags & TH_RST) {
                 if (state.reported_state == PortState::PortReportedState::None) {
                     result.closed_ports++;
+                    if (state_wanted(STATE_CLOSED)) result.closed_list.push_back(dest_port);
                     state.reported_state = PortState::PortReportedState::Closed;
                     if (print_individual_closed_filtered) {
                         std::string service = service_map.count(dest_port) ? service_map.at(dest_port) : "unknown";
@@ -5508,7 +7065,10 @@ void flush_sent_packet_debug() {
     if (state.connection_established && state.fin_sent && !state.fin_ack_received) {
         if (tcph->th_flags & TH_FIN) {
             state.sent_tsval = generate_tcp_tsval() + state.tsval_offset;
-            uint32_t data_len = bytes - (iph ? (iph->ip_hl * 4) : 0) - (tcph->th_off * 4);
+            const int64_t raw_dlen = static_cast<int64_t>(bytes)
+                       - (iph ? static_cast<int64_t>(iph->ip_hl) * 4 : 0)
+                       - static_cast<int64_t>(tcph->th_off) * 4;
+            const uint32_t data_len = raw_dlen > 0 ? static_cast<uint32_t>(raw_dlen) : 0u;
             if (dest6_ptr) {
                 sockaddr_in6 single_dest6 = *dest6_ptr;
                 single_dest6.sin6_port = htons(dest_port);
@@ -5556,10 +7116,13 @@ std::unique_ptr<GlobalSendCtx> init_global_send_ctx(
         return nullptr;
     }
     auto ctx = std::make_unique<GlobalSendCtx>();
+    // The TX timestamp ID counters are process-wide, so they only match one context.
+    static std::atomic<unsigned> send_ctx_count{0};
+    if (send_ctx_count.fetch_add(1) > 0) g_tx_ts_desync.store(true, std::memory_order_release);
     ctx->sock  = sock;
     ctx->sock6 = sock6;
 
-    int sndbuf = 4 * 1024 * 1024;  // 4MB
+    int sndbuf = 4 * 1024 * 1024;
     if (setsockopt(sock, SOL_SOCKET, SO_SNDBUFFORCE,
                    &sndbuf, sizeof(sndbuf)) < 0)
         setsockopt(sock, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf));
@@ -5576,7 +7139,6 @@ std::unique_ptr<GlobalSendCtx> init_global_send_ctx(
                       << " — raise net.core.wmem_max for full performance\n";
     }
 
-    // ---- kernel-side software TX timestamping ----
     {
         int ts_flags = SOF_TIMESTAMPING_TX_SOFTWARE
                      | SOF_TIMESTAMPING_SOFTWARE
@@ -5593,18 +7155,20 @@ std::unique_ptr<GlobalSendCtx> init_global_send_ctx(
         struct io_uring_params errq_params{};
         errq_params.flags = IORING_SETUP_COOP_TASKRUN;
 
-        if (io_uring_queue_init_params(8, &ctx->errq_ring_v4, &errq_params) == 0)
+        const int errq4_ret = io_uring_queue_init_params(8, &ctx->errq_ring_v4, &errq_params);
+        if (errq4_ret == 0)
             ctx->errq_ring_v4_valid = true;
         else
-            std::cerr << "[GlobalSend] errq_ring_v4 init failed: " << strerror(errno) << "\n";
+            std::cerr << "[GlobalSend] errq_ring_v4 init failed: " << strerror(-errq4_ret) << "\n";
 
         if (sock6 >= 0) {
             struct io_uring_params errq_params6{};
             errq_params6.flags = IORING_SETUP_COOP_TASKRUN;
-            if (io_uring_queue_init_params(8, &ctx->errq_ring_v6, &errq_params6) == 0)
+            const int errq6_ret = io_uring_queue_init_params(8, &ctx->errq_ring_v6, &errq_params6);
+            if (errq6_ret == 0)
                 ctx->errq_ring_v6_valid = true;
             else
-                std::cerr << "[GlobalSend] errq_ring_v6 init failed: " << strerror(errno) << "\n";
+                std::cerr << "[GlobalSend] errq_ring_v6 init failed: " << strerror(-errq6_ret) << "\n";
         }
     }
 
@@ -5667,14 +7231,17 @@ std::unique_ptr<GlobalSendCtx> init_global_send_ctx(
         } else {
             reg_ret = io_uring_register_files(&ctx->ring, &sock, 1);
         }
-        if (reg_ret == 0) {
-            g_send_fixed_file_active.store(true, std::memory_order_release);
-        } else {
+        // Fixed files are used only if every send context registered them.
+        static std::mutex reg_mtx;
+        static bool any_reg_failed = false;
+        std::lock_guard<std::mutex> reg_lock(reg_mtx);
+        if (reg_ret != 0) {
+            any_reg_failed = true;
             std::cerr << "[GlobalSend] io_uring_register_files failed ("
                       << strerror(-reg_ret)
                       << ") — falling back to raw-fd sendmsg\n";
-            g_send_fixed_file_active.store(false, std::memory_order_release);
         }
+        g_send_fixed_file_active.store(!any_reg_failed, std::memory_order_release);
     }
 
     return ctx;
@@ -5684,16 +7251,19 @@ std::unique_ptr<GlobalRecvCtx> init_global_recv_ctx(
     const std::vector<std::string>& target_ips,
     size_t                          rcv_uring_depth,
     int                             user_rcvbuf_size,
-    bool                            enable_sqpoll)
+    bool                            enable_sqpoll,
+    uint16_t                        udp6_dport_lo,
+    uint16_t                        udp6_dport_hi)
 {
     auto ctx = std::make_unique<GlobalRecvCtx>();
     bool has_v6_targets = false;
     for (const auto& t : target_ips) {
         if (get_ip_version(t.c_str()) == 6) { has_v6_targets = true; break; }
     }
+    const bool udp_mode = g_udp_mode.load(std::memory_order_relaxed);
+    const int  l4_proto = udp_mode ? IPPROTO_UDP : IPPROTO_TCP;
 
-    // ── TCP recv socket ────────────────────────────────────────────────────
-    ctx->tcp_sock = socket(AF_INET, SOCK_RAW, IPPROTO_TCP);
+    ctx->tcp_sock = socket(AF_INET, SOCK_RAW, l4_proto);
     if (ctx->tcp_sock >= 0 && !bind_socket_to_iface(ctx->tcp_sock)) {
         std::cerr << "[GlobalRecv] --interface " << g_bind_iface
                   << ": SO_BINDTODEVICE failed (TCP): " << strerror(errno) << "\n";
@@ -5726,30 +7296,24 @@ std::unique_ptr<GlobalRecvCtx> init_global_recv_ctx(
     int rxq_ovfl = 1;
     setsockopt(ctx->tcp_sock, SOL_SOCKET, SO_RXQ_OVFL, &rxq_ovfl, sizeof(rxq_ovfl));
 
-    {
+    if (!udp_mode) {
         struct sock_filter tcp_filter[] = {
-	    // Step 1: read IHL from byte 0, convert to byte count → store in X
-	    { BPF_LD  | BPF_B   | BPF_ABS,  0, 0, 0     },  // A  = pkt[0]
-	    { BPF_ALU | BPF_AND | BPF_K,    0, 0, 0x0f  },  // A &= 0x0f   (IHL in words)
-	    { BPF_ALU | BPF_LSH | BPF_K,    0, 0, 2     },  // A <<= 2     (IHL in bytes)
-	    { BPF_MISC| BPF_TAX,             0, 0, 0     },  // X  = A      (X = IP hdr len)
+	    { BPF_LD  | BPF_B   | BPF_ABS,  0, 0, 0     },
+	    { BPF_ALU | BPF_AND | BPF_K,    0, 0, 0x0f  },
+	    { BPF_ALU | BPF_LSH | BPF_K,    0, 0, 2     },
+	    { BPF_MISC| BPF_TAX,             0, 0, 0     },
 
-	    // Step 2: load TCP flags byte at [ip_hdr_len + 13], save a copy in X
-	    { BPF_LD  | BPF_B   | BPF_IND,  0, 0, 13    },  // A = pkt[X+13] (TCP flags)
-	    { BPF_MISC| BPF_TAX,             0, 0, 0     },  // X = flags (saved copy)
+	    { BPF_LD  | BPF_B   | BPF_IND,  0, 0, 13    },
+	    { BPF_MISC| BPF_TAX,             0, 0, 0     },
 
-	    // Step 3: exact match SYN+ACK (both bits set, nothing else required)
-	    { BPF_ALU | BPF_AND | BPF_K,    0, 0, 0x12  },  // A = flags & 0x12
-	    { BPF_JMP | BPF_JEQ | BPF_K,    2, 0, 0x12  },  // == 0x12 exactly → jump to PASS
+	    { BPF_ALU | BPF_AND | BPF_K,    0, 0, 0x12  },
+	    { BPF_JMP | BPF_JEQ | BPF_K,    2, 0, 0x12  },
 
-	    // Step 4: restore original flags, accept if RST bit set
-	    { BPF_MISC| BPF_TXA,             0, 0, 0     },  // A = flags (restored)
-	    { BPF_JMP | BPF_JSET | BPF_K,   0, 1, 0x05  },  // RST or FIN set → fall through to PASS
+	    { BPF_MISC| BPF_TXA,             0, 0, 0     },
+	    { BPF_JMP | BPF_JSET | BPF_K,   0, 1, 0x05  },
 
-	    // PASS: deliver this packet to userspace
 	    { BPF_RET | BPF_K,               0, 0, 65535 },
 
-	    // DROP: discard — kernel frees the sk_buff immediately, no wakeup
 	    { BPF_RET | BPF_K,               0, 0, 0     },
 	};
         struct sock_fprog tcp_fprog = {
@@ -5763,7 +7327,27 @@ std::unique_ptr<GlobalRecvCtx> init_global_recv_ctx(
                       << " — continuing without filter (more CPU noise)\n";
         }
     }
-    // ── end BPF ───────────────────────────────────────────────────────────────
+    if (udp_mode) {
+        std::vector<uint32_t> v4t;
+        for (const auto& t : target_ips) {
+            struct in_addr a{};
+            if (inet_pton(AF_INET, t.c_str(), &a) == 1) v4t.push_back(a.s_addr);
+        }
+        if (!v4t.empty() && v4t.size() <= 64) {
+            std::vector<struct sock_filter> f;
+            f.reserve(v4t.size() + 3);
+            f.push_back({ BPF_LD | BPF_W | BPF_ABS, 0, 0, 12 });
+            for (size_t i = 0; i < v4t.size(); ++i)
+                f.push_back({ BPF_JMP | BPF_JEQ | BPF_K,
+                              static_cast<uint8_t>(v4t.size() - i), 0, ntohl(v4t[i]) });
+            f.push_back({ BPF_RET | BPF_K, 0, 0, 0 });
+            f.push_back({ BPF_RET | BPF_K, 0, 0, 65535 });
+            struct sock_fprog fp = { static_cast<unsigned short>(f.size()), f.data() };
+            if (setsockopt(ctx->tcp_sock, SOL_SOCKET, SO_ATTACH_FILTER, &fp, sizeof(fp)) < 0)
+                std::cerr << "[GlobalRecv] UDP BPF attach failed: " << strerror(errno)
+                          << " — continuing without filter\n";
+        }
+    }
 
     int fl = fcntl(ctx->tcp_sock, F_GETFL, 0);
     if (fl < 0 || fcntl(ctx->tcp_sock, F_SETFL, fl | O_NONBLOCK) < 0) {
@@ -5771,7 +7355,7 @@ std::unique_ptr<GlobalRecvCtx> init_global_recv_ctx(
         return nullptr;
     }
     if (has_v6_targets) {
-        ctx->tcp6_sock = socket(AF_INET6, SOCK_RAW, IPPROTO_TCP);
+        ctx->tcp6_sock = socket(AF_INET6, SOCK_RAW, l4_proto);
         if (ctx->tcp6_sock >= 0 && !bind_socket_to_iface(ctx->tcp6_sock)) {
             std::cerr << "[GlobalRecv] --interface " << g_bind_iface
                       << ": SO_BINDTODEVICE failed (TCP6): " << strerror(errno) << "\n";
@@ -5789,27 +7373,49 @@ std::unique_ptr<GlobalRecvCtx> init_global_recv_ctx(
 
             setsockopt(ctx->tcp6_sock, SOL_SOCKET, SO_TIMESTAMP, &ts, sizeof(ts));
             setsockopt(ctx->tcp6_sock, SOL_SOCKET, SO_RXQ_OVFL, &rxq_ovfl, sizeof(rxq_ovfl));
+            {
+                 const int on = 1;
+                 if (setsockopt(ctx->tcp6_sock, IPPROTO_IPV6, IPV6_RECVHOPLIMIT, &on, sizeof(on)) < 0)
+                     std::cerr << "[GlobalRecv] IPV6_RECVHOPLIMIT failed: " << strerror(errno)
+                               << " — IPv6 hop limit unavailable\n";
+            }
 
             struct sock_filter tcp6_filter[] = {
-                // A = pkt[13] (TCP flags — no IP header present to skip)
                 { BPF_LD  | BPF_B   | BPF_ABS,  0, 0, 13   },
                 { BPF_MISC| BPF_TAX,             0, 0, 0    },
                 { BPF_ALU | BPF_AND | BPF_K,    0, 0, 0x12 },
-                { BPF_JMP | BPF_JEQ | BPF_K,    2, 0, 0x12 },   // SYN+ACK exact
+                { BPF_JMP | BPF_JEQ | BPF_K,    2, 0, 0x12 },
                 { BPF_MISC| BPF_TXA,             0, 0, 0    },
-                { BPF_JMP | BPF_JSET | BPF_K,   0, 1, 0x04 },   // RST set
-                { BPF_RET | BPF_K,               0, 0, 65535},  // PASS
-                { BPF_RET | BPF_K,               0, 0, 0    },  // DROP
+                { BPF_JMP | BPF_JSET | BPF_K,   0, 1, 0x05 },
+                { BPF_RET | BPF_K,               0, 0, 65535},
+                { BPF_RET | BPF_K,               0, 0, 0    },
             };
             struct sock_fprog tcp6_fprog = {
                 .len    = static_cast<unsigned short>(
                               sizeof(tcp6_filter) / sizeof(tcp6_filter[0])),
                 .filter = tcp6_filter,
             };
-            if (setsockopt(ctx->tcp6_sock, SOL_SOCKET, SO_ATTACH_FILTER,
+            if (!udp_mode && setsockopt(ctx->tcp6_sock, SOL_SOCKET, SO_ATTACH_FILTER,
                            &tcp6_fprog, sizeof(tcp6_fprog)) < 0) {
                 std::cerr << "[GlobalRecv] TCP6 BPF attach failed: " << strerror(errno)
                           << " — continuing without filter (more CPU noise)\n";
+            }
+            if (udp_mode && udp6_dport_hi != 0) {
+                struct sock_filter udp6_filter[] = {
+                    { BPF_LD  | BPF_H   | BPF_ABS, 0, 0, 2 },
+                    { BPF_JMP | BPF_JGE | BPF_K,   0, 2, udp6_dport_lo },  
+                    { BPF_JMP | BPF_JGT | BPF_K,   1, 0, udp6_dport_hi },  
+                    { BPF_RET | BPF_K,             0, 0, 65535 },          
+                    { BPF_RET | BPF_K,             0, 0, 0 },             
+                };
+                struct sock_fprog udp6_fprog = {
+                    .len    = static_cast<unsigned short>(sizeof(udp6_filter) / sizeof(udp6_filter[0])),
+                    .filter = udp6_filter,
+                };
+                if (setsockopt(ctx->tcp6_sock, SOL_SOCKET, SO_ATTACH_FILTER,
+                               &udp6_fprog, sizeof(udp6_fprog)) < 0)
+                    std::cerr << "[GlobalRecv] UDP6 BPF attach failed: " << strerror(errno)
+                              << " — continuing without filter\n";
             }
 
             int fl6 = fcntl(ctx->tcp6_sock, F_GETFL, 0);
@@ -5837,25 +7443,18 @@ std::unique_ptr<GlobalRecvCtx> init_global_recv_ctx(
             setsockopt(ctx->icmp_sock, SOL_SOCKET, SO_RCVBUF,
                        &icmp_rcvbuf, sizeof(icmp_rcvbuf));
         setsockopt(ctx->icmp_sock, SOL_SOCKET, SO_RXQ_OVFL, &rxq_ovfl, sizeof(rxq_ovfl));
+        setsockopt(ctx->icmp_sock, SOL_SOCKET, SO_TIMESTAMP, &ts, sizeof(ts));
         struct sock_filter icmp_filter[] = {
-            // A = pkt[0]; A &= 0x0f; A <<= 2; X = A  (IP hdr length in bytes)
             { BPF_LD  | BPF_B   | BPF_ABS,  0, 0, 0    },
             { BPF_ALU | BPF_AND | BPF_K,    0, 0, 0x0f },
             { BPF_ALU | BPF_LSH | BPF_K,    0, 0, 2    },
             { BPF_MISC| BPF_TAX,             0, 0, 0    },
-            // A = pkt[X]  (ICMP type byte)
             { BPF_LD  | BPF_B   | BPF_IND,  0, 0, 0    },
-            // Accept type 3 (most common — Dest Unreachable)
             { BPF_JMP | BPF_JEQ | BPF_K,    3, 0, 3    },
-            // Accept type 11 (Time Exceeded)
             { BPF_JMP | BPF_JEQ | BPF_K,    2, 0, 11   },
-            // Accept type 1 (No Route to Dest)
-            { BPF_JMP | BPF_JEQ | BPF_K,    1, 0, 1    },
-            // Accept type 40 (Bad SPI)
+            { BPF_JMP | BPF_JEQ | BPF_K,    1, 0, 12   },
             { BPF_JMP | BPF_JEQ | BPF_K,    0, 1, 40   },
-            // PASS
             { BPF_RET | BPF_K,               0, 0, 65535},
-            // DROP
             { BPF_RET | BPF_K,               0, 0, 0   },
         };
         struct sock_fprog icmp_fprog = {
@@ -5868,9 +7467,7 @@ std::unique_ptr<GlobalRecvCtx> init_global_recv_ctx(
             std::cerr << "[GlobalRecv] ICMP BPF attach failed: "
                       << strerror(errno) << " — continuing without filter\n";
         }
-        // ── end BPF ──────────────────────────────────────────────────────
 
-        // Init ICMP slot metadata (iov + msghdr each pointing at icmp_bufs[s])
         for (size_t s = 0; s < GlobalRecvCtx::N_ICMP_SLOTS; ++s) {
             ctx->icmp_src_lens[s]         = sizeof(ctx->icmp_src_addrs[s]);
             ctx->icmp_iovs[s].iov_base    = ctx->icmp_bufs[s].data();
@@ -5886,7 +7483,6 @@ std::unique_ptr<GlobalRecvCtx> init_global_recv_ctx(
     } else {
         std::cerr << "[GlobalRecv] ICMP socket failed: " << strerror(errno)
                   << " — ICMP errors will not be detected\n";
-        // Non-fatal: TCP scanning still works without ICMP.
     }
     if (has_v6_targets) {
         ctx->icmpv6_sock = socket(AF_INET6, SOCK_RAW, IPPROTO_ICMPV6);
@@ -5905,15 +7501,15 @@ std::unique_ptr<GlobalRecvCtx> init_global_recv_ctx(
                 setsockopt(ctx->icmpv6_sock, SOL_SOCKET, SO_RCVBUF,
                            &icmp6_rcvbuf, sizeof(icmp6_rcvbuf));
             setsockopt(ctx->icmpv6_sock, SOL_SOCKET, SO_RXQ_OVFL, &rxq_ovfl, sizeof(rxq_ovfl));
-
+            setsockopt(ctx->icmpv6_sock, SOL_SOCKET, SO_TIMESTAMP, &ts, sizeof(ts));
             struct sock_filter icmp6_filter[] = {
-                // A = pkt[0] (ICMPv6 type — no IP header present to skip)
                 { BPF_LD  | BPF_B   | BPF_ABS,  0, 0, 0  },
-                { BPF_JMP | BPF_JEQ | BPF_K,    2, 0, 1  },   // type 1: Dest Unreachable
-                { BPF_JMP | BPF_JEQ | BPF_K,    1, 0, 2  },   // type 2: Packet Too Big
-                { BPF_JMP | BPF_JEQ | BPF_K,    0, 1, 3  },   // type 3: Time Exceeded
-                { BPF_RET | BPF_K,               0, 0, 65535},  // PASS
-                { BPF_RET | BPF_K,               0, 0, 0    },  // DROP
+                { BPF_JMP | BPF_JEQ | BPF_K,    3, 0, 1  },
+                { BPF_JMP | BPF_JEQ | BPF_K,    2, 0, 2  },
+                { BPF_JMP | BPF_JEQ | BPF_K,    1, 0, 3  },
+                { BPF_JMP | BPF_JEQ | BPF_K,    0, 1, 4  },
+                { BPF_RET | BPF_K,               0, 0, 65535},
+                { BPF_RET | BPF_K,               0, 0, 0    },
             };
             struct sock_fprog icmp6_fprog = {
                 .len    = static_cast<unsigned short>(
@@ -5943,7 +7539,6 @@ std::unique_ptr<GlobalRecvCtx> init_global_recv_ctx(
                       << " — ICMPv6 errors will not be detected\n";
         }
     }
-    // ── end ICMPv6 socket setup ─────────────────────────────────────────────
 
     size_t depth = rcv_uring_depth > 0
         ? rcv_uring_depth
@@ -5951,12 +7546,14 @@ std::unique_ptr<GlobalRecvCtx> init_global_recv_ctx(
 
     const size_t WAKE_REARM_HEADROOM =
         std::clamp<size_t>(target_ips.size() * 2, 16, 256);
-    const size_t ring_depth = depth + WAKE_REARM_HEADROOM;
+    const size_t ring_depth = (has_v6_targets ? 2 * depth : depth) + WAKE_REARM_HEADROOM;
     if (enable_sqpoll) {
         struct io_uring_params sqpoll_params{};
         sqpoll_params.flags          = IORING_SETUP_SQPOLL;
-        sqpoll_params.sq_thread_idle = 50;   // ms before the poller parks
+        sqpoll_params.sq_thread_idle = 50;
 
+        sqpoll_params.flags         |= IORING_SETUP_CQSIZE | IORING_SETUP_CLAMP;
+        sqpoll_params.cq_entries     = static_cast<unsigned>(ring_depth * 4);
         int sqpoll_ret = io_uring_queue_init_params(ring_depth, &ctx->ring, &sqpoll_params);
         if (sqpoll_ret == 0) {
             ctx->sqpoll_active = true;
@@ -5965,16 +7562,20 @@ std::unique_ptr<GlobalRecvCtx> init_global_recv_ctx(
         } else {
             std::cerr << "[GlobalRecv] SQPOLL init failed (" << strerror(-sqpoll_ret)
                       << ") — falling back to non-SQPOLL ring\n";
-            int plain_ret = io_uring_queue_init(ring_depth, &ctx->ring,
-                    IORING_SETUP_COOP_TASKRUN);
+            struct io_uring_params plain_params{};
+            plain_params.flags = IORING_SETUP_COOP_TASKRUN | IORING_SETUP_CQSIZE | IORING_SETUP_CLAMP;
+            plain_params.cq_entries = static_cast<unsigned>(ring_depth * 4);
+            int plain_ret = io_uring_queue_init_params(ring_depth, &ctx->ring, &plain_params);
             if (plain_ret < 0) {
                 std::cerr << "[GlobalRecv] io_uring_queue_init failed: " << strerror(-plain_ret) << "\n";
                 return nullptr;
             }
         }
     } else {
-        int plain_ret = io_uring_queue_init(ring_depth, &ctx->ring,
-                IORING_SETUP_COOP_TASKRUN);
+            struct io_uring_params plain_params{};
+            plain_params.flags = IORING_SETUP_COOP_TASKRUN | IORING_SETUP_CQSIZE | IORING_SETUP_CLAMP;
+            plain_params.cq_entries = static_cast<unsigned>(ring_depth * 4);
+            int plain_ret = io_uring_queue_init_params(ring_depth, &ctx->ring, &plain_params);
         if (plain_ret < 0) {
             std::cerr << "[GlobalRecv] io_uring_queue_init failed: " << strerror(-plain_ret) << "\n";
             return nullptr;
@@ -6004,7 +7605,6 @@ std::unique_ptr<GlobalRecvCtx> init_global_recv_ctx(
         }
     }
 
-    // ── slot buffers ───────────────────────────────────────────────────────
     constexpr size_t SLOT_SIZE = 16384;
     const size_t     N_SLOTS   = depth - 1 < 8 ? 8 : depth - 1 - GlobalRecvCtx::N_ICMP_SLOTS;
     ctx->buf_storage = std::make_unique<uint8_t[]>(N_SLOTS * SLOT_SIZE);
@@ -6027,7 +7627,7 @@ std::unique_ptr<GlobalRecvCtx> init_global_recv_ctx(
     }
     size_t N_SLOTS6 = 0;
     if (has_v6_targets && ctx->tcp6_sock >= 0) {
-        N_SLOTS6 = N_SLOTS;   // same sizing heuristic as the v4 pool
+        N_SLOTS6 = N_SLOTS;
         ctx->buf6_storage = std::make_unique<uint8_t[]>(N_SLOTS6 * SLOT_SIZE);
         std::memset(ctx->buf6_storage.get(), 0, N_SLOTS6 * SLOT_SIZE);
         ctx->bufs6 = ctx->buf6_storage.get();
@@ -6048,7 +7648,6 @@ std::unique_ptr<GlobalRecvCtx> init_global_recv_ctx(
         }
     }
 
-    // ── IP → index map AND per-target SPSC queues ─────────────────────────
     for (size_t i = 0; i < target_ips.size(); ++i) {
         struct in_addr a{};
         if (inet_pton(AF_INET, target_ips[i].c_str(), &a) == 1) {
@@ -6133,7 +7732,6 @@ std::unique_ptr<GlobalRecvCtx> init_global_recv_ctx(
             ctx->icmpv6_armed[s] = 1;
         }
     }
-    // ── end ICMPv6 SQE arming ───────────────────────────────────────────────
 
     ctx->reader_started = true;
     ctx->reader_thread  = std::thread(recv_reader_thread_func, ctx.get());
@@ -6156,6 +7754,10 @@ void recv_reader_thread_func(GlobalRecvCtx* ctx) {
     struct io_uring&        ring      = ctx->ring;
     std::vector<SlotMeta>&  slots     = ctx->slots;
     uint8_t*                recv_bufs = ctx->bufs;
+    const bool    rd_udp   = g_udp_mode.load(std::memory_order_relaxed);
+    const uint8_t rd_proto = rd_udp ? IPPROTO_UDP : IPPROTO_TCP;
+    const int     rd_min   = rd_udp ? static_cast<int>(sizeof(struct udphdr))
+                                    : static_cast<int>(sizeof(struct tcphdr));
 
     std::vector<size_t> pending_rearm;
     std::unordered_set<size_t> pending_rearm_set; 
@@ -6182,7 +7784,7 @@ void recv_reader_thread_func(GlobalRecvCtx* ctx) {
             struct io_uring_sqe* rsqe = io_uring_get_sqe(&ring);
 	    if (!rsqe) {
 	        static uint64_t rearm_stall_count = 0;
-	        if (++rearm_stall_count % 100 == 1) {   // throttle — this can fire a lot under load
+	        if (++rearm_stall_count % 100 == 1) {
 		    std::lock_guard<std::mutex> lock(cout_mutex);
 		    std::cerr << "[DBG-RX7] recv ring SQ full — slot " << slot_idx
 		              << " rearm deferred (stall #" << rearm_stall_count << ")\n";
@@ -6191,7 +7793,6 @@ void recv_reader_thread_func(GlobalRecvCtx* ctx) {
 	    }
 
             if (slot_idx < slots.size()) {
-                // TCP slot
                 SlotMeta& sm = slots[slot_idx];
                 sm.src_len            = sizeof(sm.src_addr);
                 sm.msg.msg_namelen    = sizeof(sm.src_addr);
@@ -6208,11 +7809,8 @@ void recv_reader_thread_func(GlobalRecvCtx* ctx) {
                 io_uring_sqe_set_data64(rsqe, static_cast<uint64_t>(slot_idx));
                 ctx->slot_armed[slot_idx] = 1;
             } else if (slot_idx < tcp6_base) {
-                // ICMP slot
                 size_t icmp_slot = slot_idx - icmp_base;
-                // SECURITY: bounds-check the decoded index before any array access.
                 if (icmp_slot >= GlobalRecvCtx::N_ICMP_SLOTS) {
-                    // Corrupt sentinel — discard silently.
                     pending_rearm_set.erase(pending_rearm[pi]);
                     pending_rearm[pi] = pending_rearm.back();
                     pending_rearm.pop_back();
@@ -6221,7 +7819,8 @@ void recv_reader_thread_func(GlobalRecvCtx* ctx) {
                 ctx->icmp_src_lens[icmp_slot]         = sizeof(ctx->icmp_src_addrs[icmp_slot]);
                 ctx->icmp_msgs[icmp_slot].msg_namelen = sizeof(ctx->icmp_src_addrs[icmp_slot]);
                 ctx->icmp_iovs[icmp_slot].iov_len     = ctx->icmp_bufs[icmp_slot].size();
-                ctx->icmp_msgs[icmp_slot].msg_iovlen  = 1;
+                ctx->icmp_msgs[icmp_slot].msg_control    = ctx->icmp_cmsg_bufs[icmp_slot].data();
+                ctx->icmp_msgs[icmp_slot].msg_controllen = ctx->icmp_cmsg_bufs[icmp_slot].size();
                 if (ctx->fixed_files_active && ctx->icmp_fixed_idx >= 0) {
                     io_uring_prep_recvmsg(rsqe, ctx->icmp_fixed_idx,
                                           &ctx->icmp_msgs[icmp_slot], 0);
@@ -6235,7 +7834,6 @@ void recv_reader_thread_func(GlobalRecvCtx* ctx) {
                     static_cast<uint64_t>(icmp_slot));
                 ctx->icmp_armed[icmp_slot] = 1;
             } else if (slot_idx < icmpv6_base) {
-                // TCP6 slot
                 size_t slot6_idx = slot_idx - tcp6_base;
                 if (slot6_idx >= ctx->slots6.size()) {
                     pending_rearm_set.erase(pending_rearm[pi]);
@@ -6270,7 +7868,8 @@ void recv_reader_thread_func(GlobalRecvCtx* ctx) {
                 ctx->icmpv6_src_lens[icmpv6_slot]         = sizeof(ctx->icmpv6_src_addrs[icmpv6_slot]);
                 ctx->icmpv6_msgs[icmpv6_slot].msg_namelen = sizeof(ctx->icmpv6_src_addrs[icmpv6_slot]);
                 ctx->icmpv6_iovs[icmpv6_slot].iov_len     = ctx->icmpv6_bufs[icmpv6_slot].size();
-                ctx->icmpv6_msgs[icmpv6_slot].msg_iovlen  = 1;
+                ctx->icmpv6_msgs[icmpv6_slot].msg_control    = ctx->icmpv6_cmsg_bufs[icmpv6_slot].data();
+                ctx->icmpv6_msgs[icmpv6_slot].msg_controllen = ctx->icmpv6_cmsg_bufs[icmpv6_slot].size();
                 if (ctx->fixed_files_active && ctx->icmpv6_fixed_idx >= 0) {
                     io_uring_prep_recvmsg(rsqe, ctx->icmpv6_fixed_idx,
                                           &ctx->icmpv6_msgs[icmpv6_slot], 0);
@@ -6292,12 +7891,17 @@ void recv_reader_thread_func(GlobalRecvCtx* ctx) {
                                                 .tv_nsec = 50 * 1000 * 1000 };
         const unsigned MIN_BATCH_SETTLE_US = g_cong_tune.batch_settle_us; 
         struct io_uring_cqe* cqe;
-        int ret = io_uring_submit_and_wait_min_timeout(
-                      &ring, &cqe, 8, &timeout_ts, MIN_BATCH_SETTLE_US, nullptr);
+        int ret = (ring.features & IORING_FEAT_MIN_TIMEOUT)
+            ? io_uring_submit_and_wait_min_timeout(&ring, &cqe, 8, &timeout_ts, MIN_BATCH_SETTLE_US, nullptr)
+            : io_uring_submit_and_wait_timeout(&ring, &cqe, 1, &timeout_ts, nullptr);
         if (ret == -ETIME || ret == -EINTR) continue;
         if (ret < 0) {
-            std::lock_guard<std::mutex> lock(cout_mutex);
-            std::cerr << "[recv_reader] io_uring error: " << strerror(-ret) << "\n";
+            static thread_local unsigned err_cnt = 0;
+            if ((err_cnt++ % 200) == 0) {          
+                std::lock_guard<std::mutex> lock(cout_mutex);
+                std::cerr << "[recv_reader] io_uring error: " << strerror(-ret) << "\n";
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
             continue;
         }
         if (__builtin_expect(!cqe, 0)) continue;
@@ -6333,11 +7937,16 @@ void recv_reader_thread_func(GlobalRecvCtx* ctx) {
                     ud & ~GlobalRecvCtx::ICMP_SLOT_FLAG);
                 if (icmp_slot < GlobalRecvCtx::N_ICMP_SLOTS) {
                     ctx->icmp_armed[icmp_slot] = 0;
+                    int64_t icmp_rx_us = 0;
                     if (bytes > 0) {
                         for (struct cmsghdr* c = CMSG_FIRSTHDR(&ctx->icmp_msgs[icmp_slot]);
                              c; c = CMSG_NXTHDR(&ctx->icmp_msgs[icmp_slot], c)) {
                             if (c->cmsg_level != SOL_SOCKET) continue;
-                            if (c->cmsg_type == SO_RXQ_OVFL) {
+                            if (c->cmsg_type == SO_TIMESTAMP && c->cmsg_len >= CMSG_LEN(sizeof(struct timeval))) {
+                                struct timeval tv4{};
+                                std::memcpy(&tv4, CMSG_DATA(c), sizeof(tv4));
+                                icmp_rx_us = static_cast<int64_t>(tv4.tv_sec) * 1'000'000LL + tv4.tv_usec;
+                            } else if (c->cmsg_type == SO_RXQ_OVFL) {
                                 uint32_t ovfl_i4 = 0;
                                 std::memcpy(&ovfl_i4, CMSG_DATA(c), sizeof(ovfl_i4));
                                 if (ovfl_i4 > 0)
@@ -6379,6 +7988,7 @@ void recv_reader_thread_func(GlobalRecvCtx* ctx) {
                                 ? plen : static_cast<int>(RawPacket::MAX_LEN);
                             std::memcpy(pkt_out.data, pkt, copy_len);
                             pkt_out.len = copy_len;
+                            pkt_out.kernel_rx_us = icmp_rx_us;
                             rx_push(ctx, q, std::move(pkt_out));
                             woken_ips.insert(inner_iph->ip_dst.s_addr);
                         }
@@ -6390,6 +8000,8 @@ void recv_reader_thread_func(GlobalRecvCtx* ctx) {
                     ctx->icmp_iovs[icmp_slot].iov_len =
                         ctx->icmp_bufs[icmp_slot].size();
                     ctx->icmp_msgs[icmp_slot].msg_iovlen = 1;
+                    ctx->icmp_msgs[icmp_slot].msg_control    = ctx->icmp_cmsg_bufs[icmp_slot].data();
+                    ctx->icmp_msgs[icmp_slot].msg_controllen = ctx->icmp_cmsg_bufs[icmp_slot].size();
                     {
                         struct io_uring_sqe* rsqe = io_uring_get_sqe(&ring);
                         if (rsqe) {
@@ -6419,11 +8031,16 @@ void recv_reader_thread_func(GlobalRecvCtx* ctx) {
                     ud & ~GlobalRecvCtx::ICMPV6_SLOT_FLAG);
                 if (icmpv6_slot < GlobalRecvCtx::N_ICMPV6_SLOTS) {
                     ctx->icmpv6_armed[icmpv6_slot] = 0;
+                    int64_t icmpv6_rx_us = 0;
                     if (bytes > 0) {
                         for (struct cmsghdr* c = CMSG_FIRSTHDR(&ctx->icmpv6_msgs[icmpv6_slot]);
                              c; c = CMSG_NXTHDR(&ctx->icmpv6_msgs[icmpv6_slot], c)) {
                             if (c->cmsg_level != SOL_SOCKET) continue;
-                            if (c->cmsg_type == SO_RXQ_OVFL) {
+                            if (c->cmsg_type == SO_TIMESTAMP && c->cmsg_len >= CMSG_LEN(sizeof(struct timeval))) {
+                                struct timeval tv6{};
+                                std::memcpy(&tv6, CMSG_DATA(c), sizeof(tv6));
+                                icmpv6_rx_us = static_cast<int64_t>(tv6.tv_sec) * 1'000'000LL + tv6.tv_usec;
+                            } else if (c->cmsg_type == SO_RXQ_OVFL) {
                                 uint32_t ovfl_i6 = 0;
                                 std::memcpy(&ovfl_i6, CMSG_DATA(c), sizeof(ovfl_i6));
                                 if (ovfl_i6 > 0)
@@ -6452,6 +8069,12 @@ void recv_reader_thread_func(GlobalRecvCtx* ctx) {
                                 ? plen : static_cast<int>(RawPacket::MAX_LEN);
                             std::memcpy(pkt_out.data, pkt, copy_len);
                             pkt_out.len = copy_len;
+                            pkt_out.kernel_rx_us = icmpv6_rx_us;
+                            if (ctx->icmpv6_msgs[icmpv6_slot].msg_namelen >= sizeof(struct sockaddr_in6) &&
+                                ctx->icmpv6_src_addrs[icmpv6_slot].sin6_family == AF_INET6) {
+                                pkt_out.src_family = AF_INET6;
+                                memcpy(pkt_out.src_addr, &ctx->icmpv6_src_addrs[icmpv6_slot].sin6_addr, 16);
+                            }
                             rx_push(ctx, q, std::move(pkt_out));
                             woken_ips6.insert(key);
                         }
@@ -6464,6 +8087,8 @@ void recv_reader_thread_func(GlobalRecvCtx* ctx) {
                     ctx->icmpv6_iovs[icmpv6_slot].iov_len =
                         ctx->icmpv6_bufs[icmpv6_slot].size();
                     ctx->icmpv6_msgs[icmpv6_slot].msg_iovlen = 1;
+                    ctx->icmpv6_msgs[icmpv6_slot].msg_control    = ctx->icmpv6_cmsg_bufs[icmpv6_slot].data();
+                    ctx->icmpv6_msgs[icmpv6_slot].msg_controllen = ctx->icmpv6_cmsg_bufs[icmpv6_slot].size();
                     {
                         struct io_uring_sqe* rsqe = io_uring_get_sqe(&ring);
                         if (rsqe) {
@@ -6518,7 +8143,7 @@ void recv_reader_thread_func(GlobalRecvCtx* ctx) {
                     const char* buffer6 = reinterpret_cast<const char*>(
                         ctx->bufs6 + slot6_idx * SLOT_SIZE);
 
-                    if (tcp6_use_bytes >= static_cast<int>(sizeof(struct tcphdr))) {
+                    if (tcp6_use_bytes >= rd_min) {
                         IPv6Key key = make_ipv6_key(sm6.src_addr.sin6_addr);
                         auto* q = ctx->queue_for6(key);
                         if (q) {
@@ -6530,14 +8155,21 @@ void recv_reader_thread_func(GlobalRecvCtx* ctx) {
                             int64_t kernel_rx_us = 0;
                             for (struct cmsghdr* c = CMSG_FIRSTHDR(&sm6.msg);
                                  c; c = CMSG_NXTHDR(&sm6.msg, c)) {
+                                 if (c->cmsg_level == IPPROTO_IPV6 && c->cmsg_type == IPV6_HOPLIMIT &&
+                                     c->cmsg_len >= CMSG_LEN(sizeof(int))) {
+                                     int hl = 0;
+                                     std::memcpy(&hl, CMSG_DATA(c), sizeof(hl));
+                                     if (hl >= 0 && hl <= 255) pkt.hop_limit = static_cast<uint8_t>(hl);
+                                     continue;
+                                 }
                                 if (c->cmsg_level != SOL_SOCKET) continue;
-                                if (c->cmsg_type == SO_TIMESTAMP) {
+                                if (c->cmsg_type == SO_TIMESTAMP && c->cmsg_len >= CMSG_LEN(sizeof(struct timeval))) {
                                     struct timeval* tv =
                                         reinterpret_cast<struct timeval*>(CMSG_DATA(c));
                                     kernel_rx_us =
                                         static_cast<int64_t>(tv->tv_sec) * 1'000'000LL +
                                         static_cast<int64_t>(tv->tv_usec);
-                                } else if (c->cmsg_type == SO_RXQ_OVFL) {
+                                } else if (c->cmsg_type == SO_RXQ_OVFL && c->cmsg_len >= CMSG_LEN(sizeof(uint32_t))) {
                                     uint32_t ovfl6 = 0;
                                     std::memcpy(&ovfl6, CMSG_DATA(c), sizeof(ovfl6));
                                     if (ovfl6 > 0)
@@ -6580,11 +8212,9 @@ void recv_reader_thread_func(GlobalRecvCtx* ctx) {
                 continue;
             }
 
-            // ── TCP dispatch ───────────────────────────────────────────────
             const size_t slot_idx  = static_cast<size_t>(ud);
             const int    tcp_bytes = bytes;
 
-            // SECURITY: bounds-check user_data before any dereference.
             if (slot_idx >= slots.size()) continue;
             ctx->slot_armed[slot_idx] = 0;
             SlotMeta& sm = slots[slot_idx];
@@ -6621,9 +8251,9 @@ void recv_reader_thread_func(GlobalRecvCtx* ctx) {
 
                 if (iphdrlen >= static_cast<int>(sizeof(struct ip)) &&
                     iphdrlen <= tcp_use_bytes &&
-                    iph->ip_p == IPPROTO_TCP &&
+                    iph->ip_p == rd_proto &&
                     tcp_use_bytes >= iphdrlen +
-                        static_cast<int>(sizeof(struct tcphdr)))
+                        rd_min)
                 {
                     auto* q = ctx->queue_for(iph->ip_src.s_addr);
                     if (q) {
@@ -6647,8 +8277,6 @@ void recv_reader_thread_func(GlobalRecvCtx* ctx) {
                             } else if (c->cmsg_type == SO_RXQ_OVFL) {
                                 uint32_t ovfl = 0;
                                 std::memcpy(&ovfl, CMSG_DATA(c), sizeof(ovfl));
-                                // Cumulative since socket creation — store,
-                                // never accumulate.  receive_response() diffs it.
                                 if (ovfl > 0) {
                                     dbg_rxq_ovfl_total = ovfl;
                                     ctx->rx_kernel_ovfl_v4.store(ovfl, std::memory_order_relaxed);
@@ -6677,7 +8305,6 @@ void recv_reader_thread_func(GlobalRecvCtx* ctx) {
                           << strerror(-tcp_bytes) << "\n";
             }
 
-            // Re-arm TCP slot
             sm.src_len            = sizeof(sm.src_addr);
             sm.msg.msg_namelen    = sizeof(sm.src_addr);
             sm.msg.msg_iovlen     = 1;
@@ -6719,7 +8346,7 @@ void recv_reader_thread_func(GlobalRecvCtx* ctx) {
                 if (it == ctx->idle_ring_fds.end()) continue;
 
                 struct io_uring_sqe* wsqe = io_uring_get_sqe(&ring);
-                if (!wsqe) break;  // SQ full — remaining wakes fall back to timeout
+                if (!wsqe) break;
 
                 io_uring_prep_msg_ring(wsqe, it->second, 0,
                                         GlobalRecvCtx::WAKE_ACK_FLAG, 0);
@@ -6732,6 +8359,11 @@ void recv_reader_thread_func(GlobalRecvCtx* ctx) {
                     std::lock_guard<std::mutex> lock(cout_mutex);
                     std::cerr << "[recv_reader] MSG_RING submit: "
                               << strerror(-wret) << "\n";
+                }
+                if (ctx->sqpoll_active) {
+                    const auto wake_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
+                    while (io_uring_sq_ready(&ring) > 0 && std::chrono::steady_clock::now() < wake_deadline)
+                        std::this_thread::yield();
                 }
             }
             woken_ips.clear();
@@ -6758,44 +8390,25 @@ void recv_reader_thread_func(GlobalRecvCtx* ctx) {
                     std::cerr << "[recv_reader] MSG_RING submit (v6): "
                               << strerror(-wret) << "\n";
                 }
+                if (ctx->sqpoll_active) {
+                    const auto wake_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
+                    while (io_uring_sq_ready(&ring) > 0 && std::chrono::steady_clock::now() < wake_deadline)
+                        std::this_thread::yield();
+                }
             }
             woken_ips6.clear();
         }
         if (ring.cq.koverflow) {
-            uint64_t cur = *ring.cq.koverflow;
+            const uint64_t cur = *ring.cq.koverflow;
             if (cur != dbg_cq_overflow_last) {
                 ctx->rx_cq_overflow.store(cur, std::memory_order_relaxed);
-                dbg_cq_overflow_last = cur;
+                // A dropped CQE cannot be traced to its slot, and re-arming a slot that
+                // may still be armed would let two receives write one buffer.
                 std::lock_guard<std::mutex> lock(cout_mutex);
-                std::cerr << "[recv_reader] CQ overflow (" << cur
-                          << " lost) — re-arming idle slots\n";
-                for (size_t s = 0; s < slots.size(); ++s) {
-                    if (ctx->slot_armed[s]) continue;
-                    if (pending_rearm_set.insert(s).second)
-                        pending_rearm.push_back(s);
-                }
-                for (size_t s = 0; s < GlobalRecvCtx::N_ICMP_SLOTS; ++s) {
-                    if (ctx->icmp_armed[s]) continue;
-                    size_t sentinel = slots.size() + s;
-                    if (pending_rearm_set.insert(sentinel).second)
-                        pending_rearm.push_back(sentinel);
-                }
-                // Same ranges as the rearm-decode loop above: tcp6 starts
-                // right after the ICMP range, icmpv6 right after tcp6.
-                const size_t tcp6_ovfl_base   = slots.size() + GlobalRecvCtx::N_ICMP_SLOTS;
-                const size_t icmpv6_ovfl_base = tcp6_ovfl_base + ctx->slots6.size();
-                for (size_t s = 0; s < ctx->slots6.size(); ++s) {
-                    if (ctx->slot6_armed[s]) continue;
-                    size_t sentinel = tcp6_ovfl_base + s;
-                    if (pending_rearm_set.insert(sentinel).second)
-                        pending_rearm.push_back(sentinel);
-                }
-                for (size_t s = 0; s < GlobalRecvCtx::N_ICMPV6_SLOTS; ++s) {
-                    if (ctx->icmpv6_armed[s]) continue;
-                    size_t sentinel = icmpv6_ovfl_base + s;
-                    if (pending_rearm_set.insert(sentinel).second)
-                        pending_rearm.push_back(sentinel);
-                }
+                std::cerr << "[recv_reader] WARNING: " << (cur - dbg_cq_overflow_last)
+                          << " completion(s) dropped (CQ overflow); affected receive slots stay "
+                             "idle and results may be incomplete — increase the receive ring depth\n";
+                dbg_cq_overflow_last = cur;
             }
         }
 
@@ -6819,15 +8432,13 @@ void worker_thread(const char *ip, uint32_t local_ip, const char* source_ip, con
                    const TcpBuildOptions& opts,
                    int user_rcvbuf_size,
                    size_t send_uring_depth, size_t rcv_uring_depth,
-                   uint16_t source_port, uint16_t retry_source_port, bool debug_packet,bool debug_rtt,bool debug_wsn,bool debug_ttl,bool debug_demux,bool debug_strack,bool debug_send,bool frag_out_of_order,bool frag_overlap, uint16_t frag_overlap_bytes,bool frag_zof,
+                   uint16_t source_port, bool debug_packet,bool debug_rtt,bool debug_wsn,bool debug_ttl,bool debug_demux,bool debug_strack,bool debug_send,bool frag_out_of_order,bool frag_overlap, uint16_t frag_overlap_bytes,bool frag_zof,
                    const SportRangeConfig& sport_range_cfg,const GsportConfig& gsport_cfg,int initial_rtt_ms,int port_timeout_min_ms, int
                    port_timeout_max_ms,RateConfig rate_config,JitterConfig jitter_config,BatchDelayConfig batch_delay_config,
                    BandwidthConfig bandwidth_config,bool is_threaded,GlobalRecvCtx* g_recv,
                    GlobalSendCtx* g_send,
                    int sock6, const uint8_t* src_ip6) {
                    
-    // Local aliases: same names the body below has always used, now backed
-    // by the shared opts struct instead of ~29 individual parameters.
     const bool&        use_manual_tcp_checksum = opts.use_manual_tcp_checksum;
     const uint16_t&    manual_tcp_checksum     = opts.manual_tcp_checksum;
     const uint8_t&     window_scale            = opts.window_scale;
@@ -6862,8 +8473,10 @@ void worker_thread(const char *ip, uint32_t local_ip, const char* source_ip, con
     if (ports.empty() || terminate_flag) {
         return;
     }
+    if (effective_batch_size == 0) {
+        effective_batch_size = std::min<size_t>(ports.size(), 256);
+    }
     RateLimiterState rate_state;
-    // One limiter for the whole process: every target / worker thread draws on the same byte budget.
     BandwidthLimiterState& bandwidth_state = global_bandwidth_limiter();
     bandwidth_state.configure(bandwidth_config);
     uint32_t effective_src_ip = local_ip;
@@ -6882,7 +8495,7 @@ void worker_thread(const char *ip, uint32_t local_ip, const char* source_ip, con
         {ScanType::MAIMON, "MAIMON"}, {ScanType::CWR, "CWR"}, {ScanType::ECE, "ECE"},
         {ScanType::URG, "URG"}, {ScanType::PSH, "PSH"}, {ScanType::HANUMAN, "HANUMAN"},
         {ScanType::KAKABHUSUNDI, "KAKABHUSUNDI"}, {ScanType::GANESH, "GANESH"},
-        {ScanType::RAM, "RAM"}, {ScanType::GARUD, "GARUD"}, {ScanType::JATAYU, "JATAYU"}
+        {ScanType::RAM, "RAM"}, {ScanType::GARUD, "GARUD"}, {ScanType::JATAYU, "JATAYU"}, {ScanType::UDP, "UDP"}
     };
     std::string scan_name = [&]() -> std::string {
         auto it = scan_names.find(scan_type);
@@ -6979,7 +8592,7 @@ void worker_thread(const char *ip, uint32_t local_ip, const char* source_ip, con
         }
         global_deadline_pacer().begin_batch();  
         RecPross batch_result = receive_response(ip, batch_ports, effective_src_ip, rng, pool, 
-                                 send_sock, source_port, retry_source_port, seq_num, win_size, print_individual_closed_filtered, print_filtered_if_few,send_ring, fast_scan, scan_batch_size, scan_type,
+                                 send_sock, source_port, seq_num, win_size, print_individual_closed_filtered, print_filtered_if_few,send_ring, fast_scan, scan_batch_size, scan_type,
                                  custom_ttl,custom_dscp,custom_ip_flags, ip_id_mode, fixed_ip_id,
                                  opts, shared_rtt_tracker, shared_tsval_offset, retry_budget,
                                    debug_rtt,debug_ttl,debug_demux,debug_strack,frag_out_of_order,frag_overlap, frag_overlap_bytes,frag_zof,sport_range_cfg,gsport_cfg,initial_rtt_ms,port_timeout_min_ms,port_timeout_max_ms,rate_config,jitter_config,batch_delay_config,
@@ -6995,14 +8608,26 @@ void worker_thread(const char *ip, uint32_t local_ip, const char* source_ip, con
         result.closed_ports += batch_result.closed_ports;
         result.open_ports.insert(result.open_ports.end(), batch_result.open_ports.begin(), batch_result.open_ports.end());
         result.filtered_ports.insert(result.filtered_ports.end(), batch_result.filtered_ports.begin(), batch_result.filtered_ports.end());
+        if (!batch_result.closed_list.empty())
+            result.closed_list.insert(result.closed_list.end(), batch_result.closed_list.begin(), batch_result.closed_list.end());
+        if (!batch_result.open_filtered_ports.empty())
+            result.open_filtered_ports.insert(result.open_filtered_ports.end(),
+                batch_result.open_filtered_ports.begin(), batch_result.open_filtered_ports.end());
+        if (!batch_result.unfiltered_list.empty())
+            result.unfiltered_list.insert(result.unfiltered_list.end(), batch_result.unfiltered_list.begin(), batch_result.unfiltered_list.end());
         result.icmp_filter_reasons.insert(
             batch_result.icmp_filter_reasons.begin(),
             batch_result.icmp_filter_reasons.end());
-        // Merge non-fatal ICMP path warnings from this batch
-        result.icmp_warnings.insert(
-            result.icmp_warnings.end(),
-            batch_result.icmp_warnings.begin(),
-            batch_result.icmp_warnings.end());
+        for (const auto& w : batch_result.icmp_warnings) {
+            bool seen = false;
+            for (const auto& e : result.icmp_warnings) {
+                if (std::get<0>(e) == std::get<0>(w) && std::get<2>(e) == std::get<2>(w)) { seen = true; break; }
+            }
+            if (seen) continue;
+            if (result.icmp_warnings.size() >= kMaxIcmpWarnings) { ++result.icmp_warnings_dropped; continue; }
+            result.icmp_warnings.push_back(w);
+        }
+        result.icmp_warnings_dropped += batch_result.icmp_warnings_dropped;
         if (!batch_result.mac_address.empty() && result.mac_address.empty()) {
             result.mac_address = batch_result.mac_address;
         }
@@ -7038,12 +8663,17 @@ void worker_thread(const char *ip, uint32_t local_ip, const char* source_ip, con
         result.strack_counts += batch_result.strack_counts;
         result.strack_entries.insert(result.strack_entries.end(),
             batch_result.strack_entries.begin(), batch_result.strack_entries.end());
+        if (batch_result.aborted_fatal) {
+            result.aborted_fatal = true;
+            break;
+        }
 
         {
             size_t act = retry_budget.active_ports.load(std::memory_order_relaxed);
             size_t pir = retry_budget.ports_in_retry.load(std::memory_order_relaxed);
-            retry_budget.update_congestion(
-                static_cast<double>(pir) / static_cast<double>(act > 0 ? act : 1));
+            double sample = static_cast<double>(pir) / static_cast<double>(act > 0 ? act : 1);
+            if (retry_budget.rescued_replies.load(std::memory_order_relaxed) == 0) sample = std::min(sample, 0.45);
+            retry_budget.update_congestion(sample);
         }
 
         if (batch_delay_config.enabled && !terminate_flag) {
@@ -7054,7 +8684,7 @@ void worker_thread(const char *ip, uint32_t local_ip, const char* source_ip, con
                 if (ratio > 1.0)    ratio = 1.0;
                 double curved = cong_curve(ratio);
                 uint64_t lo   = batch_delay_config.min_us;
-                uint64_t hi   = std::max(batch_delay_config.max_us, lo);   // guard against underflow
+                uint64_t hi   = std::max(batch_delay_config.max_us, lo);
                 sleep_us = lo + static_cast<uint64_t>(curved * static_cast<double>(hi - lo));
             } else if (batch_delay_config.random_mode || batch_delay_config.range_mode) {
                 std::uniform_int_distribution<uint64_t> dist(
@@ -7066,42 +8696,60 @@ void worker_thread(const char *ip, uint32_t local_ip, const char* source_ip, con
             pending_dispatch_delay_us = sleep_us;
         }
     }
+    if (scan_type == ScanType::UDP && !result.open_filtered_ports.empty()) {
+        std::sort(result.open_filtered_ports.begin(), result.open_filtered_ports.end());
+        result.open_filtered_ports.erase(
+            std::unique(result.open_filtered_ports.begin(), result.open_filtered_ports.end()),
+            result.open_filtered_ports.end());
+        const bool throttled      = retry_budget.udp_icmp_throttled.load(std::memory_order_relaxed);
+        const bool host_sent_icmp = result.closed_ports > 0 || !result.icmp_filter_reasons.empty();
+        const bool any_reply      = host_sent_icmp || !result.open_ports.empty();
+        if (!any_reply) {
+            result.udp_all_silent = true;
+            result.udp_open_filtered_reason = "no reply of any kind";
+            result.udp_host_conclusion = std::to_string(ports.size()) +
+                " UDP is silently dropped by a firewall, or ICMP is blocked/rate-limited";
+        } else if (throttled) {
+            result.udp_open_filtered_reason =
+                "icmp-ratelimited: the target metered its port-unreachable replies (" +
+                std::to_string(retry_budget.udp_icmp_replies.load(std::memory_order_relaxed)) + " seen for " +
+                std::to_string(retry_budget.udp_probes_sent.load(std::memory_order_relaxed)) +
+                " probes), so silence is not evidence of an open port; some may be closed";
+        } else if (host_sent_icmp) {
+            result.udp_open_filtered_reason =
+                "no response";
+        } else {
+            result.udp_open_filtered_reason =
+                "no response; no ICMP unreachable seen (firewall drop or ICMP blocked)";
+        }
+    }
+    if (scan_type == ScanType::UDP && !result.open_filtered_ports.empty() &&
+        result.open_filtered_ports.size() <= 4) {
+        const auto& of_svc_map = read_services_from_file("/usr/share/shiv/iana_services.txt", true);
+        for (uint16_t ofp : result.open_filtered_ports) {
+            std::string osvc = of_svc_map.count(ofp) ? of_svc_map.at(ofp) : "unknown";
+            if (is_threaded)
+                result.output_buffer += capture_output(PrintOutputType::PORT_RESULT, "", ofp, "confused",
+                    osvc, scan_name, 0, 0, 0, 0, 0, 0, "", "", 0.0, "", false, true);
+            else
+                print_output(PrintOutputType::PORT_RESULT, "", ofp, "confused",
+                    osvc, scan_name, 0, 0, 0, 0, 0, 0, "", "", 0.0, "", false, true);
+        }
+    }
     
     if (result.filtered_ports.size() > 0 && result.filtered_ports.size() <= 4) {
-        const auto& service_map = read_services_from_file("/usr/share/nmap/nmap-services");
+        const auto& service_map = read_services_from_file("/usr/share/shiv/iana_services.txt", g_udp_mode.load(std::memory_order_relaxed));
+        const std::string fport_state = PacketTask::expects_rst_response(scan_type) ? "confused" : "filtered";
         for (uint16_t fport : result.filtered_ports) {
             std::string fsvc = service_map.count(fport) ? service_map.at(fport) : "unknown";
-            std::string icmp_note;
-            auto rit = result.icmp_filter_reasons.find(fport);
-            if (rit != result.icmp_filter_reasons.end()) {
-                switch (rit->second.reason) {
-                    case IcmpFilterReason::NetAdminProhibited:
-		        icmp_note = "Net-admin-prohibited"
-				    " (" + color::red + "ACL/router policy blocks subnet" + color::reset + ")";
-		        break;
-		    case IcmpFilterReason::HostAdminProhibited:
-		        icmp_note = "Host-admin-prohibited"
-				    " (" + color::red + "host firewall/ACL denies this IP" + color::reset + ")";
-		        break;
-		    case IcmpFilterReason::CommAdminProhibited:
-		        icmp_note = "Comm-admin-prohibited"
-				    " (" + color::red + "iptables REJECT / firewall policy" + color::reset + ")";
-		        break;
-		    default:
-		        break;
-                }
-            }
-            std::string fport_state = PacketTask::expects_rst_response(scan_type) ? "confused" : "filtered";
             if (is_threaded) {
                 result.output_buffer += capture_output(PrintOutputType::PORT_RESULT,
                     "", fport, fport_state, fsvc, scan_name,
-                    0, 0, 0, 0, 0, 0, "", "", 0.0,
-                    icmp_note, false, true);
+                    0, 0, 0, 0, 0, 0, "", "", 0.0, "", false, true);
             } else {
                 print_output(PrintOutputType::PORT_RESULT,
                     "", fport, fport_state, fsvc, scan_name,
-                    0, 0, 0, 0, 0, 0, "", "", 0.0,
-                    icmp_note, false, true);
+                    0, 0, 0, 0, 0, 0, "", "", 0.0, "", false, true);
             }
         }
     }

@@ -47,48 +47,48 @@
 #include <netinet/ether.h>
 #include <netdb.h>
 #include <ifaddrs.h>
-#undef BLOCK_SIZE 
+#undef BLOCK_SIZE
 #include <concurrentqueue.h>
-#include <blockingconcurrentqueue.h> 
+#include <blockingconcurrentqueue.h>
 
 #ifndef TH_CWR
-#define TH_CWR   0x80  
+#define TH_CWR   0x80
 #endif
-#ifndef TH_ECE  
-#define TH_ECE   0x40  
+#ifndef TH_ECE
+#define TH_ECE   0x40
 #endif
 #ifndef TH_URG
-#define TH_URG   0x20  
-#endif  
+#define TH_URG   0x20
+#endif
 #ifndef TH_PUSH
-#define TH_PUSH  0x08 
+#define TH_PUSH  0x08
 #endif
 
 extern std::atomic<bool> terminate_flag;
 extern std::atomic<int> filtered_ports_printed_count;
-extern std::atomic<bool> network_disconnect_flag; 
+extern std::atomic<bool> network_disconnect_flag;
 extern std::vector<int>          global_raw_sockets;
 extern std::vector<io_uring*>    global_uring_rings;
 extern std::vector<std::thread*> global_worker_threads;
 extern std::mutex                global_resources_mutex;
 
 struct CongestionTuneConfig {
-    uint64_t retry_delay_min_us = 3000;      // --retry-delay-min
-    uint64_t retry_delay_max_us = 700000;    // --retry-delay-max
-    uint32_t rtt_floor_div      = 4;         // --retry-delay-floor-div
-    double   curve_exp          = 2.0;       // --cong-curve
-    double   alpha_up           = 0.5;       // --cong-alpha-up
-    double   alpha_down         = 0.1;       // --cong-alpha-down
-    int      rto_mult           = 4;         // --rto-mult
-    int      rto_pad1_ms        = 40;        // --rto-pad1
-    int      rto_pad2_ms        = 100;       // --rto-pad2
-    double   buf_peak_factor    = 1.3;       // --buf-peak
-    unsigned batch_settle_us    = 500;       // --batch-settle
-    size_t   sqpoll_threshold   = 300000;    // --sqpoll-threshold
-    int      min_retries        = 2;         // --retries-min (1..5)
-    int      max_retries        = 5;         // --retries-max (1..5; 5 = size of the per-port source-port tables)
-    int      dispatch_jitter_floor_ms = 60;  // — RTO floor so internal batch/coalesce
-                                              // scheduling delay isn't mistaken for a dropped packet
+    uint64_t retry_delay_min_us = 3000;
+    uint64_t retry_delay_max_us = 700000;
+    uint32_t rtt_floor_div      = 4;
+    double   curve_exp          = 2.0;
+    double   alpha_up           = 0.5;
+    double   alpha_down         = 0.1;
+    int      rto_mult           = 4;
+    int      rto_pad1_ms        = 40;
+    int      rto_pad2_ms        = 100;
+    double   buf_peak_factor    = 1.3;
+    unsigned batch_settle_us    = 500;
+    size_t   sqpoll_threshold   = 300000;
+    int      min_retries        = 2;
+    int      max_retries        = 5;
+    int      dispatch_jitter_floor_ms = 60;
+
 };
 
 extern CongestionTuneConfig g_cong_tune;
@@ -103,6 +103,66 @@ struct RetryBudgetState {
     std::atomic<int>    dynamic_max_retries{2};
     std::atomic<size_t> ports_in_retry{0};
     std::atomic<size_t> active_ports{0};
+    std::atomic<uint32_t> first_try_replies{0};
+    std::atomic<uint32_t> rescued_replies{0};
+
+    std::atomic<uint32_t>  udp_probes_sent{0};
+    std::atomic<uint32_t>  udp_icmp_replies{0};
+    std::atomic<uint32_t>  udp_data_replies{0};
+    std::atomic<bool>      udp_icmp_throttled{false};
+    std::mutex             udp_mu;
+    int64_t                udp_icmp_first_us = 0;
+    int64_t                udp_icmp_last_us  = 0;
+    uint32_t               udp_sent_at_last_icmp = 0;
+    std::array<int64_t, 4> udp_gap_ring{};
+    uint32_t               udp_gap_n = 0;
+
+    double udp_reply_ratio() const {
+        const uint32_t sent = udp_probes_sent.load(std::memory_order_relaxed);
+        if (sent == 0) return 0.0;
+        const uint32_t got = udp_icmp_replies.load(std::memory_order_relaxed)
+                           + udp_data_replies.load(std::memory_order_relaxed);
+        return std::min(1.0, static_cast<double>(got) / static_cast<double>(sent));
+    }
+
+    void note_udp_icmp(int64_t now_us) {
+        std::lock_guard<std::mutex> lk(udp_mu);
+        const uint32_t n = udp_icmp_replies.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (udp_icmp_first_us == 0) {
+            udp_icmp_first_us = now_us;
+        } else if (now_us > udp_icmp_last_us) {
+            udp_gap_ring[udp_gap_n % udp_gap_ring.size()] = now_us - udp_icmp_last_us;
+            ++udp_gap_n;
+        }
+        if (now_us > udp_icmp_last_us) udp_icmp_last_us = now_us;
+        const uint32_t sent = udp_probes_sent.load(std::memory_order_relaxed);
+        udp_sent_at_last_icmp = sent;
+
+        if (n >= 5 && udp_gap_n >= udp_gap_ring.size()) {
+            double sum = 0.0;
+            for (int64_t g : udp_gap_ring) sum += static_cast<double>(g);
+            const double mean = sum / static_cast<double>(udp_gap_ring.size());
+            bool steady = mean >= 10000.0;
+            for (int64_t g : udp_gap_ring)
+                if (std::fabs(static_cast<double>(g) - mean) > 0.35 * mean) steady = false;
+            if (steady && sent >= 3u * n)
+                udp_icmp_throttled.store(true, std::memory_order_relaxed);
+        }
+    }
+
+    bool udp_check_starvation(int64_t now_us) {
+        if (udp_icmp_throttled.load(std::memory_order_relaxed)) return true;
+        std::lock_guard<std::mutex> lk(udp_mu);
+        const uint32_t n = udp_icmp_replies.load(std::memory_order_relaxed);
+        if (n < 4) return false;
+        const uint32_t sent = udp_probes_sent.load(std::memory_order_relaxed);
+        if (sent - udp_sent_at_last_icmp >= 100 && sent >= 20u * n &&
+            now_us - udp_icmp_last_us >= 250000) {
+            udp_icmp_throttled.store(true, std::memory_order_relaxed);
+            return true;
+        }
+        return false;
+    }
 
     RetryBudgetState() { dynamic_max_retries.store(g_cong_tune.min_retries); }
     double update_congestion(double sample) {
@@ -111,14 +171,36 @@ struct RetryBudgetState {
         double prev  = congestion_ratio.load(std::memory_order_relaxed);
         double alpha = (sample > prev) ? g_cong_tune.alpha_up : g_cong_tune.alpha_down;
         double next  = std::clamp(alpha * sample + (1.0 - alpha) * prev, 0.0, 1.0);
-        if (next < 0.01) next = 0.0;              
+        if (next < 0.01) next = 0.0;
         congestion_ratio.store(next, std::memory_order_relaxed);
-        int span = g_cong_tune.max_retries - g_cong_tune.min_retries;
-        int dyn  = g_cong_tune.min_retries +
-                   static_cast<int>(std::lround(cong_curve(next) * span));
-        dyn = std::clamp(dyn, g_cong_tune.min_retries, g_cong_tune.max_retries);
-        dynamic_max_retries.store(dyn, std::memory_order_relaxed);
         return next;
+    }
+    static int cap_for_loss(double p, int lo, int hi) {
+        if (hi < lo) hi = lo;
+        if (!std::isfinite(p) || p <= 0.0) return lo;
+        if (p >= 1.0) return hi;
+        constexpr double MISS_TARGET = 0.01;
+        double kd = std::ceil(std::log(MISS_TARGET) / std::log(p)) - 1.0;
+        if (!std::isfinite(kd)) kd = static_cast<double>(hi);
+        kd = std::clamp(kd, static_cast<double>(lo), static_cast<double>(hi));
+        return static_cast<int>(kd);
+    }
+    void note_reply(int attempt) {
+        if (attempt < 0) return;
+        if (attempt == 0) first_try_replies.fetch_add(1, std::memory_order_relaxed);
+        else              rescued_replies.fetch_add(1, std::memory_order_relaxed);
+        uint32_t ft = first_try_replies.load(std::memory_order_relaxed);
+        uint32_t rs = rescued_replies.load(std::memory_order_relaxed);
+        if (ft + rs > 512) {
+            first_try_replies.store(ft / 2, std::memory_order_relaxed);
+            rescued_replies.store(rs / 2, std::memory_order_relaxed);
+            ft /= 2; rs /= 2;
+        }
+        constexpr double PRIOR_RESCUED = 1.0, PRIOR_FIRST = 9.0;
+        const double p = (rs + PRIOR_RESCUED) /
+                         (static_cast<double>(ft) + rs + PRIOR_RESCUED + PRIOR_FIRST);
+        dynamic_max_retries.store(cap_for_loss(p, g_cong_tune.min_retries, g_cong_tune.max_retries),
+                                  std::memory_order_relaxed);
     }
 };
 void track_raw_socket(int fd);
@@ -133,8 +215,8 @@ void signal_handler(int signal);
 
 struct RateConfig {
     bool     enabled       = false;
-    uint64_t window_us     = 0;  
-    uint32_t min_packets   = 0;   
+    uint64_t window_us     = 0;
+    uint32_t min_packets   = 0;
     uint32_t max_packets   = 0;
     bool     dynamic_mode  = false;
     bool     gate_by_retry = false;
@@ -163,12 +245,12 @@ struct GsportConfig {
 inline constexpr uint16_t DEFAULT_RETRY2_SPORT = 8080;
 
 inline constexpr uint16_t RETRY_WEB_SPORTS[6] = {
-    0,     // 0 — unused
-    80,    // retry 1
-    8080,  // retry 2
-    8000,  // retry 3
-    8443,  // retry 4
-    9443   // retry 5
+    0,
+    80,
+    8080,
+    8000,
+    8443,
+    9443
 };
 
 inline uint16_t fast_uniform_port(std::mt19937& rng, uint16_t lo, uint16_t hi) {
@@ -189,27 +271,26 @@ inline uint16_t fast_uniform_port(std::mt19937& rng, uint16_t lo, uint16_t hi) {
 
 struct JitterConfig {
     bool     enabled      = false;
-    bool     random_mode  = false;  
-    uint64_t delay_us     = 0;      
+    bool     random_mode  = false;
+    uint64_t delay_us     = 0;
 };
 
 struct BatchDelayConfig {
     bool     enabled      = false;
-    bool     random_mode  = false;  
-    bool     range_mode   = false;  
-    uint64_t delay_us     = 0;      
-    uint64_t min_us       = 0;      
+    bool     random_mode  = false;
+    bool     range_mode   = false;
+    uint64_t delay_us     = 0;
+    uint64_t min_us       = 0;
     uint64_t max_us       = 0;
-    bool     dynamic_mode = false;       
+    bool     dynamic_mode = false;
 };
-
 
 double estimate_scan_duration_ms(size_t batch_probe_volume,
                                   const RateConfig&       rate_cfg,
                                   const JitterConfig&     jitter_cfg,
                                   const BatchDelayConfig& batch_delay_cfg,
                                   int initial_rtt_ms);
-                                  
+
 struct BandwidthConfig {
     bool     enabled         = false;
     uint64_t window_us       = 0;
@@ -217,17 +298,6 @@ struct BandwidthConfig {
     uint64_t total_bytes_max = 0;
 };
 
-// Thread-safe byte-budget scheduler.  ONE instance is shared by every target and
-// thread in the process (see global_bandwidth_limiter()).
-//
-//   reserve(bytes, earliest)  -> earliest instant >= `earliest` at which `bytes`
-//                                may be sent without exceeding the budget of the
-//                                window that instant falls in.  Windows end when
-//                                their TIME is up *or* their budget is spent.
-//   debit(bytes)              -> charge bytes that cannot be delayed (handshake
-//                                follow-ups) against the current window.
-//   settle(delta)             -> correct the window by (actual - estimated) bytes
-//                                once a send has completed.
 class BandwidthLimiterState {
 public:
     using Clock = std::chrono::steady_clock;
@@ -236,7 +306,6 @@ public:
     BandwidthLimiterState(const BandwidthLimiterState&)            = delete;
     BandwidthLimiterState& operator=(const BandwidthLimiterState&) = delete;
 
-    // First caller wins; the per-target calls that follow are no-ops.
     void configure(const BandwidthConfig& c) {
         std::lock_guard<std::mutex> lk(mu_);
         if (configured_) return;
@@ -249,14 +318,14 @@ public:
     Clock::time_point reserve(uint64_t bytes, Clock::time_point earliest) {
         std::lock_guard<std::mutex> lk(mu_);
         if (!active_locked()) return earliest;
-        Clock::time_point t = std::max(earliest, window_start_);   // never before the window opens
+        Clock::time_point t = std::max(earliest, window_start_);
         for (;;) {
-            if (t >= window_end_) roll_locked(t);                  // time-based expiry
-            if (used_ == 0 || used_ + bytes <= budget_) {          // used_==0: an oversized packet still goes out alone
+            if (t >= window_end_) roll_locked(t);
+            if (used_ == 0 || used_ + bytes <= budget_) {
                 used_ += bytes;
                 return t;
             }
-            t = window_end_;                                       // budget spent -> next window
+            t = window_end_;
         }
     }
 
@@ -307,29 +376,13 @@ inline BandwidthLimiterState& global_bandwidth_limiter() {
     return g;
 }
 
-// ---------------------------------------------------------------------------
-//  -T <time>  completion-time pacing  (slow-only, soft, global)
-// ---------------------------------------------------------------------------
-//  The pacer never speeds a scan up.  Every probe asks it for a send slot:
-//
-//        slot = max(default pacing time, ideal timeline slot)
-//        gap  = (F - slot) / probes_remaining          F = start + T - reserves
-//
-//  Because the gap is recomputed from the time and work that remain, a scan that
-//  falls behind (batch drains, host setup, timeouts) shrinks its gaps by itself,
-//  and a scan that is ahead stretches them.  If T is shorter than the default
-//  speed can achieve, gap collapses to 0 and the scan simply runs at default speed.
-//  -T never terminates or fails a scan.
-// ---------------------------------------------------------------------------
-inline constexpr uint64_t DEADLINE_MIN_US = 1'000'000ULL;                    // 1 s
-inline constexpr uint64_t DEADLINE_MAX_US = 7ULL * 24ULL * 3600ULL * 1'000'000ULL; // 7 days
-inline constexpr double DEADLINE_TAIL_PCT           = 2.0;    // initial tail guess, % of T (measured after batch 1)
-inline constexpr double DEADLINE_SAFETY_PCT         = 0.5;    // finish this % of T early
-inline constexpr double DEADLINE_HEADROOM_PCT       = 100.0;  // scaled knobs run this % above the exact required pace
-inline constexpr double DEADLINE_BATCHDELAY_CAP_PCT = 2.0;    // scaled batch delay never exceeds this % of T
+inline constexpr uint64_t DEADLINE_MIN_US = 1'000'000ULL;
+inline constexpr uint64_t DEADLINE_MAX_US = 7ULL * 24ULL * 3600ULL * 1'000'000ULL;
+inline constexpr double DEADLINE_TAIL_PCT           = 2.0;
+inline constexpr double DEADLINE_SAFETY_PCT         = 0.5;
+inline constexpr double DEADLINE_HEADROOM_PCT       = 100.0;
+inline constexpr double DEADLINE_BATCHDELAY_CAP_PCT = 2.0;
 
-// Accepts "<number>S|M|H" (case-insensitive, integer or decimal): 10S 10M 10H 1.5H.
-// A unit is mandatory.  Out-of-range values are rejected (err is filled in).
 inline bool parse_deadline_duration(const std::string& text, uint64_t& out_us, std::string& err) {
     if (text.empty()) { err = "missing value (expected e.g. 10S, 10M, 10H)"; return false; }
     const char unit_c = static_cast<char>(std::toupper(static_cast<unsigned char>(text.back())));
@@ -372,18 +425,18 @@ inline bool parse_deadline_duration(const std::string& text, uint64_t& out_us, s
 
 struct DeadlineConfig {
     bool     enabled         = false;
-    uint64_t duration_us     = 0;   // the -T value
-    uint64_t tail_us         = 0;   // INITIAL guess of the time after the last probe (drain + wrap-up);
-                                    // replaced by a measured value after the first batch boundary
-    std::chrono::steady_clock::time_point start{};   // scan start the -T clock runs from (default: configure() time)
-    uint64_t total_probes    = 0;   // initial probes: targets * ports
-    uint64_t total_batches   = 0;   // port batches over all targets
-    uint64_t group_pause_us  = 0;   // fixed idle pause between target groups (main.cpp sleeps 5 s)
-    uint64_t group_pauses    = 0;   // number of such pauses
-    double   pace_pct        = 100.0; // required pace as % of the default rate ceiling (set by main.cpp)
-    double   target_pps      = 0.0;   // required pace in probes/s (absolute, set by main.cpp)
-    double   ref_pps         = 0.0;   // nominal rate-window ceiling in probes/s (reference only)
-    bool     retry_aware     = false; // opt-in (--deadline-retry): reserve retry tail, drop retries that cannot finish
+    uint64_t duration_us     = 0;
+    uint64_t tail_us         = 0;
+
+    std::chrono::steady_clock::time_point start{};
+    uint64_t total_probes    = 0;
+    uint64_t total_batches   = 0;
+    uint64_t group_pause_us  = 0;
+    uint64_t group_pauses    = 0;
+    double   pace_pct        = 100.0;
+    double   target_pps      = 0.0;
+    double   ref_pps         = 0.0;
+    bool     retry_aware     = false;
 };
 
 struct DeadlineStats {
@@ -391,21 +444,21 @@ struct DeadlineStats {
     uint64_t duration_us      = 0;
     uint64_t tail_us          = 0;
     uint64_t total_probes     = 0;
-    uint64_t scheduled        = 0;   // probes that asked for a slot
-    uint64_t credited         = 0;   // probes removed (hosts skipped / down)
-    uint64_t delayed          = 0;   // slots pushed later than default pacing
-    uint64_t unpaced          = 0;   // probes beyond the estimate (never delayed)
-    uint64_t boundaries       = 0;   // batch boundaries measured
+    uint64_t scheduled        = 0;
+    uint64_t credited         = 0;
+    uint64_t delayed          = 0;
+    uint64_t unpaced          = 0;
+    uint64_t boundaries       = 0;
     double   avg_gap_us       = 0.0;
     uint64_t min_gap_us       = 0;
     uint64_t max_gap_us       = 0;
-    double   overhead_us      = 0.0; // measured stall per batch boundary (EWMA)
-    double   drain_us         = 0.0; // measured last-probe -> next-batch time (EWMA)
+    double   overhead_us      = 0.0;
+    double   drain_us         = 0.0;
     uint64_t elapsed_us       = 0;
     double   pace_pct         = 100.0;
     double   target_pps       = 0.0;
     double   ref_pps          = 0.0;
-    uint64_t retry_tail_us    = 0;   // retry-chain time currently reserved (0 unless --deadline-retry)
+    uint64_t retry_tail_us    = 0;
 };
 
 class DeadlinePacer {
@@ -434,7 +487,7 @@ public:
         finish_ns_.store(std::chrono::duration_cast<std::chrono::nanoseconds>(
                              finish_.time_since_epoch()).count(), std::memory_order_relaxed);
         retry_aware_.store(c.retry_aware && c.enabled, std::memory_order_relaxed);
-        next_slot_  = now;         
+        next_slot_  = now;
         last_slot_  = now;
         pauses_left_ = c.group_pauses;
         active_.store(c.enabled && c.duration_us > 0 && c.total_probes > 0,
@@ -495,12 +548,12 @@ public:
         ++scheduled_;
         last_slot_ = t;
 
-        if (accounted >= cfg_.total_probes) {          // estimate exhausted: stop pacing
+        if (accounted >= cfg_.total_probes) {
             ++unpaced_;
             next_slot_ = std::max(next_slot_, earliest);
             return earliest;
         }
-        const uint64_t remaining = cfg_.total_probes - accounted;   // includes this probe
+        const uint64_t remaining = cfg_.total_probes - accounted;
 
         const uint64_t eff_batches = cfg_.total_batches > credited_batches_
                                    ? cfg_.total_batches - credited_batches_ : 0;
@@ -597,16 +650,16 @@ inline DeadlinePacer& global_deadline_pacer() {
 
 struct PacketLengthConfig {
     bool     enabled    = false;
-    uint16_t target_len = 0;   // N from --packet-length <N>
+    uint16_t target_len = 0;
 };
 
 enum class IpIdMode {
-    RANDOM,       
-    SEQUENTIAL,   
-    ZERO,         
-    FIXED,        
-    IPROFILE,     
-    TIME          
+    RANDOM,
+    SEQUENTIAL,
+    ZERO,
+    FIXED,
+    IPROFILE,
+    TIME
 };
 
 enum class HopOptKind  { NONE, ALERT, JUMBO, PAD, UNKNOWN };
@@ -618,69 +671,63 @@ enum class FlowLabelMode { NONE, FIXED, RANDOM, INCREMENT };
 enum class ChainMode { NONE, RAND, REVERSE, CUSTOM, DUP, UNKNOWN, SPLIT };
 enum class StopMode  { NONE, FIRST, HOP, DEST, ROUTE, ALL };
 
-// RFC 8200 §4.2 / IANA "Destination Options and Hop-by-Hop Options" registry.
 inline constexpr uint8_t IP6OPT_PAD1_T         = 0x00;
 inline constexpr uint8_t IP6OPT_PADN_T         = 0x01;
-inline constexpr uint8_t IP6OPT_ROUTER_ALERT_T = 0x05;  // HBH only  (RFC 2711)
-inline constexpr uint8_t IP6OPT_JUMBO_T        = 0xC2;  // HBH only  (RFC 2675)
-inline constexpr uint8_t IP6OPT_TUNNEL_LIMIT_T = 0x04;  // Dest only (RFC 2473)
-inline constexpr uint8_t IP6OPT_HOME_ADDRESS_T = 0xC9;  // Dest only (RFC 6275)
-// Routing Header types (IANA "IPv6 Routing Types" registry).
-inline constexpr uint8_t IP6_ROUTE_TYPE0 = 0;   // RFC 5095 — deprecated
-inline constexpr uint8_t IP6_ROUTE_TYPE2 = 2;   // RFC 6275 — Mobile IPv6
-inline constexpr uint8_t IP6_ROUTE_SRH   = 4;   // RFC 8754 — Segment Routing
-inline constexpr uint32_t IP6_ROUTE_SEG_MAX  = 16;      // cap so header <= IP6_EXT_HDR_CAP
-inline constexpr uint32_t IP6_FLOW_LABEL_MAX = 0xFFFFF; // 20-bit field, RFC 8200 §3
-inline constexpr uint8_t  IP6_NO_NEXT_HEADER = 59;       // RFC 8200 §4.7 "No Next Header", for --stop
-inline constexpr uint32_t IP6_CHAIN_DUP_MAX  = 8;  
+inline constexpr uint8_t IP6OPT_ROUTER_ALERT_T = 0x05;
+inline constexpr uint8_t IP6OPT_JUMBO_T        = 0xC2;
+inline constexpr uint8_t IP6OPT_TUNNEL_LIMIT_T = 0x04;
+inline constexpr uint8_t IP6OPT_HOME_ADDRESS_T = 0xC9;
+
+inline constexpr uint8_t IP6_ROUTE_TYPE0 = 0;
+inline constexpr uint8_t IP6_ROUTE_TYPE2 = 2;
+inline constexpr uint8_t IP6_ROUTE_SRH   = 4;
+inline constexpr uint32_t IP6_ROUTE_SEG_MAX  = 16;
+inline constexpr uint32_t IP6_FLOW_LABEL_MAX = 0xFFFFF;
+inline constexpr uint8_t  IP6_NO_NEXT_HEADER = 59;
+inline constexpr uint32_t IP6_CHAIN_DUP_MAX  = 8;
 inline constexpr uint32_t IP6_HOP_PAD_MAX  = 256;
 inline constexpr uint32_t IP6_DEST_PAD_MAX = 256;
-inline constexpr uint32_t IP6_JUMBO_MIN    = 65536;  // RFC 2675 floor
-inline constexpr uint32_t IP6_TUNNEL_MAX   = 255;    // 1-byte field
-inline constexpr size_t   IP6_EXT_HDR_CAP  = 320;    // per-header buffer size
+inline constexpr uint32_t IP6_JUMBO_MIN    = 65536;
+inline constexpr uint32_t IP6_TUNNEL_MAX   = 255;
+inline constexpr size_t   IP6_EXT_HDR_CAP  = 320;
 
 struct Ipv6ExtHeaderOptions {
     bool        use_hop_opts      = false;
     HopOptKind  hop_kind          = HopOptKind::NONE;
-    uint32_t    hop_value         = 0;      // alert flag / jumbo length / pad length
-    uint8_t     hop_unknown_type  = 0x3E;   // raw option-type byte, --hop unknown:N
+    uint32_t    hop_value         = 0;
+    uint8_t     hop_unknown_type  = 0x3E;
 
     bool        use_dest_opts     = false;
     DestOptKind dest_kind         = DestOptKind::NONE;
-    uint32_t    dest_value        = 0;      // tunnel limit / pad length
-    uint8_t     dest_unknown_type = 0x3E;   // raw option-type byte, --dest unknown:N
-    struct in6_addr dest_home_addr = {};    // optional value, --dest home:<addr>
+    uint32_t    dest_value        = 0;
+    uint8_t     dest_unknown_type = 0x3E;
+    struct in6_addr dest_home_addr = {};
     bool        dest_home_addr_set = false;
 
-    // --route
     bool          use_route_hdr  = false;
     RouteHdrType  route_kind     = RouteHdrType::NONE;
-    uint32_t      route_segments = 0;   // Type0/SRH segment count (0 allowed)
-    uint8_t       route_raw_type = 0;   // --route <N> with N not in {0,2,srh} → INVALID, raw type byte
+    uint32_t      route_segments = 0;
+    uint8_t       route_raw_type = 0;
 
-    // --ah
     bool    use_ah  = false;
     AhMode  ah_mode = AhMode::NONE;
 
-    // --esp
     bool    use_esp  = false;
     EspMode esp_mode = EspMode::NONE;
 
-    // --flow
     bool          use_flow_label = false;
     FlowLabelMode flow_mode      = FlowLabelMode::NONE;
-    uint32_t      flow_value     = 0;   // fixed value for FIXED mode
+    uint32_t      flow_value     = 0;
 
-    // --chain
     ChainMode             chain_mode          = ChainMode::NONE;
-    std::vector<uint8_t>  chain_custom_order;        // --chain custom:AH,ESP,HBH -> IPPROTO_* values in order
-    uint8_t               chain_dup_target    = 0;   // --chain dup:<hop|dest|route|ah> -> IPPROTO_* value
-    uint32_t              chain_dup_count     = 2;   // --chain dup:route:2 -> total occurrences (default 2)
-    uint8_t               chain_unknown_value = 0;   // --chain unknown:N -> raw next-header value to inject
+    std::vector<uint8_t>  chain_custom_order;
+    uint8_t               chain_dup_target    = 0;
+    uint32_t              chain_dup_count     = 2;
+    uint8_t               chain_unknown_value = 0;
 
-    // --stop
     StopMode  stop_mode   = StopMode::NONE;
-    uint32_t  stop_dest_n = 1;   // --stop dest:2 -> Nth Destination Options occurrence (1-indexed)
+    uint32_t  stop_dest_n = 1;
+    bool      force_atomic_fragment = false;
 };
 
 inline uint32_t generate_tcp_tsval() {
@@ -705,7 +752,7 @@ struct TcpBuildOptions {
     uint8_t     window_scale            = 7;
     uint16_t    mss_value               = 1460;
     uint32_t    timestamp_val           = generate_tcp_tsval();
-    bool        use_custom_tsval        = false;   
+    bool        use_custom_tsval        = false;
     uint32_t    timestamp_ecr_custom    = 0;
     uint16_t    nops_count              = 0;
     bool        sack_permitted          = true;
@@ -741,7 +788,7 @@ struct TcpBuildOptions {
     bool        use_ip_router_alert    = false;
 
     bool        use_ip_security        = false;
-    uint8_t     ip_security_classification = 0x01;   // RFC1108: 0x01 = Unclassified
+    uint8_t     ip_security_classification = 0x01;
 
     PacketLengthConfig packet_length_config{};
     Ipv6ExtHeaderOptions ipv6_ext_opts{};
@@ -750,59 +797,101 @@ struct TcpBuildOptions {
 enum class ArpOpMode { REQUEST, REPLY, GRATUITOUS };
 
 struct EthArpOptions {
-    bool     use_custom_src_mac    = false;              // item 2
+    bool     use_custom_src_mac    = false;
     uint8_t  custom_src_mac[6]     = {0,0,0,0,0,0};
 
-    bool     use_custom_dst_mac    = false;              // item 3
+    bool     use_custom_dst_mac    = false;
     uint8_t  custom_dst_mac[6]     = {0,0,0,0,0,0};
 
-    bool     use_custom_ethertype  = false;              // item 1
+    bool     use_custom_ethertype  = false;
     uint16_t custom_ethertype      = ETH_P_ARP;
 
-    std::vector<uint16_t> vlan_ids;                      // item 4 (1 entry) / item 5 (2 entries)
+    std::vector<uint16_t> vlan_ids;
 
-    uint16_t padding_size          = 0;                  // item 7
+    uint16_t padding_size          = 0;
     bool     random_padding        = false;
 
-    ArpOpMode arp_mode              = ArpOpMode::REQUEST; // item 9 (named arp_mode, NOT arp_op — see note above)
+    ArpOpMode arp_mode              = ArpOpMode::REQUEST;
 };
 
-enum class ScanType { SYN, FIN, ACK, NULL_SCAN, XMAS, WINDOW, MAIMON, CWR, ECE, URG, PSH, HANUMAN, KAKABHUSUNDI, GANESH, RAM, GARUD, JATAYU };
+enum class ScanType { SYN, FIN, ACK, NULL_SCAN, XMAS, WINDOW, MAIMON, CWR, ECE, URG, PSH, HANUMAN, KAKABHUSUNDI, GANESH, RAM, GARUD, JATAYU, UDP };
 
-// Exact size of the IPv6 extension-header chain build_packet() emits for these
-// options.  Defined in scan.cpp, next to the header builders it reuses.
 size_t estimate_ipv6_ext_bytes(const TcpBuildOptions& opts);
 
-inline constexpr size_t PKT_BUF_CAP = 4096;   // == PacketBufferPool::buffer_size (static_assert'ed below the class)
+inline constexpr size_t PKT_BUF_CAP = 4096;
 
-// Number of L3 bytes (IP header onward) one probe puts on the wire, i.e. what the
-// io_uring sendmsg CQE reports as `res`.  It mirrors build_packet() rule for rule:
-//   * TCP options in build_packet's order, each added only if it still fits in 40 B
-//   * NULL/XMAS drop all options unless a TFO cookie is requested
-//   * payload only when custom data is set, or random data is requested WITH a length
-//   * IPv4 options (Router Alert / Security), --packet-length (IPv4 only)
-//   * IPv6: 40 B header + exact extension-header chain
-//   * --frag*/--mtu: every fragment repeats the IP header (+8 B fragment header on IPv6)
-// Ethernet framing (14 B + FCS/preamble/IFG) is NOT included - add it on top if the
-// cap is meant to be a wire-rate figure.
+size_t udp_probe_payload_size(uint16_t port);
+const std::string& udp_probe_payload_bytes(uint16_t port);
+size_t udp_probe_payload_max_size();
+
+inline constexpr bool kUdpIpIdToken = true;
+
 inline size_t estimate_packet_wire_bytes(const TcpBuildOptions& opts, ScanType scan_type,
-                                          bool is_ipv6 = false) {
+                                          bool is_ipv6 = false, uint16_t dest_port = 0) {
+    if (scan_type == ScanType::UDP) {
+        size_t pl;
+        if (opts.use_custom_data && !opts.custom_data.empty())      pl = opts.custom_data.size();
+        else if (opts.generate_random_data && opts.data_length > 0) pl = opts.data_length;
+        else pl = dest_port ? udp_probe_payload_size(dest_port) : udp_probe_payload_max_size();
+        pl = std::min<size_t>(pl, PKT_BUF_CAP - 48);
+
+        const bool frag = opts.use_fragmentation || opts.mtu_size > 0;
+
+        size_t l3;
+        size_t ext = 0;
+        if (is_ipv6) {
+            ext = estimate_ipv6_ext_bytes(opts);
+            l3 = 40 + ext;
+            if (opts.ipv6_ext_opts.chain_mode == ChainMode::UNKNOWN && ext == 0) l3 += 8;
+        } else {
+            size_t o = 0;
+            if (opts.use_ip_router_alert) o += 4;
+            if (opts.use_ip_security)     o += 11;
+            o = (o + 3) & ~size_t(3);
+            l3 = 20 + o;
+        }
+        size_t total = l3 + 8 + pl;
+        if (opts.packet_length_config.enabled) {
+            const size_t target = opts.packet_length_config.target_len;
+            if (target > total)                            total = std::min<size_t>(target, PKT_BUF_CAP);
+            else if (target < total && target >= l3 + 8)   total = target;
+        }
+        if (!frag || (is_ipv6 && ext > 0))
+            return std::min<size_t>(total, PKT_BUF_CAP);
+
+        if (is_ipv6) {
+            const size_t udp_total = total - 40;
+            size_t step = (opts.mtu_size > 0)
+                ? (opts.mtu_size >= 48 ? ((size_t(opts.mtu_size) - 48) / 8) * 8 : 65528)
+                : (size_t(opts.frag_size) / 8) * 8;
+            if (step < 8) step = 8;
+            const size_t nfrag = (udp_total + step - 1) / step;
+            return std::min<size_t>(udp_total + nfrag * (40 + 8), PKT_BUF_CAP);
+        }
+
+        size_t step = (opts.mtu_size > 0)
+            ? (opts.mtu_size >= 20 ? ((size_t(opts.mtu_size) - 20) / 8) * 8 : 65528)
+            : (size_t(opts.frag_size) / 2) * 2;
+        step = std::max<size_t>(step, opts.mtu_size > 0 ? 8 : 2);
+        const size_t body  = total - l3;
+        const size_t nfrag = (body + step - 1) / step;
+        return std::min<size_t>(total + (nfrag > 0 ? nfrag - 1 : 0) * l3, PKT_BUF_CAP);
+    }
     constexpr size_t TCP_HDR_LEN = 20;
     constexpr size_t MAX_OPTS    = 40;
     const bool null_xmas = (scan_type == ScanType::NULL_SCAN || scan_type == ScanType::XMAS);
     const bool malformed = opts.use_tfo_cookie && opts.tfo_cookie_random &&
-                           opts.tfo_cookie_length > 100000;     // intentional oversize mode
+                           opts.tfo_cookie_length > 100000;
 
-    // ---- TCP options -------------------------------------------------------
     size_t opt = 0;
     if (malformed) {
-        opt = std::min<size_t>(1024, PKT_BUF_CAP - 40);          // best effort; settle() corrects the rest
+        opt = std::min<size_t>(1024, PKT_BUF_CAP - 40);
     } else {
         auto put = [&](size_t n) { if (opt + n <= MAX_OPTS) opt += n; };
-        if (!null_xmas)            put(4);                        // MSS
-        if (opts.window_scale > 0) put(3);                        // window scale
-        if (opts.sack_permitted)   put(2);                        // SACK-permitted
-        put(10);                                                  // timestamp: build_packet keys it off task.timestamp_val (= sent_tsval, never 0)
+        if (!null_xmas)            put(4);
+        if (opts.window_scale > 0) put(3);
+        if (opts.sack_permitted)   put(2);
+        put(10);
         if (opts.use_tcp_mptcp)    put(12);
         if (opts.use_tcp_ao)       put(4 + opts.tcp_ao_mac_len);
         if (opts.use_tfo_cookie) {
@@ -815,8 +904,8 @@ inline size_t estimate_packet_wire_bytes(const TcpBuildOptions& opts, ScanType s
             } else if (opts.tfo_cookie_as_hex && !s.empty()) {
                 size_t n = s.size();
                 if (n >= 2 && s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) n -= 2;
-                n += (n & 1);                                     // odd length gets a leading '0'
-                cookie = std::min(n / 2, space / 2);              // build_packet caps hex cookies at space/2
+                n += (n & 1);
+                cookie = std::min(n / 2, space / 2);
             } else if (!s.empty()) {
                 cookie = std::min(s.size(), space);
             } else if (opts.tfo_cookie_num > 0) {
@@ -826,14 +915,13 @@ inline size_t estimate_packet_wire_bytes(const TcpBuildOptions& opts, ScanType s
             } else {
                 cookie = std::min(size_t(8), space);
             }
-            if (cookie > 0) put(3 + cookie);                      // kind + len + 0xF9 + cookie
+            if (cookie > 0) put(3 + cookie);
         }
         if (opts.nops_count > 0) opt += std::min<size_t>(opts.nops_count, MAX_OPTS - opt);
         if (null_xmas && !opts.use_tfo_cookie) opt = 0;
         opt = std::min<size_t>((opt + 3) & ~size_t(3), MAX_OPTS);
     }
 
-    // ---- payload -----------------------------------------------------------
     size_t data_len = 0;
     if (opts.use_custom_data && !opts.custom_data.empty())
         data_len = opts.custom_data.size();
@@ -843,11 +931,11 @@ inline size_t estimate_packet_wire_bytes(const TcpBuildOptions& opts, ScanType s
     const size_t tcp_total = TCP_HDR_LEN + opt + data_len;
     const bool   frag      = opts.use_fragmentation || opts.mtu_size > 0;
 
-    // ---- IPv6 --------------------------------------------------------------
     if (is_ipv6) {
         const size_t ext = estimate_ipv6_ext_bytes(opts);
-        if (!frag || ext > 0)                  // build_packet() refuses ext headers + fragmentation
-            return 40 + ext + tcp_total;
+        const size_t atomic_frag_bytes = opts.ipv6_ext_opts.force_atomic_fragment ? 8 : 0;
+        if (!frag || ext > 0)
+            return 40 + ext + atomic_frag_bytes + tcp_total;
         size_t step = (opts.mtu_size > 0)
             ? (opts.mtu_size >= 48 ? ((size_t(opts.mtu_size) - 48) / 8) * 8 : 65528)
             : (size_t(opts.frag_size) / 8) * 8;
@@ -856,7 +944,6 @@ inline size_t estimate_packet_wire_bytes(const TcpBuildOptions& opts, ScanType s
         return tcp_total + nfrag * (40 + 8);
     }
 
-    // ---- IPv4 --------------------------------------------------------------
     size_t ip_opt = 0;
     if (opts.use_ip_router_alert)                      ip_opt += 4;
     if (opts.use_ip_security && ip_opt + 11 <= 40)     ip_opt += 11;
@@ -864,13 +951,13 @@ inline size_t estimate_packet_wire_bytes(const TcpBuildOptions& opts, ScanType s
     const size_t ip_hdr = 20 + ip_opt;
     size_t total = ip_hdr + tcp_total;
 
-    if (opts.packet_length_config.enabled) {           // --packet-length (IPv4 only, applied before fragmentation)
+    if (opts.packet_length_config.enabled) {
         const size_t target = opts.packet_length_config.target_len;
         if (target > total) {
             total = std::min<size_t>(target, PKT_BUF_CAP);
         } else if (target < total && target >= ip_hdr + 20) {
             const size_t hdr_end = ip_hdr + 20 + opt;
-            if (target < hdr_end) {                    // cut lands inside the TCP header+options
+            if (target < hdr_end) {
                 size_t th = ((target - ip_hdr) / 4) * 4;
                 total = ip_hdr + std::max<size_t>(th, 20);
             } else {
@@ -886,7 +973,38 @@ inline size_t estimate_packet_wire_bytes(const TcpBuildOptions& opts, ScanType s
     step = std::max<size_t>(step, opts.mtu_size > 0 ? 8 : 2);
     const size_t body  = total - ip_hdr;
     const size_t nfrag = (body + step - 1) / step;
-    return total + (nfrag > 0 ? nfrag - 1 : 0) * ip_hdr;   // each extra fragment repeats the IP header
+    return total + (nfrag > 0 ? nfrag - 1 : 0) * ip_hdr;
+}
+
+inline size_t estimate_fragments_per_packet(const TcpBuildOptions& opts, ScanType scan_type,
+                                             bool is_ipv6 = false) {
+
+    const bool frag = opts.use_fragmentation || opts.mtu_size > 0;
+    if (!frag) return 1;
+    TcpBuildOptions plain = opts;
+    plain.use_fragmentation = false;
+    plain.mtu_size          = 0;
+    const size_t base = estimate_packet_wire_bytes(plain, scan_type, is_ipv6);
+    if (is_ipv6) {
+        if (estimate_ipv6_ext_bytes(opts) > 0 || base <= 40) return 1;
+        const size_t tcp_total = base - 40;
+        size_t step = (opts.mtu_size > 0)
+            ? (opts.mtu_size >= 48 ? ((size_t(opts.mtu_size) - 48) / 8) * 8 : 65528)
+            : (size_t(opts.frag_size) / 8) * 8;
+        if (step < 8) step = 8;
+        return std::max<size_t>(1, (tcp_total + step - 1) / step);
+    }
+    size_t ip_opt = 0;
+    if (opts.use_ip_router_alert)                  ip_opt += 4;
+    if (opts.use_ip_security && ip_opt + 11 <= 40) ip_opt += 11;
+    ip_opt = (ip_opt + 3) & ~size_t(3);
+    const size_t ip_hdr = 20 + ip_opt;
+    if (base <= ip_hdr) return 1;
+    size_t step = (opts.mtu_size > 0)
+        ? (opts.mtu_size >= 20 ? ((size_t(opts.mtu_size) - 20) / 8) * 8 : 65528)
+        : (size_t(opts.frag_size) / 2) * 2;
+    step = std::max<size_t>(step, opts.mtu_size > 0 ? 8 : 2);
+    return std::max<size_t>(1, (base - ip_hdr + step - 1) / step);
 }
 
 class RAIIManager {
@@ -1060,7 +1178,7 @@ public:
 class ScopedRAII {
 private:
     RAIIManager& manager;
-    
+
 public:
     explicit ScopedRAII(RAIIManager& mgr) : manager(mgr) {}
     ~ScopedRAII() { manager.release_all(); }
@@ -1070,7 +1188,7 @@ public:
 };
 
 struct arp_header {
-    uint16_t htype;uint16_t ptype;uint8_t hlen;uint8_t plen;uint16_t opcode;uint8_t src_mac[6];uint8_t src_ip[4];uint8_t dst_mac[6];uint8_t dst_ip[4];  
+    uint16_t htype;uint16_t ptype;uint8_t hlen;uint8_t plen;uint16_t opcode;uint8_t src_mac[6];uint8_t src_ip[4];uint8_t dst_mac[6];uint8_t dst_ip[4];
 };
 
 struct eth_frame {
@@ -1080,13 +1198,13 @@ struct eth_frame {
 };
 
 struct PacketDetails {
-    // ── original fields ──────────────────────────────────────────────────────
+
     uint16_t port           = 0;
     uint8_t  tcp_flags      = 0;
     uint32_t seq_num        = 0;
     uint32_t ack_num        = 0;
     uint16_t window_size    = 0;
-    uint16_t length         = 0;       // payload byte count
+    uint16_t length         = 0;
     uint8_t  window_scale   = 0;
     bool     sack_permitted = false;
     uint32_t tsval          = 0;
@@ -1106,18 +1224,16 @@ struct PacketDetails {
     bool has_df             = false;
     bool has_nops           = false;
 
-    // ── new: raw capture ─────────────────────────────────────────────────────
-    std::vector<uint8_t> raw_packet;         // full IP+TCP+payload bytes
+    std::vector<uint8_t> raw_packet;
     uint16_t ip_total_length    = 0;
-    uint8_t  ip_header_len      = 0;         // in bytes (ip_hl * 4)
-    uint8_t  tcp_header_len     = 0;         // in bytes (th_off * 4)
+    uint8_t  ip_header_len      = 0;
+    uint8_t  tcp_header_len     = 0;
     std::string src_ip;
     std::string dst_ip;
     uint16_t src_port           = 0;
     uint16_t dst_port           = 0;
-    uint64_t capture_epoch_us   = 0;         // from SO_TIMESTAMP
+    uint64_t capture_epoch_us   = 0;
 
-    // ── new: probe context ───────────────────────────────────────────────────
     int      retry_index        = 0;
     double   rtt_ms             = 0.0;
     uint8_t  sent_ttl           = 0;
@@ -1125,7 +1241,6 @@ struct PacketDetails {
     uint32_t sent_tsval         = 0;
     uint8_t  sent_flags         = 0;
 
-    // ── new: IP header extras ─────────────────────────────────────────────────
     uint8_t  ip_tos             = 0;
     uint16_t ip_frag_off_raw    = 0;
     bool     ip_mf_flag         = false;
@@ -1133,17 +1248,15 @@ struct PacketDetails {
     uint16_t ip_checksum        = 0;
     bool     ip_checksum_valid  = false;
 
-    // ── new: TCP header extras ────────────────────────────────────────────────
     uint8_t  tcp_data_offset    = 0;
     uint8_t  tcp_reserved_bits  = 0;
     uint16_t tcp_urg_ptr        = 0;
     bool     tcp_checksum_valid = false;
 
-    // ── new: TCP options raw & parsed ─────────────────────────────────────────
     std::vector<uint8_t> tcp_options_raw;
     std::vector<uint8_t> tcp_payload_raw;
     uint16_t    payload_len         = 0;
-    std::string tcp_option_layout;           // e.g. "MSS NOP WS SACK TS"
+    std::string tcp_option_layout;
     bool     has_mss                = false;
     uint16_t mss_value              = 0;
     bool     has_eol                = false;
@@ -1153,7 +1266,6 @@ struct PacketDetails {
     bool     has_sack_blocks        = false;
     std::vector<std::pair<uint32_t,uint32_t>> sack_blocks;
 
-    // ── new: timing ───────────────────────────────────────────────────────────
     int64_t  kernel_rx_ts_us    = 0;
     int64_t  user_rx_ts_us      = 0;
     int64_t  tx_ts_us           = 0;
@@ -1163,7 +1275,6 @@ struct PacketDetails {
     bool     ttl_outlier        = false;
     int      hop_distance_est   = 0;
 
-    // ── new: probe identity & classification ──────────────────────────────────
     uint32_t flow_hash              = 0;
     uint32_t probe_id               = 0;
     uint32_t response_index         = 0;
@@ -1174,7 +1285,6 @@ struct PacketDetails {
     int      anomaly_score          = 0;
     double   anomaly_confidence     = 0.0;
 
-    // ── new: sent probe parameters ────────────────────────────────────────────
     uint16_t sent_window_size   = 0;
     uint16_t sent_mss           = 0;
     uint32_t sent_seq           = 0;
@@ -1184,16 +1294,19 @@ struct PacketDetails {
     uint16_t sent_ip_id         = 0;
     bool     sent_df            = false;
     bool     sent_sack_permitted= false;
+
+    bool     is_udp         = false;
+    uint16_t udp_length     = 0;
+    bool     is_icmp_reply  = false;
+    uint8_t  icmp_type      = 0;
+    uint8_t  icmp_code      = 0;
 };
 
-// ── TX-side debug: mirrors PacketDetails, but for what was actually built
-// and queued to send, not what came back. Populated in build_packet().
 struct SentPacketDetails {
     std::string dst_ip;
     uint16_t    dst_port          = 0;
     uint16_t    src_port          = 0;
 
-    // IP header
     uint16_t    ip_id             = 0;
     uint16_t    ip_total_length   = 0;
     uint8_t     ip_header_len     = 0;
@@ -1203,13 +1316,12 @@ struct SentPacketDetails {
     bool        mf_flag           = false;
     uint16_t    ip_frag_off_raw   = 0;
     uint16_t    ip_checksum       = 0;
-    // IPv6-only fields (populated when is_ipv6 == true; meaningless otherwise)
+
     bool        is_ipv6           = false;
     uint8_t     traffic_class     = 0;
     uint32_t    flow_label        = 0;
     uint8_t     next_header       = 0;
 
-    // TCP header
     uint8_t     tcp_flags         = 0;
     uint32_t    seq_num           = 0;
     uint32_t    ack_num           = 0;
@@ -1218,9 +1330,8 @@ struct SentPacketDetails {
     uint8_t     tcp_data_offset   = 0;
     uint16_t    tcp_urg_ptr       = 0;
     uint16_t    checksum          = 0;
-    std::string checksum_mode;      // "normal" / "manual" / "badsum" / "partial-badsum:<type>"
+    std::string checksum_mode;
 
-    // TCP options
     std::string tcp_option_layout;
     size_t      options_len        = 0;
     bool        has_mss            = false;  uint16_t mss_value       = 0;
@@ -1231,67 +1342,107 @@ struct SentPacketDetails {
     bool        has_mptcp          = false;
     bool        has_tcp_ao         = false;
 
-    // Payload / sizing
     uint16_t    payload_len         = 0;
-    std::vector<uint8_t> payload_preview;   // first N bytes only
+    std::vector<uint8_t> payload_preview;
     size_t      total_packet_len    = 0;
 
-    // Fragmentation
     bool        fragmented          = false;
-    uint16_t    frag_step           = 0;     // 0 = not fragmented
+    uint16_t    frag_step           = 0;
 
-    // Misc / provenance
     bool        intentional_malformed = false;
     bool        packet_length_adjusted = false;
-    uint16_t    packet_length_target   = 0;   // --packet-length N, if it fired
+    uint16_t    packet_length_target   = 0;
+    bool        is_udp                 = false;
+    uint16_t    udp_length             = 0;
     int         retry_index         = 0;
 };
 
 enum class IcmpFilterReason {
     None,
-    // ── existing: admin-prohibited (filtered ports) ───────────────────────────
-    NetAdminProhibited,      // type 3 code 9  — ACL/router policy blocks subnet
-    HostAdminProhibited,     // type 3 code 10 — host firewall / per-IP ACL
-    CommAdminProhibited,     // type 3 code 13 — iptables REJECT / firewall policy
-    // ── fatal: scan aborted on detection ─────────────────────────────────────
-    ProtoUnreachable,        // type 3 code 2  — protocol not supported by host
-    SrcRouteFailed,          // type 3 code 5  — source route failed
-    NetUnknown,              // type 3 code 6  — destination network unknown
-    HostUnknown,             // type 3 code 7  — destination host unknown
-    SrcHostIsolated,         // type 3 code 8  — source host isolated
-    HostPrecViolation,       // type 3 code 14 — host precedence violation
-    NoRoute,                 // type 1 code 0  — no route to destination
-    // ── warnings: non-fatal, printed after scan in reason section ─────────────
-    FragNeeded,              // type 3 code 4  — fragmentation needed, DF set
-    TtlExpired,              // type 11 code 0 — TTL expired in transit
-    FragReassemblyTimeout,   // type 11 code 1 — fragment reassembly time exceeded
-    BadSpi,                  // type 40 code 0 — bad security parameters index
+
+    NetAdminProhibited,
+    HostAdminProhibited,
+    CommAdminProhibited,
+
+    NetUnreachable,
+    HostUnreachable,
+    PortUnreachable,
+    AddrUnreachable,
+
+    ProtoUnreachable,
+    SrcRouteFailed,
+    NetUnknown,
+    HostUnknown,
+    SrcHostIsolated,
+    HostPrecViolation,
+    NoRoute,
+
+    FragNeeded,
+    TtlExpired,
+    FragReassemblyTimeout,
+    BadSpi,
+    TosNetUnreachable,
+    TosHostUnreachable,
+    PrecedenceCutoff,
+    BeyondScope,
+    ParamProblem,
+};
+
+struct IcmpPeer {
+    uint8_t family = 0;
+    uint8_t addr[16] = {};
+
+    static IcmpPeer from_v4(const struct in_addr& a) {
+        IcmpPeer p;
+        p.family = AF_INET;
+        memcpy(p.addr, &a, 4);
+        return p;
+    }
+    static IcmpPeer from_v6(const struct in6_addr& a) {
+        IcmpPeer p;
+        p.family = AF_INET6;
+        memcpy(p.addr, &a, 16);
+        return p;
+    }
+    static IcmpPeer from_v6_bytes(const uint8_t* b) {
+        IcmpPeer p;
+        p.family = AF_INET6;
+        memcpy(p.addr, b, 16);
+        return p;
+    }
+    bool valid() const { return family == AF_INET || family == AF_INET6; }
+    bool matches_v4(const struct in_addr& a) const { return family == AF_INET && memcmp(addr, &a, 4) == 0; }
+    bool matches_v6(const struct in6_addr& a) const { return family == AF_INET6 && memcmp(addr, &a, 16) == 0; }
+    bool operator==(const IcmpPeer& o) const { return family == o.family && memcmp(addr, o.addr, 16) == 0; }
+    bool operator!=(const IcmpPeer& o) const { return !(*this == o); }
+    std::string str() const {
+        char buf[INET6_ADDRSTRLEN] = {0};
+        if (family == AF_INET && inet_ntop(AF_INET, addr, buf, sizeof(buf))) return std::string(buf);
+        if (family == AF_INET6 && inet_ntop(AF_INET6, addr, buf, sizeof(buf))) return std::string(buf);
+        return std::string("unknown");
+    }
 };
 
 struct DemuxDebugEntry {
-    std::string target;         // dest IP this event belongs to — needed
-                                 // once entries from several targets are
-                                 // merged for a multi-IP scan's report
-    uint16_t    port     = 0;   // scanned port the event concerns
-    std::string tag;            // "MATCH", "DROP unknown-port", ...
-    std::string detail;         // free-form extra context (ack/seq mismatch, etc.)
-    uint16_t    src_port = 0;   // our source port on the triggering packet
-    uint8_t     flags    = 0;   // raw TCP flags (0 for pure-ICMP events)
-    int         attempt  = -1;  // probe attempt this reply matches:
-                                 // 0 = initial SYN, 1 = 1st retry, 2 = 2nd
-                                 // retry, -1 = unknown (port isn't ours)
-    uint8_t     ttl      = 0;   // IP TTL on the triggering packet (0 = n/a)
-    bool        is_icmp  = false; // came from the ICMP-filtered path, not raw TCP
+    std::string target;
+
+    uint16_t    port     = 0;
+    std::string tag;
+    std::string detail;
+    uint16_t    src_port = 0;
+    uint8_t     flags    = 0;
+    int         attempt  = -1;
+
+    uint8_t     ttl      = 0;
+    bool        is_icmp  = false;
 };
 
-// Aggregate counters for a target's --debug demux session, accumulated
-// across every batch of receive_response() calls for that target.
 struct DemuxDebugCounters {
-    uint64_t matched      = 0;  // passed every demux check, handed to process_response
-    uint64_t unknown_port = 0;  // dest/blocked port isn't part of this scan
-    uint64_t bad_src_port = 0;  // right port, but src port we never sent from
-    uint64_t bad_token    = 0;  // ACK/seq didn't match our SYN token — spoofed/stale
-    uint64_t stale_rst    = 0;  // RST for a port with no outstanding probe
+    uint64_t matched      = 0;
+    uint64_t unknown_port = 0;
+    uint64_t bad_src_port = 0;
+    uint64_t bad_token    = 0;
+    uint64_t stale_rst    = 0;
 
     DemuxDebugCounters& operator+=(const DemuxDebugCounters& o) {
         matched      += o.matched;
@@ -1308,13 +1459,13 @@ enum class StrackFinalState : uint8_t { None, Open, Closed, Filtered };
 struct StrackEntry {
     uint16_t          port             = 0;
     StrackFinalState  final_state      = StrackFinalState::None;
-    int               resolved_attempt = -1;   // 0-5 = answered on that attempt, -1 = never answered
-    uint16_t          src_port         = 0;    // src port the resolving packet used (0 if never answered)
-    double            rtt_ms           = -1.0; // -1 = not measured
+    int               resolved_attempt = -1;
+    uint16_t          src_port         = 0;
+    double            rtt_ms           = -1.0;
     bool              is_icmp          = false;
-    int                     attempts_sent          = 0;   // total probes sent (1 = initial only)
-    std::array<uint16_t, 6> attempt_src_ports{};          // src port used per attempt
-    std::array<uint8_t, 6>  attempt_src_port_nums{};      // which attempt number each entry belongs to
+    int                     attempts_sent          = 0;
+    std::array<uint16_t, 6> attempt_src_ports{};
+    std::array<uint8_t, 6>  attempt_src_port_nums{};
     uint8_t                 attempt_src_port_count = 0;
 };
 
@@ -1333,39 +1484,62 @@ struct StrackCounters {
     }
 };
 
+inline constexpr uint8_t STATE_CLOSED     = 1u << 0;
+inline constexpr uint8_t STATE_FILTERED   = 1u << 1;
+inline constexpr uint8_t STATE_UNFILTERED = 1u << 2;
+inline constexpr uint8_t STATE_CONFUSED   = 1u << 3;
+inline constexpr uint8_t STATE_OPEN_FILTERED = 1u << 4;
+inline std::atomic<uint8_t> g_state_mask{0};
+inline bool state_wanted(uint8_t bit) noexcept {
+    return (g_state_mask.load(std::memory_order_relaxed) & bit) != 0;
+}
+inline std::atomic<bool> g_udp_mode{false};
+inline const char* l4_suffix() noexcept {
+    return g_udp_mode.load(std::memory_order_relaxed) ? "/udp" : "/tcp";
+}
+
 struct RecPross {
     int closed_ports = 0;
     std::vector<uint16_t> open_ports;
     std::vector<uint16_t> filtered_ports;
+    std::vector<uint16_t> closed_list;
+    std::vector<uint16_t> unfiltered_list;
+    std::vector<uint16_t> open_filtered_ports;
+    bool        udp_all_silent = false;
+    bool        aborted_fatal  = false;
+    std::string udp_open_filtered_reason;
+    std::string udp_host_conclusion;
     struct IcmpFilterInfo {
-        IcmpFilterReason reason;
-        struct in_addr   replier{};
+        IcmpFilterReason reason    = IcmpFilterReason::None;
+        IcmpPeer         replier{};
+        uint8_t          icmp_type = 0;
+        uint8_t          icmp_code = 0;
     };
     std::unordered_map<uint16_t, IcmpFilterInfo> icmp_filter_reasons;
-    std::vector<std::tuple<IcmpFilterReason, std::string, struct in_addr>> icmp_warnings;
+    std::vector<std::tuple<IcmpFilterReason, std::string, IcmpPeer>> icmp_warnings;
+    size_t icmp_warnings_dropped = 0;
     std::string mac_address;
     int learned_rtt_ms = 0;
     std::unordered_map<uint16_t, PacketDetails> packet_details;
     std::unordered_map<uint16_t, PacketDetails> osdetect_details;
     int packets_sent = 0;
-    // ── TX-side drops, one bucket per CAUSE (see TxLossCounters) ─────────
-    uint64_t loss_buffer_pool   = 0;   // pool.acquire() returned null
-    uint64_t loss_build_fail    = 0;   // build_packet() rejected the task
-    uint64_t loss_kernel_reject = 0;   // sendmsg CQE res < 0
-    uint64_t loss_drain_timeout = 0;   // CQE never reaped, buffer stranded
-    uint64_t loss_no_socket     = 0;   // IPv6 task with no v6 socket
-    uint64_t loss_aborted       = 0;   // batch abandoned: abort / submit error
-    // ── RX-side drops, deltas over this scan.  Socket-wide: concurrent
-    //    targets sharing the reader thread will see overlapping numbers.
-    uint64_t rx_kernel_ovfl  = 0;      // SO_RXQ_OVFL — kernel recv buffer full
-    uint64_t rx_cq_overflow  = 0;      // io_uring CQ overflow on the recv ring
-    uint64_t rx_truncated    = 0; 
-    uint64_t rx_slot_starved = 0;      // no free slot, re-arm deferred
-    uint64_t rx_queue_drop        = 0;  // per-target queue full (socket-wide delta)
-    uint64_t rx_enqueued          = 0;  // packets queued to targets (socket-wide delta)
-    uint64_t rx_ignored           = 0;  // frames for no known target (socket-wide delta)
-    uint64_t rx_drain_budget_hits = 0;  // consumer hit the 2 ms drain budget (this target)
-    uint64_t rx_queue_hwm         = 0;  // highest sampled queue depth (this target)
+
+    uint64_t loss_buffer_pool   = 0;
+    uint64_t loss_build_fail    = 0;
+    uint64_t loss_kernel_reject = 0;
+    uint64_t loss_drain_timeout = 0;
+    uint64_t loss_no_socket     = 0;
+    uint64_t loss_aborted       = 0;
+
+    uint64_t rx_kernel_ovfl  = 0;
+    uint64_t rx_cq_overflow  = 0;
+    uint64_t rx_truncated    = 0;
+    uint64_t rx_slot_starved = 0;
+    uint64_t rx_queue_drop        = 0;
+    uint64_t rx_enqueued          = 0;
+    uint64_t rx_ignored           = 0;
+    uint64_t rx_drain_budget_hits = 0;
+    uint64_t rx_queue_hwm         = 0;
     uint8_t received_ttl = 0;
     std::vector<std::pair<int, double>> rtt_debug_entries;
     std::vector<DemuxDebugEntry> demux_debug_entries;
@@ -1384,7 +1558,7 @@ struct pseudo_hdr {
 struct pseudo_hdr6 {
     uint8_t  src[16];
     uint8_t  dst[16];
-    uint32_t tcp_len;   // network byte order
+    uint32_t tcp_len;
     uint8_t  zeros[3];
     uint8_t  next_header;
 };
@@ -1395,14 +1569,14 @@ struct PacketTemplate {
 
 struct PortState {
     uint16_t src_port;uint32_t seq;uint32_t ack_seq;bool connection_established;bool fin_sent;bool fin_ack_received; std::chrono::steady_clock::time_point start_time;int retry_count;int timeout_ms;int retries_cap = 2;
-    bool rtt_measured;std::chrono::steady_clock::time_point syn_sent_time;uint32_t sent_tsval;uint32_t tsval_offset;double ewma_rtt; bool final_state_determined;enum class PortReportedState { None, Open, Closed, Filtered };
+    bool rtt_measured;std::chrono::steady_clock::time_point syn_sent_time;uint32_t sent_tsval;uint32_t tsval_offset;double ewma_rtt; bool final_state_determined;enum class PortReportedState { None, Open, Closed, Filtered, OpenFiltered };
     PortReportedState reported_state;
     std::array<uint16_t, 6> used_src_ports{};
-    std::array<uint8_t, 6>  used_src_port_attempt{}; 
+    std::array<uint8_t, 6>  used_src_port_attempt{};
     uint8_t                 used_src_port_count = 0;
     bool                    retry_send_deferred = false;
     bool                    initial_send_deferred = false;
-    bool                    dl_slot_ready         = false;  
+    bool                    dl_slot_ready         = false;
     bool                    counted_in_retry    = false;
 
     void record_src_port(uint16_t p, int attempt) {
@@ -1436,7 +1610,7 @@ inline uint16_t pick_unique_ephemeral_port(std::mt19937& rng, uint16_t lo, uint1
     }
     for (uint32_t p = lo; p <= hi; ++p)
         if (!state.accepts_src_port(static_cast<uint16_t>(p))) return static_cast<uint16_t>(p);
-    return fast_uniform_port(rng, lo, hi);   // range exhausted — statistically unreachable at 5 draws
+    return fast_uniform_port(rng, lo, hi);
 }
 
 struct PacketTask {
@@ -1444,7 +1618,7 @@ struct PacketTask {
     uint32_t timestamp_val;uint32_t timestamp_ecr;bool include_timestamp;uint8_t window_scale;uint16_t mss_value;uint32_t custom_timestamp;uint32_t timestamp_ecr_custom;uint16_t nops_count;bool sack_permitted;
     std::string custom_data;uint16_t data_length;bool use_custom_data;bool generate_random_data;bool use_badsum;uint16_t custom_badsum_value;bool use_partial_badsum;std::string partial_badsum_type;
     bool use_tfo_cookie;bool tfo_cookie_as_hex;bool tfo_cookie_random;std::string tfo_cookie_str;uint64_t tfo_cookie_num;size_t tfo_cookie_length;bool is_poison = false;
-    bool bw_prepaid = false;   // true: this packet's bytes were already reserved in the BandwidthLimiterState when it was scheduled
+    bool bw_prepaid = false;uint16_t ip_id_token     = 0;bool     has_ip_id_token = false;
     struct ScanInfo {
         struct ScanTypeData {
             std::string name;
@@ -1470,7 +1644,8 @@ struct PacketTask {
             {ScanType::GANESH, {"GANESH", TH_SYN | TH_ECE, false, false}},
             {ScanType::RAM, {"RAM", TH_SYN | TH_CWR | TH_PUSH, false, false}},
             {ScanType::GARUD, {"GARUD", TH_SYN | TH_URG | TH_CWR, false, false}},
-            {ScanType::JATAYU, {"JATAYU", TH_SYN | TH_CWR, false, false}}
+            {ScanType::JATAYU, {"JATAYU", TH_SYN | TH_CWR, false, false}},
+            {ScanType::UDP, {"UDP", 0, false, false}}
         };
         return scan_map;
     }
@@ -1485,7 +1660,7 @@ struct PacketTask {
     PacketTask()noexcept:dest{},dest6{},is_ipv6(false),src_port(0),seq(0),ack(0),flags(0),data{},syn_sent_time{},sent_tsval(0),scan_type(ScanType::SYN),dest_port(0),timestamp_val(0),timestamp_ecr(0),include_timestamp(false),window_scale(7),mss_value(1460),
                      custom_timestamp(generate_tcp_tsval()),timestamp_ecr_custom(0),nops_count(0),sack_permitted(true),custom_data(""),data_length(0),use_custom_data(false),generate_random_data(false),use_badsum(false),custom_badsum_value(0),
                      use_partial_badsum(false),partial_badsum_type(""),use_tfo_cookie(false),tfo_cookie_as_hex(false),tfo_cookie_random(false),tfo_cookie_str(""),tfo_cookie_num(0),tfo_cookie_length(0){}
-    
+
     PacketTask(const sockaddr_in& d, uint16_t sp, uint32_t s, uint32_t a, uint8_t f,
                std::string&& dat, std::chrono::steady_clock::time_point sst,uint32_t stv, ScanType type, uint32_t tsval = 0, uint32_t tsecr = 0,
                bool inc_ts = false, uint8_t ws = 7, uint16_t mss = 1460,uint32_t custom_ts = generate_tcp_tsval(), uint32_t tsecr_custom = 0,
@@ -1508,15 +1683,15 @@ struct PacketTask {
           mss_value(mss),custom_timestamp(custom_ts),timestamp_ecr_custom(tsecr_custom),nops_count(nops),sack_permitted(sack),custom_data(cdata),data_length(dlen),
           use_custom_data(use_cdata),generate_random_data(gen_random),use_badsum(use_bad),custom_badsum_value(custom_badsum_val),use_partial_badsum(use_partial_bad),partial_badsum_type(partial_bad_type),
           use_tfo_cookie(use_tfo),tfo_cookie_as_hex(tfo_as_hex),tfo_cookie_random(tfo_random),tfo_cookie_str(tfo_str),tfo_cookie_num(tfo_num),tfo_cookie_length(tfo_len) {}
-    
+
     PacketTask(PacketTask&& other) noexcept
         : dest(other.dest),dest6(other.dest6),is_ipv6(other.is_ipv6),src_port(other.src_port),seq(other.seq),ack(other.ack),flags(other.flags),data(std::move(other.data)),syn_sent_time(other.syn_sent_time),sent_tsval(other.sent_tsval),scan_type(other.scan_type),
           dest_port(other.dest_port),timestamp_val(other.timestamp_val),timestamp_ecr(other.timestamp_ecr),include_timestamp(other.include_timestamp),window_scale(other.window_scale),mss_value(other.mss_value),
           custom_timestamp(other.custom_timestamp),timestamp_ecr_custom(other.timestamp_ecr_custom),nops_count(other.nops_count),sack_permitted(other.sack_permitted),custom_data(std::move(other.custom_data)),
           data_length(other.data_length),use_custom_data(other.use_custom_data),generate_random_data(other.generate_random_data),use_badsum(other.use_badsum),custom_badsum_value(other.custom_badsum_value),
           use_partial_badsum(other.use_partial_badsum),partial_badsum_type(std::move(other.partial_badsum_type)),use_tfo_cookie(other.use_tfo_cookie),tfo_cookie_as_hex(other.tfo_cookie_as_hex),
-          tfo_cookie_random(other.tfo_cookie_random),tfo_cookie_str(std::move(other.tfo_cookie_str)),tfo_cookie_num(other.tfo_cookie_num),tfo_cookie_length(other.tfo_cookie_length),is_poison(other.is_poison),bw_prepaid(other.bw_prepaid) {}
-    
+          tfo_cookie_random(other.tfo_cookie_random),tfo_cookie_str(std::move(other.tfo_cookie_str)),tfo_cookie_num(other.tfo_cookie_num),tfo_cookie_length(other.tfo_cookie_length),is_poison(other.is_poison),bw_prepaid(other.bw_prepaid),ip_id_token(other.ip_id_token),has_ip_id_token(other.has_ip_id_token) {}
+
     PacketTask& operator=(PacketTask&& other) noexcept {
         if (this != &other) {
             dest = other.dest;dest6 = other.dest6;is_ipv6 = other.is_ipv6;src_port = other.src_port;seq = other.seq;ack = other.ack;flags = other.flags;data = std::move(other.data);syn_sent_time = other.syn_sent_time;sent_tsval = other.sent_tsval;
@@ -1525,7 +1700,7 @@ struct PacketTask {
             custom_data = std::move(other.custom_data);data_length = other.data_length;use_custom_data = other.use_custom_data;generate_random_data = other.generate_random_data;use_badsum = other.use_badsum;
             custom_badsum_value = other.custom_badsum_value;use_partial_badsum = other.use_partial_badsum;partial_badsum_type = std::move(other.partial_badsum_type);use_tfo_cookie = other.use_tfo_cookie;
             tfo_cookie_as_hex = other.tfo_cookie_as_hex;tfo_cookie_random = other.tfo_cookie_random;tfo_cookie_str = std::move(other.tfo_cookie_str);tfo_cookie_num = other.tfo_cookie_num;tfo_cookie_length =
-            other.tfo_cookie_length;is_poison = other.is_poison;bw_prepaid = other.bw_prepaid;
+            other.tfo_cookie_length;is_poison = other.is_poison;bw_prepaid = other.bw_prepaid;ip_id_token = other.ip_id_token;has_ip_id_token = other.has_ip_id_token;
         }
         return *this;
     }
@@ -1550,12 +1725,15 @@ private:
     thread_local static std::vector<char> slab;
     thread_local static char* slab_start;
     thread_local static char* slab_end;
+    thread_local static size_t slab_buffers;
+    thread_local static bool   slab_failed;
 
 public:
     static const size_t buffer_size = 4096;
+    static constexpr size_t hard_max_buffers = 65536;
 
 private:
-    size_t max_buffers;
+    std::atomic<size_t> max_buffers;
     size_t get_hardware_concurrency_or_default(size_t default_threads = 2);
     size_t get_buffer_count(size_t ports, size_t num_threads, size_t batch_size);
     size_t get_max_buffer_count(size_t ports, size_t num_threads, size_t batch_size);
@@ -1563,23 +1741,89 @@ private:
 
 public:
     PacketBufferPool(size_t ports, size_t num_threads = 2, size_t batch_size = 0);
+    PacketBufferPool(const PacketBufferPool& other)
+        : max_buffers(other.max_buffers.load(std::memory_order_acquire)) {}
+    PacketBufferPool& operator=(const PacketBufferPool& other) {
+        max_buffers.store(other.max_buffers.load(std::memory_order_acquire),
+                          std::memory_order_release);
+        return *this;
+    }
     void initialize_for_worker_thread();
     char* acquire();
     void release(char* buffer);
+    static void abandon_slab();
+    size_t capacity() const noexcept { return max_buffers.load(std::memory_order_acquire); }
+    void raise_capacity(size_t buffers);
+    static size_t thread_capacity() noexcept { return slab_buffers; }
+    static constexpr size_t slab_bytes_for(size_t buffers) noexcept { return buffers * buffer_size; }
 };
 static_assert(PacketBufferPool::buffer_size == PKT_BUF_CAP,
               "estimate_packet_wire_bytes() assumes the same per-packet buffer size as PacketBufferPool");
 
-enum class PrintOutputType {
-    PORT_RESULT,PORT_RESULT_CUSTOM,SCAN_HEADER,SCAN_SUMMARY,HOST_HEADER,PORT_TABLE_HEADER,HOST_STATUS,NOT_SHOWN_MESSAGE,MAC_ADDRESS,           
-    SCAN_TIMING,MULTI_IP_SEPARATOR,THREAD_SUMMARY,OVERALL_HEADER,DOWN_HOSTS_SUMMARY,OVERALL_COMPLETION,INTERRUPTION_MESSAGE, RTT_INFO, CPU_TIME  
+inline constexpr size_t PRECHECK_PER_PORT_STATE_BYTES = 640;
+inline constexpr size_t PRECHECK_RX_SKB_TRUESIZE      = 2304;
+inline constexpr size_t PRECHECK_DEFAULT_RCVBUF_BYTES = 64ULL * 1024ULL * 1024ULL;
+
+enum class PrecheckSeverity : uint8_t { OK = 0, WARN = 1, FATAL = 2 };
+enum class PrecheckPolicy   : int     { OFF = 0, REPORT_ONLY = 1, AUTO_FIX = 2 };
+
+extern std::atomic<int> g_precheck_policy;
+
+struct PrecheckItem {
+    std::string      name;
+    PrecheckSeverity severity  = PrecheckSeverity::OK;
+    uint64_t         required  = 0;
+    uint64_t         available = 0;
+    std::string      unit;
+    std::string      detail;
+    std::string      remedy;
 };
 
-void print_output(PrintOutputType type, 
+struct PrecheckInput {
+    size_t           ports              = 0;
+    size_t           targets            = 0;
+    size_t           batch_size         = 0;
+    size_t           pool_buffers       = 0;
+    size_t           send_ring_entries  = 0;
+    size_t           concurrent_senders = 1;
+    int              user_rcvbuf_size   = -1;
+    bool             has_v4             = true;
+    bool             has_v6             = false;
+    ScanType         scan_type          = ScanType::SYN;
+    TcpBuildOptions  opts{};
+    bool             auto_fix           = false;
+};
+
+struct PrecheckReport {
+    std::vector<PrecheckItem> items;
+    PrecheckSeverity worst                  = PrecheckSeverity::OK;
+    size_t   effective_batch_size           = 0;
+    size_t   effective_pool_buffers         = 0;
+    size_t   frags_per_packet               = 1;
+    size_t   peak_buffers                   = 0;
+    size_t   required_buffers               = 0;
+    uint64_t slab_bytes_per_sender          = 0;
+    uint64_t total_memory_bytes             = 0;
+    uint64_t available_memory_bytes         = 0;
+    bool     batch_adjusted                 = false;
+    bool     pool_adjusted                  = false;
+    bool can_proceed() const noexcept { return worst != PrecheckSeverity::FATAL; }
+};
+
+uint64_t       query_available_memory_bytes();
+PrecheckReport run_scan_precheck(const PrecheckInput& in);
+void           print_precheck_report(const PrecheckReport& report, bool verbose);
+
+enum class PrintOutputType {
+    PORT_RESULT,PORT_RESULT_CUSTOM,SCAN_HEADER,SCAN_SUMMARY,HOST_HEADER,PORT_TABLE_HEADER,HOST_STATUS,NOT_SHOWN_MESSAGE,MAC_ADDRESS,
+    SCAN_TIMING,MULTI_IP_SEPARATOR,THREAD_SUMMARY,OVERALL_HEADER,DOWN_HOSTS_SUMMARY,OVERALL_COMPLETION,INTERRUPTION_MESSAGE, RTT_INFO, CPU_TIME
+};
+
+void print_output(PrintOutputType type,
                  const std::string& ip = "",uint16_t port = 0,const std::string& state = "",const std::string& service = "unknown",const std::string& scan_name = "",uint16_t window_size = 0,
                  size_t port_count = 0,size_t open_count = 0,size_t closed_count = 0,size_t filtered_count = 0,size_t host_count = 0,const std::string& mac_address = "",
                  const std::string& vendor = "",double elapsed_seconds = 0.0,const std::string& not_shown_message = "",bool print_timestamp = false,bool show_service = true);
-                 
+
 std::string capture_output(PrintOutputType type,
                            const std::string& ip = "",
                            uint16_t port = 0,
@@ -1599,6 +1843,7 @@ std::string capture_output(PrintOutputType type,
                            bool print_timestamp = false,
                            bool show_service = true);
 
+void print_state_ports(RecPross& result, ScanType scan_type);
 extern std::mutex cout_mutex;
 extern std::mutex sent_debug_mutex;
 extern std::vector<SentPacketDetails> sent_debug_log;
@@ -1606,14 +1851,11 @@ int get_ip_version(const char* ip);
 std::string autodetect_interface(uint32_t local_ip);
 bool get_interface_mac(int sock, const char* ifname, uint8_t* mac);
 bool get_interface_ip_and_netmask(int sock, const char* ifname, uint8_t* ip, uint8_t* netmask);
-bool send_arp_request(int sock, struct io_uring* ring, const char* ifname, 
-                     uint8_t* src_mac, uint8_t* src_ip, 
+bool send_arp_request(int sock, struct io_uring* ring, const char* ifname,
+                     uint8_t* src_mac, uint8_t* src_ip,
                      const std::vector<uint8_t*>& target_IPs,
                      const EthArpOptions& eth_opts = EthArpOptions{});
-                     
-                     
-                      
-                      
+
 std::string format_mac(const uint8_t* mac);
 bool is_same_subnet(uint32_t ip1, uint32_t ip2, uint32_t netmask);
 bool is_private_lan_ip(const uint8_t ip[4]);
@@ -1629,25 +1871,16 @@ inline bool bind_socket_to_iface(int fd) {
 bool set_static_arp_entry(const char* ifname, const uint8_t ip_bytes[4], const uint8_t mac[6]);
 void delete_static_arp_entry(const char* ifname, const uint8_t ip_bytes[4]);
 
-// ── TX-side loss accounting ───────────────────────────────────────────────
-// Every path in send_tcp_packets() that destroys a packet increments exactly
-// one of these.  Buckets are named for the CAUSE, not the symptom, so the
-// incident report points at the thing you actually need to fix.
-//
-// NOTE ON UNITS: in the fragmented path (--frag*) `kernel_reject`, `aborted`
-// and `drain_timeout` count FRAGMENTS, because that is the granularity of a
-// sendmsg there.  `buffer_pool`, `build_fail` and `no_socket` always count
-// whole packets.  Don't mix them without saying which you mean.
 struct TxLossCounters {
-    std::atomic<uint64_t> buffer_pool   {0}; // pool.acquire() returned null
-    std::atomic<uint64_t> build_fail    {0}; // build_packet() rejected the task
-    std::atomic<uint64_t> kernel_reject {0}; // sendmsg CQE res < 0
-    std::atomic<uint64_t> drain_timeout {0}; // CQE never reaped, buffer stranded
-    std::atomic<uint64_t> no_socket     {0}; // IPv6 task with sock6 < 0
-    std::atomic<uint64_t> aborted       {0}; // terminate / submit error / no ring
+    std::atomic<uint64_t> buffer_pool   {0};
+    std::atomic<uint64_t> build_fail    {0};
+    std::atomic<uint64_t> kernel_reject {0};
+    std::atomic<uint64_t> drain_timeout {0};
+    std::atomic<uint64_t> no_socket     {0};
+    std::atomic<uint64_t> aborted       {0};
 };
 
-int send_tcp_packets(int sock, const std::span<PacketTask> tasks, uint32_t src_ip, 
+int send_tcp_packets(int sock, const std::span<PacketTask> tasks, uint32_t src_ip,
                      std::mt19937 &rng, PacketBufferPool &pool, uint16_t win_size,
                      struct io_uring *send_ring, size_t batch_size, uint8_t custom_ttl,
                      uint8_t custom_dscp, uint16_t custom_ip_flags,
@@ -1661,7 +1894,6 @@ int send_tcp_packets(int sock, const std::span<PacketTask> tasks, uint32_t src_i
                      uint64_t* out_bytes_sent = nullptr, bool debug_send = false,
                      int sock6 = -1, const uint8_t* src_ip6 = nullptr,
                      TxLossCounters* txloss = nullptr);
-                     
 
 struct SlotMeta {
     struct sockaddr_in src_addr;
@@ -1703,15 +1935,18 @@ struct RawPacket {
 
     uint8_t  data[MAX_LEN];
     int      len = 0;
-    int64_t  kernel_rx_us = 0;   
+    int64_t  kernel_rx_us = 0;
+    uint8_t  src_family   = 0;
+    uint8_t  src_addr[16] = {};
+    uint8_t  hop_limit    = 0;
 };
 static_assert(RawPacket::MAX_LEN >= 1500, "RawPacket must hold a full ICMP slot buffer (1500 B)");
 
 struct GlobalRecvCtx {
     int                      tcp_sock    = -1;
-    int                      icmp_sock   = -1;   // ICMP recv merged into ring
-    int                      tcp6_sock   = -1;   // IPv6 TCP raw recv, -1 if v6 unused
-    int                      icmpv6_sock = -1;   // IPv6 ICMP raw recv, -1 if v6 unused
+    int                      icmp_sock   = -1;
+    int                      tcp6_sock   = -1;
+    int                      icmpv6_sock = -1;
     struct io_uring          ring{};
     std::unique_ptr<uint8_t[]> buf_storage;
     std::vector<SlotMeta>    slots;
@@ -1723,15 +1958,15 @@ struct GlobalRecvCtx {
     bool                     sqpoll_active = false;
     bool  fixed_files_active = false;
     int   tcp_fixed_idx      = -1;
-    int   icmp_fixed_idx     = -1;   // -1 if icmp_sock creation failed
-    int   tcp6_fixed_idx     = -1;   // -1 if tcp6_sock unused/creation failed
-    int   icmpv6_fixed_idx   = -1;   // -1 if icmpv6_sock unused/creation failed
+    int   icmp_fixed_idx     = -1;
+    int   tcp6_fixed_idx     = -1;
+    int   icmpv6_fixed_idx   = -1;
     static constexpr uint64_t ICMP_SLOT_FLAG  = (1ULL << 32);
-    static constexpr size_t   N_ICMP_SLOTS    = 4;   // ICMP bursts are rare
+    static constexpr size_t   N_ICMP_SLOTS    = 4;
     static constexpr uint64_t WAKE_ACK_FLAG   = (1ULL << 33);
     static constexpr uint64_t TCP6_SLOT_FLAG    = (1ULL << 34);
     static constexpr uint64_t ICMPV6_SLOT_FLAG  = (1ULL << 35);
-    static constexpr size_t   N_ICMPV6_SLOTS    = 4;   // mirrors N_ICMP_SLOTS
+    static constexpr size_t   N_ICMPV6_SLOTS    = 4;
     std::array<std::array<uint8_t, 1500>, N_ICMP_SLOTS> icmp_bufs{};
     std::array<struct iovec,      N_ICMP_SLOTS>          icmp_iovs{};
     std::array<struct msghdr,     N_ICMP_SLOTS>          icmp_msgs{};
@@ -1742,8 +1977,7 @@ struct GlobalRecvCtx {
     std::array<struct msghdr,      N_ICMPV6_SLOTS>         icmpv6_msgs{};
     std::array<struct sockaddr_in6,N_ICMPV6_SLOTS>         icmpv6_src_addrs{};
     std::array<socklen_t,          N_ICMPV6_SLOTS>         icmpv6_src_lens{};
-    // Ancillary-data buffers for SO_RXQ_OVFL on the ICMP sockets.  64 bytes
-    // is comfortably more than CMSG_SPACE(sizeof(uint32_t)) needs.
+
     std::array<std::array<uint8_t, 64>, N_ICMP_SLOTS>   icmp_cmsg_bufs{};
     std::array<std::array<uint8_t, 64>, N_ICMPV6_SLOTS> icmpv6_cmsg_bufs{};
     std::vector<uint8_t>     slot_armed;
@@ -1751,32 +1985,29 @@ struct GlobalRecvCtx {
     std::array<uint8_t, N_ICMP_SLOTS>   icmp_armed{};
     std::array<uint8_t, N_ICMPV6_SLOTS> icmpv6_armed{};
 
-    // ip (network byte order) → index into results vector
     std::unordered_map<uint32_t, size_t> ip_to_idx;
-    // IPv6 counterpart — can't share ip_to_idx, a 128-bit address doesn't
-    // fit a uint32_t key.
+
     std::unordered_map<IPv6Key, size_t, IPv6KeyHash> ip_to_idx6;
 
-    // ── single-reader-thread + per-target queue infrastructure ───────────
     std::unordered_map<uint32_t,
         std::unique_ptr<moodycamel::ConcurrentQueue<RawPacket>>> target_queues;
-    // IPv6 counterpart — same reasoning as ip_to_idx6 above.
+
     std::unordered_map<IPv6Key,
         std::unique_ptr<moodycamel::ConcurrentQueue<RawPacket>>, IPv6KeyHash> target_queues6;
     std::thread       reader_thread;
     std::atomic<bool> reader_started{false};
     std::atomic<bool> reader_stop{false};
-    std::atomic<uint64_t> rx_kernel_ovfl_v4   {0};  // SO_RXQ_OVFL, tcp_sock
-    std::atomic<uint64_t> rx_kernel_ovfl_v6   {0};  // SO_RXQ_OVFL, tcp6_sock
-    std::atomic<uint64_t> rx_kernel_ovfl_icmp {0};  // SO_RXQ_OVFL, icmp_sock
-    std::atomic<uint64_t> rx_kernel_ovfl_icmp6{0};  // SO_RXQ_OVFL, icmpv6_sock
-    std::atomic<uint64_t> rx_cq_overflow {0};  // io_uring CQ overflow
+    std::atomic<uint64_t> rx_kernel_ovfl_v4   {0};
+    std::atomic<uint64_t> rx_kernel_ovfl_v6   {0};
+    std::atomic<uint64_t> rx_kernel_ovfl_icmp {0};
+    std::atomic<uint64_t> rx_kernel_ovfl_icmp6{0};
+    std::atomic<uint64_t> rx_cq_overflow {0};
     std::atomic<uint64_t> rx_truncated   {0};
-    std::atomic<uint64_t> rx_slot_starved{0};  // no free slot on re-arm
+    std::atomic<uint64_t> rx_slot_starved{0};
     static constexpr size_t TARGET_QUEUE_CAP = 2048;
-    std::atomic<uint64_t> rx_enqueued   {0};  // packets handed to a target queue
-    std::atomic<uint64_t> rx_queue_drop {0};  // target queue full → packet dropped
-    std::atomic<uint64_t> rx_ignored    {0};  // TCP frame with no matching target (noise)
+    std::atomic<uint64_t> rx_enqueued   {0};
+    std::atomic<uint64_t> rx_queue_drop {0};
+    std::atomic<uint64_t> rx_ignored    {0};
 
     moodycamel::ConcurrentQueue<RawPacket>* queue_for(uint32_t src_addr) {
         auto it = target_queues.find(src_addr);
@@ -1814,7 +2045,13 @@ struct GlobalRecvCtx {
             if (reader_thread.joinable()) reader_thread.join();
         }
         if (valid) io_uring_queue_exit(&ring);
-        tcp_sock = icmp_sock = tcp6_sock = icmpv6_sock = -1;
+        for (int* fdp : { &tcp_sock, &icmp_sock, &tcp6_sock, &icmpv6_sock }) {
+	    if (*fdp >= 0) {
+		untrack_raw_socket(*fdp);
+		::close(*fdp);
+		*fdp = -1;
+	    }
+	}
     }
     GlobalRecvCtx(const GlobalRecvCtx&)            = delete;
     GlobalRecvCtx& operator=(const GlobalRecvCtx&) = delete;
@@ -1830,10 +2067,6 @@ struct GlobalSendCtx {
     struct io_uring errq_ring_v6{};
     bool            errq_ring_v4_valid = false;
     bool            errq_ring_v6_valid = false;
-
-    // Number of recvmsg(MSG_ERRQUEUE) requests kept in flight at once.
-    // Submitting/harvesting them together instead of one-at-a-time is
-    // what turns O(N) io_uring_submit() syscalls into O(N/depth).
     static constexpr size_t kErrqBatchDepth = 8;
 
     std::mutex   errq_v4_mtx;
@@ -1868,7 +2101,7 @@ std::unique_ptr<GlobalSendCtx> init_global_send_ctx(
     bool   enable_sqpoll,
     int    sock6 = -1,
     int    attach_wq_fd = -1);
-    
+
 struct RTTTracker {
     std::atomic<int>  current_rtt_ms;
     std::atomic<int>  rtt_var_ms;
@@ -1885,10 +2118,10 @@ struct RTTTracker {
             int diff = (current > new_rtt_ms) ? (current - new_rtt_ms) : (new_rtt_ms - current);
 
             int var_current  = rtt_var_ms.load();
-            int var_smoothed = (3 * var_current + diff) / 4;   // beta = 1/4
+            int var_smoothed = (3 * var_current + diff) / 4;
             rtt_var_ms.compare_exchange_weak(var_current, var_smoothed);
 
-            int smoothed = (7 * current + new_rtt_ms) / 8;     // alpha = 1/8 (unchanged)
+            int smoothed = (7 * current + new_rtt_ms) / 8;
             current_rtt_ms.compare_exchange_weak(current, smoothed);
         }
     }
@@ -1896,10 +2129,9 @@ struct RTTTracker {
         if (!has_measurement.load()) return current_rtt_ms.load();
         int base_rtt = current_rtt_ms.load();
         int rttvar   = rtt_var_ms.load();
-        int rto      = base_rtt + g_cong_tune.rto_mult * rttvar;      // Jacobson/Karels RTO
-        rto = std::max(rto, g_cong_tune.dispatch_jitter_floor_ms);    // never let the RTO
-                                                                       // collapse below our own
-                                                                       // batch/coalesce latency
+        int rto      = base_rtt + g_cong_tune.rto_mult * rttvar;
+        rto = std::max(rto, g_cong_tune.dispatch_jitter_floor_ms);
+
         if (retry_count <= 0) return rto;
         if (retry_count == 1) return rto + g_cong_tune.rto_pad1_ms;
         int extra_stages = retry_count - 2;
@@ -1912,7 +2144,7 @@ struct RTTTracker {
 
 RecPross receive_response(const char *dest_ip, std::span<const int> ports, uint32_t local_ip,
                       std::mt19937 &rng, PacketBufferPool &pool, int send_sock,
-                      uint16_t source_port, uint16_t retry_source_port, uint32_t seq_num, uint16_t win_size,
+                      uint16_t source_port, uint32_t seq_num, uint16_t win_size,
                       bool print_individual_closed_filtered, bool print_filtered_if_few,
                       struct io_uring *send_ring, bool fast_scan, size_t batch_size,
                       ScanType scan_type, uint8_t custom_ttl, uint8_t custom_dscp,
@@ -1934,31 +2166,33 @@ RecPross receive_response(const char *dest_ip, std::span<const int> ports, uint3
                       int sock6, const uint8_t* src_ip6,
                       bool want_full_details = true);
 
-class AllProbes; 
+class AllProbes;
 std::unique_ptr<GlobalRecvCtx> init_global_recv_ctx(
     const std::vector<std::string>& target_ips,
     size_t                          rcv_uring_depth,
     int                             user_rcvbuf_size,
-    bool                            enable_sqpoll);
-    
+    bool                            enable_sqpoll,
+    uint16_t                        udp6_dport_lo = 0,
+    uint16_t                        udp6_dport_hi = 0);
+
 void recv_reader_thread_func(GlobalRecvCtx* ctx);
-                     
-void worker_thread(const char *ip, uint32_t local_ip, const char* source_ip, 
-                   const std::vector<int>& ports, std::mt19937 &rng, PacketBufferPool &pool, 
+
+void worker_thread(const char *ip, uint32_t local_ip, const char* source_ip,
+                   const std::vector<int>& ports, std::mt19937 &rng, PacketBufferPool &pool,
                    int send_sock, RecPross &result, size_t main_batch_size, uint32_t seq_num,
-                   uint16_t win_size, int ip_version, bool print_individual_closed_filtered, 
+                   uint16_t win_size, int ip_version, bool print_individual_closed_filtered,
                    bool print_filtered_if_few, struct io_uring *send_ring, bool fast_scan,
-                   ScanType scan_type, uint8_t custom_ttl, uint8_t custom_dscp, 
+                   ScanType scan_type, uint8_t custom_ttl, uint8_t custom_dscp,
                    uint16_t custom_ip_flags, IpIdMode ip_id_mode, uint16_t fixed_ip_id,
                    const TcpBuildOptions& opts,
                    int user_rcvbuf_size = -1,
                    size_t send_uring_depth = 0, size_t rcv_uring_depth = 0,
-                   uint16_t source_port = 0, uint16_t retry_source_port = 0, bool debug_packet = false,
+                   uint16_t source_port = 0, bool debug_packet = false,
                    bool debug_rtt = false, bool debug_wsn = false, bool debug_ttl = false,
                    bool debug_demux = false, bool debug_strack = false,
                    bool debug_send = false,
                    bool frag_out_of_order = false,
-                   bool frag_overlap = false, uint16_t frag_overlap_bytes = 0, 
+                   bool frag_overlap = false, uint16_t frag_overlap_bytes = 0,
                    bool frag_zof = false, const SportRangeConfig& sport_range_cfg = {},const GsportConfig& gsport_cfg = {},
                    int initial_rtt_ms = 290,
                    int port_timeout_min_ms = 5, int port_timeout_max_ms = 700,
@@ -1967,8 +2201,8 @@ void worker_thread(const char *ip, uint32_t local_ip, const char* source_ip,
                    BandwidthConfig bandwidth_config = {}, bool is_threaded = false,GlobalRecvCtx* g_recv = nullptr,
                    GlobalSendCtx* g_send = nullptr,
                    int sock6 = -1, const uint8_t* src_ip6 = nullptr);
-                   
-bool process_response(PortState& state, uint16_t dest_port, 
+
+bool process_response(PortState& state, uint16_t dest_port,
                                    struct tcphdr* tcph, int bytes, struct ip* iph,sockaddr_in& dest, moodycamel::BlockingConcurrentQueue<PacketTask>& packet_queue,ScanType scan_type, bool fast_scan, RecPross& result,
                                    const std::unordered_map<uint16_t, std::string>& service_map,std::chrono::steady_clock::time_point current_time,uint8_t window_scale, uint16_t mss_value, uint32_t timestamp_val,
                                    uint32_t timestamp_ecr_custom, uint16_t nops_count, bool sack_permitted,const std::string& custom_data, uint16_t data_length,
@@ -1976,8 +2210,9 @@ bool process_response(PortState& state, uint16_t dest_port,
                                    bool badsum_value_set, bool use_partial_badsum, const std::string& partial_badsum_type,bool use_tfo_cookie = false, bool tfo_cookie_as_hex = false, bool tfo_cookie_random = false,
                                    const std::string& tfo_cookie_str = "", uint64_t tfo_cookie_num = 0, size_t tfo_cookie_length = 0,std::string* output_buf = nullptr,
                                    sockaddr_in6* dest6_ptr = nullptr);
-                                   
+
 void display_packet_details(const PacketDetails& details, bool debug_enabled);
+void display_udp_packet_details(const PacketDetails& details, bool debug_enabled);
 void display_sent_packet_details(const SentPacketDetails& d, bool debug_enabled);
 void flush_sent_packet_debug();
 
@@ -1986,7 +2221,7 @@ void print_demux_debug(const std::string& target_ip,
                         const std::vector<DemuxDebugEntry>& entries,
                         const DemuxDebugCounters& counts,
                         const std::vector<uint16_t>& open_ports);
-                        
+
 void print_strack_debug(const std::string& target_ip,
                          const std::vector<StrackEntry>& entries,
                          const StrackCounters& counts);
@@ -1995,14 +2230,14 @@ void display_wsn_analysis(const std::unordered_map<uint16_t, PacketDetails>& pac
 
 void display_ttl_analysis(const std::vector<std::pair<int, double>>& rtt_entries,uint8_t sent_ttl, uint8_t received_ttl,const char* ip, bool host_responded);
 void reset_network_disconnect_flag();
-bool send_arp_request(int sock, struct io_uring* ring, const char* ifname, 
-                     uint8_t* src_mac, uint8_t* src_ip, 
+bool send_arp_request(int sock, struct io_uring* ring, const char* ifname,
+                     uint8_t* src_mac, uint8_t* src_ip,
                      const std::vector<uint8_t*>& target_IPs,
                      const EthArpOptions& eth_opts);
 
-bool receive_arp_reply(int sock, struct io_uring* ring, 
+bool receive_arp_reply(int sock, struct io_uring* ring,
                       const std::vector<uint8_t*>& target_IPs,
-                      std::vector<uint8_t*>& macs, 
+                      std::vector<uint8_t*>& macs,
                       const EthArpOptions& eth_opts,
                       int initial_rtt_ms,
                       const char* ifname,
@@ -2012,5 +2247,5 @@ bool receive_arp_reply(int sock, struct io_uring* ring,
                       int min_round_timeout_ms = 20,
                       int max_round_timeout_ms = 1000,
                       std::vector<double>* out_rtt_ms = nullptr);
-                   
+
 #endif

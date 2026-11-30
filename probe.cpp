@@ -19,7 +19,7 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
-
+#include "binproto.hpp"
 
 static char *cp_strndup(const char *s, size_t len) {
     char *r = (char *)malloc(len + 1);
@@ -83,9 +83,6 @@ static bool cstring_unescape(char *str, unsigned int *len) {
     return true;
 }
 
-
-/* ═══════════════════════════ ExcludedPorts ═══════════════════════════ */
-
 bool ExcludedPorts::contains(u16 port, int proto) const {
     const std::vector<u16> *v = nullptr;
     if      (proto == IPPROTO_TCP)  v = &tcp_ports;
@@ -96,16 +93,17 @@ bool ExcludedPorts::contains(u16 port, int proto) const {
 }
 
 void ExcludedPorts::parse(const std::string &spec) {
-    /* Grammar: item (',' item)*, item := [T:|U:|S:] port | port '-' port.
-     * A protocol prefix stays in force for the following items until replaced.
-     * (The previous parser dropped every item after the first one that followed
-     * a comma, e.g. "T:80,443,U:53" kept only 80.) */
-    int forced_proto = -1;                       /* -1 = all protocols */
+
+    int forced_proto = -1;                       
     const char *p = spec.c_str();
 
-    auto add = [&](std::vector<u16> &v, long port) {
+    std::vector<bool> seen_tcp(65536, false), seen_udp(65536, false), seen_sctp(65536, false);
+    for (u16 x : tcp_ports)  seen_tcp[x]  = true;
+    for (u16 x : udp_ports)  seen_udp[x]  = true;
+    for (u16 x : sctp_ports) seen_sctp[x] = true;
+    auto add = [&](std::vector<u16> &v, std::vector<bool> &seen, long port) {
         u16 pp = (u16)port;
-        if (std::find(v.begin(), v.end(), pp) == v.end()) v.push_back(pp);
+        if (!seen[pp]) { seen[pp] = true; v.push_back(pp); }
     };
 
     while (*p) {
@@ -119,7 +117,7 @@ void ExcludedPorts::parse(const std::string &spec) {
             continue;
         }
 
-        if (!isdigit((unsigned char)*p)) { p++; continue; }   /* skip junk, always make progress */
+        if (!isdigit((unsigned char)*p)) { p++; continue; }   
 
         char *ep = nullptr;
         long lo = strtol(p, &ep, 10);
@@ -133,15 +131,12 @@ void ExcludedPorts::parse(const std::string &spec) {
         if (hi > 65535) hi = 65535;
 
         for (long port = lo; port <= hi; port++) {
-            if (forced_proto == IPPROTO_TCP  || forced_proto == -1) add(tcp_ports,  port);
-            if (forced_proto == IPPROTO_UDP  || forced_proto == -1) add(udp_ports,  port);
-            if (forced_proto == IPPROTO_SCTP || forced_proto == -1) add(sctp_ports, port);
+            if (forced_proto == IPPROTO_TCP  || forced_proto == -1) add(tcp_ports,  seen_tcp,  port);
+            if (forced_proto == IPPROTO_UDP  || forced_proto == -1) add(udp_ports,  seen_udp,  port);
+            if (forced_proto == IPPROTO_SCTP || forced_proto == -1) add(sctp_ports, seen_sctp, port);
         }
     }
 }
-
-
-/* ═══════════════════════════ ServiceProbeMatch ═══════════════════════ */
 
 ServiceProbeMatch::ServiceProbeMatch() = default;
 
@@ -214,9 +209,6 @@ bool ServiceProbeMatch::nextTemplate(const char **matchtext,
     return true;
 }
 
-/* True if the pattern has an alternation ('|') outside any group or class. A
- * literal prefix must not be extracted from such a pattern: "^abc|def" can match
- * "def" anywhere. */
 static bool has_toplevel_alternation(const char *p) {
     int depth = 0;
     bool in_class = false;
@@ -262,12 +254,11 @@ static bool extract_anchor_literal_prefix(const char *pattern, bool caseless,
                 }
                 default:
                     if (ispunct((unsigned char)n)) { lit += n; p += 2; continue; }
-                    return false;   // \d \s \w \b etc. — genuinely not literal
+                    return false;
             }
         }
         if (strchr(".^$*+?()[]{}|", c)) {
-            /* A quantifier that allows zero repetitions applies to the character
-             * just before it, so that character is not guaranteed to be present. */
+
             if ((c == '*' || c == '?' || c == '{') && !lit.empty()) lit.pop_back();
             break;
         }
@@ -320,7 +311,6 @@ void ServiceProbeMatch::init(const char *matchtext, int lineno) {
     }
     has_prefix_filter_ = extract_anchor_literal_prefix(matchstr_, flag_i_, prefix_literal_);
 
-    /* Version templates: p/ v/ i/ h/ o/ d/ cpe:/ */
     char *tmp = nullptr;
     while (nextTemplate(&matchtext, modestr, &tmp, flags, lineno)) {
         char **dest = nullptr;
@@ -370,7 +360,6 @@ char *ServiceProbeMatch::transformCPE(const char *s) {
     return r;
 }
 
-/* ── SubstArgs for $CMD(...) parsing ───────────────────────────── */
 struct SubstArgs {
     int  num_args = 0;
     enum class Type { None, String, Int } types[5] = {};
@@ -432,7 +421,7 @@ static char *empty_cstr() {
 }
 
 char *ServiceProbeMatch::substVar(const char *tmplvar, const char **tmplvarend,
-                                   const u8 *subject, size_t /*subjectlen*/,
+                                   const u8 *subject, size_t,
                                    pcre2_match_data *md) {
     if (*tmplvar != '$') return nullptr;
     tmplvar++;
@@ -540,11 +529,11 @@ int ServiceProbeMatch::doTmplSubst(const u8 *subject, size_t subjectlen,
         const char *dollar = strchr(src, '$');
         if (!dollar) {
             int rem = (int)strlen(src);
-            if (dst + rem >= outend) return -1;
+            if ((ptrdiff_t)rem >= outend - dst) return -1;
             memcpy(dst, src, rem); dst += rem; break;
         }
         int litlen = (int)(dollar - src);
-        if (dst + litlen >= outend) return -1;
+        if ((ptrdiff_t)litlen >= outend - dst) return -1;
         memcpy(dst, src, litlen); dst += litlen; src = dollar;
 
         const char *varend = nullptr;
@@ -558,14 +547,12 @@ int ServiceProbeMatch::doTmplSubst(const u8 *subject, size_t subjectlen,
         }
 
         int slen = (int)strlen(subst);
-        if (dst + slen >= outend) { free(subst); return -1; }
+        if ((ptrdiff_t)slen >= outend - dst) { free(subst); return -1; }
         memcpy(dst, subst, slen); free(subst); dst += slen;
         src = varend;
     }
     *dst = '\0';
 
-    /* Strip trailing whitespace and commas (index-based: never forms a pointer
-     * before the start of the buffer). */
     size_t n = (size_t)(dst - out);
     while (n > 0 && (isspace((unsigned char)out[n - 1]) || out[n - 1] == ',')) out[--n] = '\0';
     return 0;
@@ -613,7 +600,7 @@ int ServiceProbeMatch::fillVersionStr(const u8 *subject, size_t subjectlen,
             continue;
         }
 
-        const int prefix_len = 5; /* strlen("cpe:/") */
+        const int prefix_len = 5; 
         int body_len = (int)strlen(body);
         if (prefix_len + body_len < dlen) {
             memcpy(dest, "cpe:/", prefix_len);
@@ -629,11 +616,7 @@ int ServiceProbeMatch::fillVersionStr(const u8 *subject, size_t subjectlen,
 
 static constexpr int kJitAfterHits = 2;
 
-/* ── PCRE2 arena allocator ──────────────────────────────────────────
- * Compiled patterns live for the whole process and are never individually
- * released, so a bump allocator keeps them contiguous and cheap. Anything that
- * does not fit (or any pointer outside the arena) falls back to malloc/free. */
-static char         g_pcre2_arena[64 * 1024 * 1024];
+alignas(64) static char g_pcre2_arena[64 * 1024 * 1024];
 static size_t       g_pcre2_arena_used = 0;
 static std::mutex   g_pcre2_arena_mu;
 
@@ -681,8 +664,7 @@ bool ServiceProbeMatch::ensureCompiled() {
     PCRE2_SIZE erroffset = 0;
     regex_ = compile_pattern(matchstr_, flag_i_, flag_s_, &errcode, &erroffset);
     if (!regex_) {
-        /* A bad pattern in the probe file must not take the scanner down from a
-         * worker thread: report it once and treat the template as never matching. */
+
         PCRE2_UCHAR msg[256] = {};
         pcre2_get_error_message(errcode, msg, sizeof(msg));
         logError("illegal regex on line %d (offset %zu): %s -- template disabled: '%s'",
@@ -698,7 +680,7 @@ void ServiceProbeMatch::maybeJitCompile() {
     if (jit_attempted_.load(std::memory_order_acquire)) return;
 
     int hits = hit_count_.fetch_add(1, std::memory_order_relaxed) + 1;
-    if (hits <= kJitAfterHits) return;   // cheap to interpret -- not worth JIT yet
+    if (hits <= kJitAfterHits) return;
 
     std::lock_guard<std::mutex> lock(jit_compile_mu_);
     if (jit_attempted_.load(std::memory_order_relaxed)) return;
@@ -708,7 +690,7 @@ void ServiceProbeMatch::maybeJitCompile() {
     pcre2_code *jc = compile_pattern(matchstr_, flag_i_, flag_s_, &errcode, &erroffset);
     if (jc) {
         if (pcre2_jit_compile(jc, PCRE2_JIT_COMPLETE) == 0)
-            jit_regex_.store(jc, std::memory_order_release);   // publish only a finished object
+            jit_regex_.store(jc, std::memory_order_release);
         else
             pcre2_code_free(jc);
     }
@@ -767,7 +749,7 @@ const MatchDetails *ServiceProbeMatch::testMatch(const u8 *buf, int buflen) {
     if (pcre2_code *jc = jit_regex_.load(std::memory_order_acquire)) {
         rc = pcre2_jit_match(jc, (PCRE2_SPTR8)buf, (PCRE2_SIZE)buflen,
                              0, 0, scratch.mdata, scratch.mctx);
-        if (rc == PCRE2_ERROR_JIT_STACKLIMIT)       // fall back to the interpreter
+        if (rc == PCRE2_ERROR_JIT_STACKLIMIT)
             rc = pcre2_match(regex_, (PCRE2_SPTR8)buf, (PCRE2_SIZE)buflen,
                              0, 0, scratch.mdata, scratch.mctx);
     } else {
@@ -799,9 +781,6 @@ const MatchDetails *ServiceProbeMatch::testMatch(const u8 *buf, int buflen) {
     scratch.md_return_.serviceName = servicename_;
     return &scratch.md_return_;
 }
-
-
-/* ═══════════════════════════ ServiceProbe ════════════════════════════ */
 
 ServiceProbe::ServiceProbe() { memset(fallbacks, 0, sizeof(fallbacks)); }
 
@@ -840,7 +819,7 @@ void ServiceProbe::setProbeDetails(char *pd, int lineno) {
         fatal("Parse error on line %d: probe string must begin with 'q'", lineno);
     ++pd;
     char delim = *pd;
-    if (delim == '\0')   /* previously read one byte past the terminator */
+    if (delim == '\0')   
         fatal("Parse error on line %d: missing probe string delimiter", lineno);
     ++pd;
     char *ep = strchr(pd, delim);
@@ -850,8 +829,7 @@ void ServiceProbe::setProbeDetails(char *pd, int lineno) {
     if (!cstring_unescape(pd, &slen))
         fatal("Parse error on line %d: bad probe string escaping", lineno);
     setProbeString((const u8 *)pd, (int)slen);
-    /* Trailing options such as "no-payload" are accepted and ignored: nothing in
-     * this scanner sends probes as UDP payloads. */
+
 }
 
 void ServiceProbe::setPortVector(std::vector<u16> *portv,
@@ -899,7 +877,7 @@ void ServiceProbe::addMatch(const char *matchline, int lineno) {
     m->init(matchline, lineno);
     const char *sn = m->getName();
     ServiceProbeMatch *raw = m.get();
-    matches_.push_back(raw);       // may throw; m still owns raw until release()
+    matches_.push_back(raw);
     m.release();
     if (!serviceIsPossible(sn)) detectedServices_.push_back(sn);
 }
@@ -927,9 +905,6 @@ const MatchDetails *ServiceProbe::testMatch(const u8 *buf, int buflen) {
     }
     return nullptr;
 }
-
-
-/* ═══════════════════════════ AllProbes ═══════════════════════════════ */
 
 AllProbes::AllProbes()  = default;
 AllProbes::~AllProbes() { for (auto *p : probes) delete p; delete nullProbe; }
@@ -1026,16 +1001,13 @@ void AllProbes::buildPortIndex() {
     }
 }
 
-
-/* ═══════════════════════ probe file parser ═══════════════════════════ */
-
 namespace {
 struct MmapGuard {
     void  *addr = nullptr;
     size_t len  = 0;
     ~MmapGuard() { if (addr && addr != MAP_FAILED && len) munmap(addr, len); }
 };
-} // namespace
+}
 
 void parse_nmap_service_probe_file(AllProbes *AP, const char *filename) {
     int fd = open(filename, O_RDONLY | O_CLOEXEC);
@@ -1066,7 +1038,6 @@ void parse_nmap_service_probe_file(AllProbes *AP, const char *filename) {
     char *end    = cursor + filesize;
 
     int  lineno = 0;
-    /* unique_ptr: a parse error (fatal() throws) no longer leaks the half-built probe */
     std::unique_ptr<ServiceProbe> newProbe;
 
     auto finishProbe = [&]() {
@@ -1090,8 +1061,7 @@ void parse_nmap_service_probe_file(AllProbes *AP, const char *filename) {
         cursor = nl ? nl + 1 : end;
         if (nl) *nl = '\0';
         else if (end > (char *)mapped) {
-            /* last line without a trailing newline: it is not NUL-terminated inside
-             * the mapping, so work on a private copy */
+
             static thread_local std::string lastline;
             lastline.assign(line, (size_t)(end - line));
             line = &lastline[0];
@@ -1147,9 +1117,6 @@ void parse_nmap_service_probe_file(AllProbes *AP, const char *filename) {
     finishProbe();
     AP->compileFallbacks();
 }
-
-
-/* ═══════════════════════════ ServiceNFO ══════════════════════════════ */
 
 ServiceNFO::~ServiceNFO() {
     free(servicefp_);
@@ -1258,23 +1225,17 @@ const char *ServiceNFO::getFingerprint(int *flen) {
     return servicefp_;
 }
 
-
-/* ═══════════════════════════ ProbeEngine ═════════════════════════════ */
-
 ProbeEngine::ProbeEngine(AllProbes *ap, int vi)
     : ap_(ap), version_intensity_(std::clamp(vi, 1, MAX_VERSION_INTENSITY)) {}
 
 bool ProbeEngine::processMatch(const MatchDetails *md, ServiceNFO *svc) {
     if (!md || !md->serviceName) return false;
 
-    /* A second soft match never replaces the first one. */
     if (md->isSoft && svc->probe_matched) return false;
 
     svc->probe_matched    = md->serviceName;
     svc->softMatchFound   = md->isSoft;
 
-    /* Start from a clean slate: a hard match that follows a soft one must not
-     * inherit product/version fields the hard match did not set itself. */
     svc->clearMatchFields();
 
     auto copyField = [](char *dst, size_t dlen, const char *src) {
@@ -1311,8 +1272,6 @@ bool ProbeEngine::scanThroughTunnel(ServiceNFO *svc) {
       && strcmp(svc->probe_matched, "dtls") != 0))
         return false;
 
-    /* Matched "ssl": the real service is inside the tunnel, so restart matching
-     * from scratch with the SSL probe set. */
     svc->tunnel         = ServiceTunnel::SSL;
     svc->probe_matched  = nullptr;
     svc->softMatchFound = false;
@@ -1361,7 +1320,6 @@ ScanResult ProbeEngine::matchResponse(u16 port, int proto,
     svc.version_intensity = version_intensity_;
 
     if (!data || datalen <= 0) {
-        /* tcpwrapped: TCP peer accepted and then closed at once, sending nothing. */
         if (proto == IPPROTO_TCP && ctx.closed_without_data && ctx.elapsed_ms >= 0) {
             const int limit = ap_->nullProbe ? ap_->nullProbe->getTcpWrappedMs() : DEFAULT_TCPWRAPPEDMS;
             if (ctx.elapsed_ms < limit) {
@@ -1375,11 +1333,9 @@ ScanResult ProbeEngine::matchResponse(u16 port, int proto,
         return buildResult(&svc);
     }
 
-    /* The probe that actually produced this response gets its own match list first. */
     ServiceProbe *hinted = nullptr;
     if (ctx.probe_name && *ctx.probe_name) hinted = ap_->getProbeByName(ctx.probe_name, proto);
 
-    /* Tries one probe's match list (and its fallbacks); true only on a HARD match. */
     auto tryProbeSet = [&](ServiceProbe *probe) -> bool {
         if (!probe) return false;
         const MatchDetails *md = nullptr;
@@ -1391,22 +1347,35 @@ ScanResult ProbeEngine::matchResponse(u16 port, int proto,
             md = nullptr;
         }
         if (!md) return false;
-        return processMatch(md, &svc);   // copies out of the per-thread scratch right away
+        return processMatch(md, &svc);   
+    };
+    auto enrichFromDecoder = [&]() -> bool {
+        if (svc.probe_matched && !svc.softMatchFound &&
+            (*svc.product_matched || *svc.version_matched || *svc.extrainfo_matched))
+            return false;                                 
+        binproto::Decoded bd;
+        if (!binproto::decode(proto, port, data, (size_t)datalen, bd)) return false;
+        if (!svc.probe_matched || svc.softMatchFound) {   
+            svc.probe_matched  = bd.service;
+            svc.softMatchFound = false;
+            svc.clearMatchFields();
+        }                                                  
+        if (!*svc.product_matched)   strncpy(svc.product_matched,   bd.product,   sizeof(svc.product_matched)   - 1);
+        if (!*svc.version_matched)   strncpy(svc.version_matched,   bd.version,   sizeof(svc.version_matched)   - 1);
+        if (!*svc.extrainfo_matched) strncpy(svc.extrainfo_matched, bd.extrainfo, sizeof(svc.extrainfo_matched) - 1);
+        return true;
     };
 
-    /* 0. the probe that generated this response */
     if (hinted && tryProbeSet(hinted)) {
         if (!scanThroughTunnel(&svc)) goto done_hard;
     }
 
-    /* 1. NULL probe — always tried first for TCP, no port filter */
     if (proto == IPPROTO_TCP && ap_->nullProbe && ap_->nullProbe != hinted) {
         if (tryProbeSet(ap_->nullProbe)) {
             if (!scanThroughTunnel(&svc)) goto done_hard;
         }
     }
 
-    /* 2. probes that explicitly list this port (for this tunnel type) */
     for (auto *probe : ap_->probesForPort(proto, svc.tunnel, port)) {
         if (probe == hinted) continue;
         if (svc.softMatchFound && !probe->serviceIsPossible(svc.probe_matched)) continue;
@@ -1416,11 +1385,10 @@ ScanResult ProbeEngine::matchResponse(u16 port, int proto,
     }
     if (svc.probe_matched && !svc.softMatchFound) goto done_hard;
 
-    /* 3. all other probes, limited by rarity / soft-match service */
     for (auto *probe : ap_->probes) {
         if (probe->getProtocol() != proto) continue;
         if (probe == hinted) continue;
-        if (probe->portIsProbable(svc.tunnel, port)) continue;   // already done in step 2
+        if (probe->portIsProbable(svc.tunnel, port)) continue;
         if (!svc.softMatchFound && probe->getRarity() > version_intensity_) continue;
         if (svc.softMatchFound && version_intensity_ < 9
             && !probe->serviceIsPossible(svc.probe_matched)) continue;
@@ -1429,7 +1397,6 @@ ScanResult ProbeEngine::matchResponse(u16 port, int proto,
         }
     }
 
-    /* 4. UDP probes that list this port as DTLS (sslports) */
     if (proto == IPPROTO_UDP && svc.tunnel == ServiceTunnel::NONE) {
         for (auto *probe : ap_->probes) {
             if (probe->getProtocol() != IPPROTO_UDP) continue;
@@ -1441,7 +1408,19 @@ ScanResult ProbeEngine::matchResponse(u16 port, int proto,
             svc.tunnel = ServiceTunnel::NONE;
         }
     }
-
+    if (!svc.probe_matched) {
+        binproto::Decoded bd;
+        if (binproto::decode(proto, port, data, (size_t)datalen, bd)) {
+            svc.probe_matched = bd.service;           
+            svc.softMatchFound = false;
+            svc.clearMatchFields();
+            strncpy(svc.product_matched,   bd.product,   sizeof(svc.product_matched)   - 1);
+            strncpy(svc.version_matched,   bd.version,   sizeof(svc.version_matched)   - 1);
+            strncpy(svc.extrainfo_matched, bd.extrainfo, sizeof(svc.extrainfo_matched) - 1);
+            goto done_hard;
+        }
+    }
+    if (enrichFromDecoder()) goto done_hard;
     svc.probe_state = svc.softMatchFound ? ProbeState::FINISHED_SOFTMATCHED
                                          : ProbeState::FINISHED_NOMATCH;
     if (svc.probe_state == ProbeState::FINISHED_NOMATCH)
@@ -1449,6 +1428,7 @@ ScanResult ProbeEngine::matchResponse(u16 port, int proto,
     return buildResult(&svc);
 
 done_hard:
+    enrichFromDecoder();                     
     svc.probe_state = ProbeState::FINISHED_HARDMATCHED;
     return buildResult(&svc);
 }

@@ -36,6 +36,7 @@
 #include <vector>
 #include <string>
 #include <cerrno>
+#include <bitset>
 #include "dns_enum.hpp"
 
 bool custom_dns_configured();
@@ -53,54 +54,74 @@ static inline uint64_t process_scalar_remainder(const uint8_t* data, int len) {
         len -= 2;
     }
     if (len > 0) {
-        sum += static_cast<uint16_t>(*data) << 8;
+        uint16_t word = 0;
+        std::memcpy(&word, data, 1);
+        sum += word;
     }
     return sum;
 }
+
+#ifdef __AVX2__
+static inline uint64_t sum_words_avx2(const uint8_t* data, size_t len) {
+    const __m256i zero = _mm256_setzero_si256();
+    uint64_t total = 0;
+    while (len > 0) {
+        size_t block = len < 262144 ? len : 262144;
+        __m256i acc = zero;
+        for (size_t i = 0; i < block; i += 32) {
+            __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(data + i));
+            acc = _mm256_add_epi32(acc, _mm256_unpacklo_epi16(v, zero));
+            acc = _mm256_add_epi32(acc, _mm256_unpackhi_epi16(v, zero));
+        }
+        uint32_t lanes[8];
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(lanes), acc);
+        for (int k = 0; k < 8; ++k) total += lanes[k];
+        data += block;
+        len -= block;
+    }
+    return total;
+}
+#endif
+
+#ifdef __SSE2__
+static inline uint64_t sum_words_sse2(const uint8_t* data, size_t len) {
+    const __m128i zero = _mm_setzero_si128();
+    uint64_t total = 0;
+    while (len > 0) {
+        size_t block = len < 131072 ? len : 131072;
+        __m128i acc = zero;
+        for (size_t i = 0; i < block; i += 16) {
+            __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(data + i));
+            acc = _mm_add_epi32(acc, _mm_unpacklo_epi16(v, zero));
+            acc = _mm_add_epi32(acc, _mm_unpackhi_epi16(v, zero));
+        }
+        uint32_t lanes[4];
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(lanes), acc);
+        for (int k = 0; k < 4; ++k) total += lanes[k];
+        data += block;
+        len -= block;
+    }
+    return total;
+}
+#endif
 
 unsigned short checksum(void *b, int len) {
     const uint8_t* data = static_cast<const uint8_t*>(b);
     uint64_t sum = 0;
 
-#ifdef __AVX2__
-
+#if defined(__AVX2__)
     if (len >= 32) {
-        __m256i zero = _mm256_setzero_si256();
-        __m256i sum_vec = _mm256_setzero_si256();
-        int avx2_len = len - (len % 32);
-
-        for (int i = 0; i < avx2_len; i += 32) {
-            __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(data + i));
-            __m256i sum_part = _mm256_sad_epu8(v, zero);
-            sum_vec = _mm256_add_epi64(sum_vec, sum_part);
-        }
-
-        sum += _mm256_extract_epi64(sum_vec, 0);
-        sum += _mm256_extract_epi64(sum_vec, 1);
-        sum += _mm256_extract_epi64(sum_vec, 2);
-        sum += _mm256_extract_epi64(sum_vec, 3);
-
-        data += avx2_len;
-        len -= avx2_len;
+        int simd_len = len - (len % 32);
+        sum += sum_words_avx2(data, static_cast<size_t>(simd_len));
+        data += simd_len;
+        len -= simd_len;
     }
 #elif defined(__SSE2__)
-
     if (len >= 16) {
-        __m128i zero = _mm_setzero_si128();
-        __m128i sum_vec = _mm_setzero_si128();
-        int sse2_len = len - (len % 16);
-
-        for (int i = 0; i < sse2_len; i += 16) {
-            __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(data + i));
-            __m128i sum_part = _mm_sad_epu8(v, zero);
-            sum_vec = _mm_add_epi64(sum_vec, sum_part);
-        }
-
-        sum += _mm_extract_epi64(sum_vec, 0);
-        sum += _mm_extract_epi64(sum_vec, 1);
-
-        data += sse2_len;
-        len -= sse2_len;
+        int simd_len = len - (len % 16);
+        sum += sum_words_sse2(data, static_cast<size_t>(simd_len));
+        data += simd_len;
+        len -= simd_len;
     }
 #endif
 
@@ -113,69 +134,104 @@ unsigned short checksum(void *b, int len) {
     return static_cast<uint16_t>(~sum);
 }
 
+bool read_file_fully(int fd, size_t max_bytes, std::string& out) {
+    out.clear();
+    char chunk[65536];
+    for (;;) {
+        ssize_t n = ::read(fd, chunk, sizeof(chunk));
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            out.clear();
+            return false;
+        }
+        if (n == 0) return true;
+        if (out.size() + static_cast<size_t>(n) > max_bytes) {
+            out.clear();
+            errno = EFBIG;
+            return false;
+        }
+        out.append(chunk, static_cast<size_t>(n));
+    }
+}
+static bool is_safe_ifname(const std::string& n) {
+    if (n.empty() || n.size() >= IFNAMSIZ || n == "." || n == "..") return false;
+    for (unsigned char c : n)
+        if (c == '/' || c == 0 || std::isspace(c)) return false;
+    return true;
+}
+
+static int parse_port_number(const std::string& s) {
+    if (s.empty() || s.size() > 5) return -1;
+    int v = 0;
+    for (unsigned char c : s) {
+        if (c < '0' || c > '9') return -1;
+        v = v * 10 + (c - '0');
+    }
+    return (v >= 1 && v <= 65535) ? v : -1;
+}
+
+static void trim_ws(std::string& s) {
+    s.erase(0, s.find_first_not_of(" \t"));
+    s.erase(s.find_last_not_of(" \t") + 1);
+}
+
 std::vector<int> parse_ports(const std::string &port_spec) {
     std::vector<int> ports;
+    std::bitset<65536> seen;
     std::stringstream ss(port_spec);
     std::string token;
 
     while (std::getline(ss, token, ',')) {
-        token.erase(0, token.find_first_not_of(" \t"));
-        token.erase(token.find_last_not_of(" \t") + 1);
+        trim_ws(token);
         if (token.empty()) {
             std::cerr << "Empty port specification ignored\n";
             continue;
         }
 
-        size_t dash_pos = token.find('-');
-        if (dash_pos != std::string::npos) {
-            try {
-                int start_port = std::stoi(token.substr(0, dash_pos));
-                int end_port = std::stoi(token.substr(dash_pos + 1));
-
-                if (start_port > 0 && start_port <= 65535 && end_port > 0 && end_port <= 65535 && start_port <= end_port) {
-                    ports.reserve(ports.size() + (end_port - start_port + 1));
-                    for (int port = start_port; port <= end_port; ++port) {
-                        ports.push_back(port);
-                    }
-                } else {
-                    if (start_port <= 0 || start_port > 65535)
-                        std::cerr << "Start port out of range (1-65535): " << start_port << std::endl;
-                    else if (end_port <= 0 || end_port > 65535)
-                        std::cerr << "End port out of range (1-65535): " << end_port << std::endl;
-                    else
-                        std::cerr << "Invalid range (start > end): " << token << std::endl;
-                }
-            } catch (const std::exception &e) {
-                std::cerr << "Invalid port range format: " << token << " (" << e.what() << ")\n";
+        const size_t dash_pos = token.find('-');
+        if (dash_pos == std::string::npos) {
+            const int port = parse_port_number(token);
+            if (port < 0) {
+                std::cerr << "Invalid port (expected 1-65535): " << token << std::endl;
+                return ports;
             }
-        } else {
-            try {
-                int port = std::stoi(token);
-                if (port > 0 && port <= 65535) {
-                    ports.push_back(port);
-                } else {
-                    std::cerr << "Port out of range (1-65535): " << port << std::endl;
-                }
-            } catch (const std::exception &e) {
-                std::cerr << "Invalid port number: " << token << " (" << e.what() << ")\n";
-            }
+            seen.set(static_cast<size_t>(port));
+            continue;
         }
+
+        std::string lo = token.substr(0, dash_pos);
+        std::string hi = token.substr(dash_pos + 1);
+        trim_ws(lo);
+        trim_ws(hi);
+        const int start_port = parse_port_number(lo);
+        const int end_port   = parse_port_number(hi);
+        if (start_port < 0 || end_port < 0) {
+            std::cerr << "Invalid port range (expected N-M, ports 1-65535): " << token << std::endl;
+            return ports;
+        }
+        if (start_port > end_port) {
+            std::cerr << "Invalid range (start > end): " << token << std::endl;
+            return ports;
+        }
+        for (int p = start_port; p <= end_port; ++p)
+            seen.set(static_cast<size_t>(p));
     }
 
-    if (ports.empty()) {
+    if (seen.none()) {
         std::cerr << "No valid ports parsed from: " << port_spec << std::endl;
         return ports;
     }
-
-    std::sort(ports.begin(), ports.end());
-    ports.erase(std::unique(ports.begin(), ports.end()), ports.end());
+    ports.reserve(seen.count());
+    for (int p = 1; p <= 65535; ++p)
+        if (seen.test(static_cast<size_t>(p))) ports.push_back(p);
     return ports;
 }
 
-std::vector<int> read_ports_from_file(const std::string& filename) {
+std::vector<int> read_ports_from_file(const std::string& filename, bool trusted_system_file) {
     std::vector<int> ports;
+    constexpr size_t kMaxPortsFileBytes = 1024 * 1024;  
 
-    int fd = open(filename.c_str(), O_RDONLY);
+    int fd = open(filename.c_str(), O_RDONLY | O_CLOEXEC | O_NOCTTY | O_NONBLOCK);
     if (fd < 0) {
         std::cerr << "Failed to open " << filename << ": " << strerror(errno) << std::endl;
         return ports;
@@ -187,64 +243,89 @@ std::vector<int> read_ports_from_file(const std::string& filename) {
 
     struct stat st;
     if (fstat(fd, &st) < 0) {
-        std::cerr << "Failed to get file size for " << filename
-                  << ": " << strerror(errno) << std::endl;
+        std::cerr << "Failed to stat " << filename << ": " << strerror(errno) << std::endl;
+        return ports;
+    }
+    if (!S_ISREG(st.st_mode)) {
+        std::cerr << filename << " is not a regular file\n";
         return ports;
     }
     if (st.st_size == 0) {
         std::cerr << filename << " is empty" << std::endl;
         return ports;
     }
-
-    size_t file_size = static_cast<size_t>(st.st_size);
-    void* mapped = mmap(nullptr, file_size, PROT_READ, MAP_PRIVATE | MAP_POPULATE, fd, 0);
-    if (mapped == MAP_FAILED) {
-        std::cerr << "mmap failed: " << strerror(errno) << std::endl;
+    if (static_cast<uint64_t>(st.st_size) > kMaxPortsFileBytes) {
+        std::cerr << filename << " is too large for a ports file (max 1 MiB)\n";
         return ports;
     }
-    struct MapGuard {
-        void* ptr; size_t size;
-        ~MapGuard() { if (ptr != MAP_FAILED) munmap(ptr, size); }
-    } map_guard{mapped, file_size};
-
-    ports.reserve((file_size / 7) + 100);
-    const char* data    = static_cast<const char*>(mapped);
-    const char* end     = data + file_size;
-    const char* current = data;
-
-    while (current < end) {
-        while (current < end &&
-               (*current == ' ' || *current == '\t' || *current == '\r')) ++current;
-        if (current >= end) break;
-
-        const char* num_start = current;
-        while (current < end && *current >= '0' && *current <= '9') ++current;
-
-        if (current > num_start) {
-            int port  = 0;
-            bool valid = true;
-            for (const char* p = num_start; p < current && valid; ++p) {
-                if (port > 65535 / 10) { valid = false; break; }
-                port = port * 10 + (*p - '0');
-                if (port > 65535) { valid = false; break; }
-            }
-            if (valid && port > 0) {
-                ports.push_back(port);
-            } else if (current - num_start > 0) {
-                std::cerr << "Port out of range in " << filename << ": "
-                          << std::string(num_start, current - num_start) << std::endl;
-            }
+    if (trusted_system_file) {
+        if ((st.st_uid != 0 && st.st_uid != geteuid()) || (st.st_mode & (S_IWGRP | S_IWOTH))) {
+            std::cerr << "Refusing " << filename
+                      << ": must be owned by root and not group/world-writable\n";
+            return ports;
         }
-        while (current < end && *current != '\n') ++current;
-        if (current < end) ++current;
     }
 
-    if (ports.empty()) {
+    std::string file_buf;
+    if (!read_file_fully(fd, kMaxPortsFileBytes, file_buf)) {
+        std::cerr << "Failed to read " << filename
+                  << " (unreadable or larger than 1 MiB)" << std::endl;
+        return ports;
+    }
+
+    const char* current = file_buf.data();
+    const char* end     = current + file_buf.size();
+    std::bitset<65536> seen;
+    size_t line_no = 0, skipped = 0;
+    constexpr size_t kMaxDiag = 10;
+
+    while (current < end) {
+        ++line_no;
+        const char* line_end = static_cast<const char*>(
+            memchr(current, '\n', static_cast<size_t>(end - current)));
+        if (!line_end) line_end = end;
+        const char* p = current;
+        current = (line_end < end) ? line_end + 1 : end;
+
+        while (p < line_end && (*p == ' ' || *p == '\t' || *p == '\r')) ++p;
+        if (p == line_end || *p == '#') continue;              
+
+        const char* num_start = p;
+        int port = 0;
+        while (p < line_end && *p >= '0' && *p <= '9') {
+            if (port <= 65535) port = port * 10 + (*p - '0');  
+            ++p;
+        }
+        bool valid = (p > num_start) && port >= 1 && port <= 65535;
+
+        if (valid && !trusted_system_file) {
+            const char* t = p;
+            while (t < line_end && (*t == ' ' || *t == '\t' || *t == '\r')) ++t;
+            if (t < line_end && *t != '#') valid = false;
+        }
+
+        if (!valid) {
+            if (!trusted_system_file) {
+                std::cerr << "Invalid entry on line " << line_no << " of " << filename
+                          << " (expected one port 1-65535 per line, optional '# comment')\n";
+                return std::vector<int>{};                     
+            }
+            if (++skipped <= kMaxDiag)
+                std::cerr << "Skipping invalid line " << line_no << " in " << filename << "\n";
+            continue;
+        }
+        seen.set(static_cast<size_t>(port));
+    }
+    if (skipped > kMaxDiag)
+        std::cerr << "(" << (skipped - kMaxDiag) << " more invalid lines in " << filename << ")\n";
+
+    if (seen.none()) {
         std::cerr << "No valid ports found in " << filename << std::endl;
         return ports;
     }
-    std::sort(ports.begin(), ports.end());
-    ports.erase(std::unique(ports.begin(), ports.end()), ports.end());
+    ports.reserve(seen.count());
+    for (int p = 1; p <= 65535; ++p)
+        if (seen.test(static_cast<size_t>(p))) ports.push_back(p);
     return ports;
 }
 
@@ -504,7 +585,8 @@ std::string format_ipv6(const uint8_t* ip6) {
 }
 
 static bool load_services_file(const std::string& filename,
-                               std::unordered_map<uint16_t, std::string>& service_map) {
+                               std::unordered_map<uint16_t, std::string>& service_map,
+                               bool udp) {
 
     int fd = open(filename.c_str(), O_RDONLY);
     if (fd < 0) {
@@ -526,15 +608,13 @@ static bool load_services_file(const std::string& filename,
         return false;
     }
     size_t file_size = static_cast<size_t>(st.st_size);
-    void* mapped = mmap(nullptr, file_size, PROT_READ, MAP_PRIVATE | MAP_POPULATE, fd, 0);
-    if (mapped == MAP_FAILED) {
-        std::cerr << "mmap failed for services file: " << strerror(errno) << std::endl;
+    std::string file_buf;
+    if (!read_file_fully(fd, (size_t)16 * 1024 * 1024, file_buf) || file_buf.empty()) {
+        std::cerr << "Failed to read services file (unreadable, empty or > 16 MiB)\n";
         return false;
     }
-    struct MapGuard {
-        void* ptr; size_t size;
-        ~MapGuard() { munmap(ptr, size); }
-    } map_guard{mapped, file_size};
+    file_size = file_buf.size();
+    const void* mapped = file_buf.data();
 
     service_map.reserve(20000);
     const char *data = static_cast<const char*>(mapped);
@@ -578,46 +658,55 @@ static bool load_services_file(const std::string& filename,
             line_start = next_line;
             continue;
         }
-        bool is_tcp = false;
+        if (ptr < line_end && *ptr == '-') {
+            line_start = next_line;
+            continue;
+        }
+        bool proto_match = false;
         if (ptr < line_end && *ptr == '/') {
             ptr++;
-            const char *proto_start = ptr;
-            while (ptr < line_end && *ptr != '\t' && *ptr != ' ') {
+        } else {
+            while (ptr < line_end && (*ptr == '\t' || *ptr == ' ')) {
                 ptr++;
             }
-            std::string_view protocol(proto_start, ptr - proto_start);
-            if (protocol == "tcp") is_tcp = true;
         }
-        if (is_tcp) {
-            service_map[static_cast<uint16_t>(port)] = std::string(service_name);
+        const char *proto_start = ptr;
+        while (ptr < line_end && *ptr != '\t' && *ptr != ' ') {
+            ptr++;
+        }
+        std::string_view protocol(proto_start, ptr - proto_start);
+        if (protocol == (udp ? "udp" : "tcp")) proto_match = true;
+        if (proto_match) {
+            service_map.emplace(static_cast<uint16_t>(port), std::string(service_name));
         }
         line_start = next_line;
     }
     return true;
 }
 
-const std::unordered_map<uint16_t, std::string>& read_services_from_file(const std::string &filename) {
+const std::unordered_map<uint16_t, std::string>& read_services_from_file(const std::string &filename, bool udp) {
     static std::mutex cache_mutex;
     static std::unordered_map<std::string, std::unordered_map<uint16_t, std::string>> cache;
     static std::unordered_map<std::string, std::chrono::steady_clock::time_point> last_fail;
     static const std::unordered_map<uint16_t, std::string> empty_map;
     constexpr std::chrono::seconds kRetryAfter{5};
 
+    const std::string key = filename + (udp ? "|udp" : "|tcp");
     std::lock_guard<std::mutex> lk(cache_mutex);
-    auto found = cache.find(filename);
+    auto found = cache.find(key);
     if (found != cache.end()) return found->second;
 
     const auto now = std::chrono::steady_clock::now();
-    auto failed = last_fail.find(filename);
+    auto failed = last_fail.find(key);
     if (failed != last_fail.end() && (now - failed->second) < kRetryAfter) return empty_map;
 
     std::unordered_map<uint16_t, std::string> parsed;
-    if (!load_services_file(filename, parsed)) {
-        last_fail[filename] = now;
+    if (!load_services_file(filename, parsed, udp)) {
+        last_fail[key] = now;
         return empty_map;
     }
-    last_fail.erase(filename);
-    auto& slot = cache[filename];
+    last_fail.erase(key);
+    auto& slot = cache[key];
     slot = std::move(parsed);
     return slot;
 }
@@ -772,7 +861,13 @@ void reverse_dns_lookup_batch(const std::vector<std::string>& ips,
     };
     std::vector<std::thread> pool;
     pool.reserve(pool_size);
-    for (int i = 0; i < pool_size; ++i) pool.emplace_back(worker);
+    try {
+        for (int i = 0; i < pool_size; ++i) pool.emplace_back(worker);
+    } catch (const std::exception& e) {
+        std::cerr << "reverse_dns_lookup_batch: thread creation failed ("
+                  << e.what() << "), continuing with " << pool.size() << " thread(s)\n";
+    }
+    if (pool.empty()) worker();
     for (auto& t : pool) t.join();
 }
 
@@ -809,7 +904,8 @@ bool get_interface_mac(int sock, const char* ifname, uint8_t* mac) {
 
     bool found = false;
     for (struct ifaddrs* ifa = ifaddr; ifa != nullptr; ifa = ifa->ifa_next) {
-        if (!ifa->ifa_name || (ifa->ifa_flags & IFF_LOOPBACK)) continue;
+        if (!ifa->ifa_name || strcmp(ifa->ifa_name, ifname) != 0) continue;
+        if (ifa->ifa_flags & IFF_LOOPBACK) continue;
         if (!ifa->ifa_addr || ifa->ifa_addr->sa_family != AF_PACKET) continue;
 
         struct sockaddr_ll* sll =
@@ -818,7 +914,7 @@ bool get_interface_mac(int sock, const char* ifname, uint8_t* mac) {
 
         memcpy(mac, sll->sll_addr, 6);
         found = true;
-        if (strcmp(ifa->ifa_name, ifname) == 0) break;
+        break;
     }
     freeifaddrs(ifaddr);
 
@@ -855,14 +951,18 @@ bool get_interface_ip_and_netmask(int sock, const char* ifname, uint8_t* ip, uin
 
 bool parse_mac(const std::string& mac_str, uint8_t* out_mac) {
     if (!out_mac) return false;
-    unsigned int b[6];
-    int n = sscanf(mac_str.c_str(), "%x:%x:%x:%x:%x:%x",
-                    &b[0], &b[1], &b[2], &b[3], &b[4], &b[5]);
-    if (n != 6) return false;
-    for (int i = 0; i < 6; i++) {
-        if (b[i] > 0xFF) return false;
-        out_mac[i] = static_cast<uint8_t>(b[i]);
+    if (mac_str.size() != 17) return false;
+    uint8_t tmp_mac[6];
+    for (int i = 0; i < 6; ++i) {
+        const size_t pos = static_cast<size_t>(i) * 3;
+        if (i < 5 && mac_str[pos + 2] != ':') return false;
+        const unsigned char hi = static_cast<unsigned char>(mac_str[pos]);
+        const unsigned char lo = static_cast<unsigned char>(mac_str[pos + 1]);
+        if (!std::isxdigit(hi) || !std::isxdigit(lo)) return false;
+        const char two[3] = { static_cast<char>(hi), static_cast<char>(lo), 0 };
+        tmp_mac[i] = static_cast<uint8_t>(std::strtoul(two, nullptr, 16));
     }
+    memcpy(out_mac, tmp_mac, 6);
     return true;
 }
 
@@ -1298,6 +1398,7 @@ bool is_vlan_interface(const std::string& ifname) {
 }
 
 std::string classify_interface_kind(const std::string& ifname) {
+    if (!is_safe_ifname(ifname)) return "virtual";
     struct stat st{};
     std::string dev_path = "/sys/class/net/" + ifname + "/device";
     if (lstat(dev_path.c_str(), &st) == 0) return "physical";
@@ -1309,11 +1410,12 @@ std::string get_current_time() {
     if (now == (time_t)-1) {
         return "[unknown time]";
     }
-    std::string result = ctime(&now);
-    if (!result.empty() && result[result.length()-1] == '\n') {
-        result.resize(result.length()-1);
-    }
-    return result;
+    struct tm tm_buf{};
+    if (!localtime_r(&now, &tm_buf)) return "[unknown time]";
+    char buf[64];
+    if (strftime(buf, sizeof(buf), "%a %b %e %H:%M:%S %Y", &tm_buf) == 0)
+        return "[unknown time]";
+    return std::string(buf);
 }
 
 namespace {
@@ -1371,13 +1473,12 @@ void for_each_line(const std::string& path,
     struct stat st;
     if (fstat(fd, &st) < 0 || st.st_size == 0) { close(fd); return; }
     size_t file_size = st.st_size;
-    void* mapped = mmap(nullptr, file_size, PROT_READ, MAP_PRIVATE | MAP_POPULATE, fd, 0);
+    std::string file_buf;
+    const bool read_ok = read_file_fully(fd, (size_t)256 * 1024 * 1024, file_buf);
     close(fd);
-    if (mapped == MAP_FAILED) return;
-    struct MapGuard {
-        void* ptr; size_t size;
-        ~MapGuard() { munmap(ptr, size); }
-    } map_guard{mapped, file_size};
+    if (!read_ok || file_buf.empty()) return;
+    file_size = file_buf.size();
+    const void* mapped = file_buf.data();
 
     const char* data = static_cast<const char*>(mapped);
     const char* end = data + file_size;
@@ -1484,6 +1585,7 @@ bool lookup_ip_provider(const std::string& ip, std::string& out_label) {
 
 bool assess_interface_health(const std::string& ifname, InterfaceHealth& out) {
     if (ifname.empty()) return false;
+    if (!is_safe_ifname(ifname)) return false;
     std::string base = "/sys/class/net/" + ifname;
 
     std::ifstream speed_f(base + "/speed");

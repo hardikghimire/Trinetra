@@ -16,6 +16,7 @@
 #include <iomanip>
 #include <optional>
 #include <thread>
+#include <csignal>
 #include <regex>
 #include <future>
 #include <sys/types.h>
@@ -39,7 +40,6 @@
 #include <openssl/pem.h>
 #include <openssl/bio.h>
 
-
 #if OPENSSL_VERSION_NUMBER < 0x10100000L
 #  define COMPAT_SSL_library_init()         SSL_library_init()
 #  define COMPAT_SSL_load_error_strings()   SSL_load_error_strings()
@@ -49,7 +49,6 @@
 #  define COMPAT_SSL_load_error_strings()     ((void)0)
 #  define COMPAT_OpenSSL_add_all_algorithms() ((void)0)
 #endif
-
 
 #include <zlib.h>         
 
@@ -89,39 +88,45 @@ inline const char* RED()    { return color_enabled() ? "\x1b[31m" : ""; }
 inline const char* YELLOW() { return color_enabled() ? "\x1b[33m" : ""; } 
 inline const char* GRAY()   { return color_enabled() ? "\x1b[90m" : ""; } 
 inline std::string pad(int level) { return std::string((size_t)level * 3, ' '); }
+inline std::string clean(const std::string& s) {
+    std::string o;
+    o.reserve(s.size());
+    for (unsigned char c : s) o += (c < 0x20 || c == 0x7f) ? '?' : static_cast<char>(c);
+    return o;
+}
 inline void phase(bool verbose, const std::string& title) {
     if (!verbose) return;
-    fprintf(stderr, "\n%s%s%s%s\n", CYAN(), BOLD(), title.c_str(), RESET());
+    fprintf(stderr, "\n%s%s%s%s\n", CYAN(), BOLD(), clean(title).c_str(), RESET());
 }
 
 inline void line(bool verbose, const std::string& msg, int level = 1) {
     if (!verbose) return;
-    fprintf(stderr, "%s%s·%s %s\n", pad(level).c_str(), GRAY(), RESET(), msg.c_str());
+    fprintf(stderr, "%s%s·%s %s\n", pad(level).c_str(), GRAY(), RESET(), clean(msg).c_str());
 }
 
 inline void ok(bool verbose, const std::string& msg, int level = 1) {
     if (!verbose) return;
-    fprintf(stderr, "%s%s✓%s %s\n", pad(level).c_str(), GREEN(), RESET(), msg.c_str());
+    fprintf(stderr, "%s%s✓%s %s\n", pad(level).c_str(), GREEN(), RESET(), clean(msg).c_str());
 }
 
 inline void fail(bool verbose, const std::string& msg, int level = 1) {
     if (!verbose) return;
-    fprintf(stderr, "%s%s✗%s %s\n", pad(level).c_str(), RED(), RESET(), msg.c_str());
+    fprintf(stderr, "%s%s✗%s %s\n", pad(level).c_str(), RED(), RESET(), clean(msg).c_str());
 }
 
 inline void warn(bool verbose, const std::string& msg, int level = 1) {
     if (!verbose) return;
-    fprintf(stderr, "%s%s!%s %s\n", pad(level).c_str(), YELLOW(), RESET(), msg.c_str());
+    fprintf(stderr, "%s%s!%s %s\n", pad(level).c_str(), YELLOW(), RESET(), clean(msg).c_str());
 }
 
 inline void kv(bool verbose, const std::string& key, const std::string& val, int level = 1) {
     if (!verbose) return;
-    fprintf(stderr, "%s%s%-11s%s: %s\n", pad(level).c_str(), GRAY(), key.c_str(), RESET(), val.c_str());
+    fprintf(stderr, "%s%s%-11s%s: %s\n", pad(level).c_str(), GRAY(), key.c_str(), RESET(), clean(val).c_str());
 }
 
 inline void section(bool verbose, const std::string& title) {
     if (!verbose) return;
-    fprintf(stderr, "\n%s%s── %s ──%s\n", GRAY(), BOLD(), title.c_str(), RESET());
+    fprintf(stderr, "\n%s%s── %s ──%s\n", GRAY(), BOLD(), clean(title).c_str(), RESET());
 }
 
 } 
@@ -221,7 +226,12 @@ static std::vector<std::string> extract_sans(X509 *cert)
         GENERAL_NAME *gn = sk_GENERAL_NAME_value(gnames, i);
         if (gn->type == GEN_DNS) {
             const char *s = (const char *)ASN1_STRING_get0_data(gn->d.dNSName);
-            if (s) out.push_back(std::string("DNS:") + s);
+            int s_len = ASN1_STRING_length(gn->d.dNSName);
+            if (s) {
+                std::string dns(s, s_len > 0 ? (size_t)s_len : 0);
+                std::replace(dns.begin(), dns.end(), '\0', '?');
+                out.push_back("DNS:" + dns);
+            }
         } else if (gn->type == GEN_IPADD) {
             const unsigned char *ip_bytes = ASN1_STRING_get0_data(gn->d.iPAddress);
             int ip_len = ASN1_STRING_length(gn->d.iPAddress);
@@ -245,18 +255,15 @@ static TlsCertInfo extract_tls_cert_info(SSL *ssl)
     TlsCertInfo info;
     info.populated = true;
 
-    // TLS version & cipher
     info.tls_version = SSL_get_version(ssl) ? SSL_get_version(ssl) : "unknown";
     const SSL_CIPHER *cipher = SSL_get_current_cipher(ssl);
     info.cipher = cipher ? SSL_CIPHER_get_name(cipher) : "unknown";
 
-    // Verify result
     long vresult = SSL_get_verify_result(ssl);
     info.verify_ok = (vresult == X509_V_OK);
     if (!info.verify_ok)
         info.verify_error = X509_verify_cert_error_string(vresult);
 
-    // Peer certificate
     X509 *cert = SSL_get_peer_certificate(ssl);
     if (!cert) return info;
 
@@ -265,7 +272,6 @@ static TlsCertInfo extract_tls_cert_info(SSL *ssl)
     info.not_before = asn1_time_to_str(X509_get_notBefore(cert));
     info.not_after  = asn1_time_to_str(X509_get_notAfter(cert));
 
-    // Serial number
     {
         BIGNUM *bn = ASN1_INTEGER_to_BN(X509_get_serialNumber(cert), nullptr);
         if (bn) {
@@ -275,7 +281,6 @@ static TlsCertInfo extract_tls_cert_info(SSL *ssl)
         }
     }
 
-    // Fingerprints
     {
         unsigned char sha1[EVP_MAX_MD_SIZE], sha256[EVP_MAX_MD_SIZE];
         unsigned int sha1_len = 0, sha256_len = 0;
@@ -285,7 +290,6 @@ static TlsCertInfo extract_tls_cert_info(SSL *ssl)
         info.fingerprint_sha256 = hex_encode(sha256, sha256_len);
     }
 
-    // SANs
     info.sans = extract_sans(cert);
 
     X509_free(cert);
@@ -299,7 +303,6 @@ static std::string extract_header(const std::vector<u8> &resp,
     const size_t hard_cap = std::min(resp.size(), (size_t)8192);
     size_t header_end = hard_cap;
 
-    // Search for \r\n\r\n
     for (size_t i = 0; i + 3 < hard_cap; ++i) {
         if (resp[i]=='\r' && resp[i+1]=='\n' && resp[i+2]=='\r' && resp[i+3]=='\n') {
             header_end = i + 4;
@@ -384,7 +387,6 @@ static std::map<std::string, std::string> collect_all_headers(
     }
 
     size_t pos = 0;
-    // Skip the status line.
     while (pos < header_end && resp[pos] != '\r' && resp[pos] != '\n') ++pos;
     if (pos < header_end && resp[pos] == '\r') ++pos;
     if (pos < header_end && resp[pos] == '\n') ++pos;
@@ -396,11 +398,11 @@ static std::map<std::string, std::string> collect_all_headers(
         if (pos < header_end && resp[pos] == '\r') ++pos;
         if (pos < header_end && resp[pos] == '\n') ++pos;
 
-        if (line_end == line_start) break; // blank line -> end of headers
+        if (line_end == line_start) break;
 
         size_t colon = line_start;
         while (colon < line_end && resp[colon] != ':') ++colon;
-        if (colon >= line_end) continue; // malformed line, no colon
+        if (colon >= line_end) continue;
 
         std::string name(resp.begin() + (std::ptrdiff_t)line_start,
                          resp.begin() + (std::ptrdiff_t)colon);
@@ -458,63 +460,61 @@ static std::string extract_status_line(const std::vector<u8> &resp)
 static int extract_status_code(const std::vector<u8> &resp)
 {
     if (resp.size() < 12) return 0;
-    // Bytes 9–11 are the 3-digit status code in "HTTP/x.y NNN"
     if (resp[0]!='H'||resp[1]!='T'||resp[2]!='T'||resp[3]!='P'||resp[4]!='/') return 0;
     if (!isdigit(resp[9]) || !isdigit(resp[10]) || !isdigit(resp[11])) return 0;
     return (resp[9]-'0')*100 + (resp[10]-'0')*10 + (resp[11]-'0');
 }
 
-/* Extract HTML <title> tag content - simple and robust */
 static std::string extract_title(const std::vector<u8> &resp)
 {
     size_t limit = std::min(resp.size(), (size_t)65536);
     std::string html(resp.begin(), resp.begin() + (std::ptrdiff_t)limit);
     
-    // Convert to lowercase for case-insensitive search
     std::string lower_html = html;
     for (char &c : lower_html) {
         c = tolower((unsigned char)c);
     }
     
-    // Find <title tag
     size_t start = lower_html.find("<title");
     if (start == std::string::npos) {
         return "";
     }
     
-    // Find the > that closes the opening tag
     size_t gt = html.find('>', start);
     if (gt == std::string::npos) {
         return "";
     }
     
-    // Find </title>
     size_t end = lower_html.find("</title>", gt);
     if (end == std::string::npos) {
-        // Try to find next < or end of head as fallback
         end = lower_html.find("</head", gt);
         if (end == std::string::npos) {
             end = lower_html.length();
         }
     }
     
-    // Extract title
     std::string title = html.substr(gt + 1, end - gt - 1);
     
-    // Clean up whitespace
     while (!title.empty() && isspace((unsigned char)title.front())) title.erase(title.begin());
     while (!title.empty() && isspace((unsigned char)title.back())) title.pop_back();
     
-    // Decode common HTML entities
-    size_t pos;
-    while ((pos = title.find("&amp;")) != std::string::npos) title.replace(pos, 5, "&");
-    while ((pos = title.find("&lt;")) != std::string::npos)  title.replace(pos, 4, "<");
-    while ((pos = title.find("&gt;")) != std::string::npos)  title.replace(pos, 4, ">");
-    while ((pos = title.find("&quot;")) != std::string::npos) title.replace(pos, 6, "\"");
-    while ((pos = title.find("&#39;")) != std::string::npos) title.replace(pos, 5, "'");
-    while ((pos = title.find("&nbsp;")) != std::string::npos) title.replace(pos, 6, " ");
+    {
+        std::string decoded;
+        decoded.reserve(title.size());
+        for (size_t i = 0; i < title.size();) {
+            if (title[i] == '&') {
+                if (title.compare(i, 5, "&amp;") == 0)  { decoded += '&';  i += 5; continue; }
+                if (title.compare(i, 4, "&lt;") == 0)   { decoded += '<';  i += 4; continue; }
+                if (title.compare(i, 4, "&gt;") == 0)   { decoded += '>';  i += 4; continue; }
+                if (title.compare(i, 6, "&quot;") == 0) { decoded += '"';  i += 6; continue; }
+                if (title.compare(i, 5, "&#39;") == 0)  { decoded += '\''; i += 5; continue; }
+                if (title.compare(i, 6, "&nbsp;") == 0) { decoded += ' ';  i += 6; continue; }
+            }
+            decoded += title[i++];
+        }
+        title.swap(decoded);
+    }
     
-    // Normalize multiple spaces
     std::string result;
     bool last_was_space = false;
     for (char c : title) {
@@ -529,11 +529,9 @@ static std::string extract_title(const std::vector<u8> &resp)
         }
     }
     
-    // Trim again after normalization
     while (!result.empty() && result.front() == ' ') result.erase(result.begin());
     while (!result.empty() && result.back() == ' ') result.pop_back();
     
-    // Limit length
     if (result.size() > 200) result = result.substr(0, 200) + "...";
     
     return result;
@@ -574,7 +572,6 @@ static bool path_looks_interesting(const std::string &lower_val)
     return false;
 }
 
-
 static void scan_link_rel_manifest(const std::string &html, std::vector<std::string> &out,
                                    size_t cap)
 {
@@ -605,7 +602,7 @@ static void scan_link_rel_manifest(const std::string &html, std::vector<std::str
 
         if (val.empty() || val[0] == '#') continue;
         if (val.rfind("http://", 0) == 0 || val.rfind("https://", 0) == 0 ||
-            val.rfind("//", 0) == 0) continue;   // cross-origin -- don't follow
+            val.rfind("//", 0) == 0) continue;
 
         if (std::find(out.begin(), out.end(), val) == out.end())
             out.push_back(val);
@@ -634,8 +631,8 @@ static std::vector<std::string> extract_asset_paths(const std::vector<u8> &resp)
 
             if (val.empty() || val[0] == '#') continue;
             if (val.rfind("http://", 0) == 0 || val.rfind("https://", 0) == 0 ||
-                val.rfind("//", 0) == 0) continue;   // cross-origin -- don't follow
-            if (std::find(out.begin(), out.end(), val) != out.end()) continue; // dedup
+                val.rfind("//", 0) == 0) continue;
+            if (std::find(out.begin(), out.end(), val) != out.end()) continue;
 
             std::string lower = val;
             for (char &c : lower) c = (char)tolower((unsigned char)c);
@@ -678,51 +675,35 @@ static std::string extract_coop_report_to(const std::vector<u8> &resp)
         if (end == std::string::npos) return "";
         return raw.substr(pos + 1, end - pos - 1);
     }
-    // Unquoted value fallback: read until ';', whitespace, or end.
     size_t end = raw.find_first_of("; \t", pos);
     return (end == std::string::npos) ? raw.substr(pos) : raw.substr(pos, end - pos);
 }
 
 struct HttpFingerprint {
-    std::string phase;          // "initial" | "redirect-src" | "redirect-dst"
-                                // | "4xx-plain" | "ssl-after-4xx" | "ssl-after-4xx-redirect-dst"
+    std::string phase;
     int         status_code  = 0;
     std::string status_line;
-    std::string server;         // Server: header value
-    std::string osd_name;       // osd-name: header value (alternate identity)
-    std::string powered_by;     // X-Powered-By: (optional)
+    std::string server;
+    std::string osd_name;
+    std::string powered_by;
     std::string title; 
-    std::string via;            // Via: (optional)
-    std::string x_generator;    // X-Generator: (optional)
-    std::string location;       // Location: present on 3xx
-    std::string redirect_url;   // resolved redirect URL (absolute or path)
+    std::string via;
+    std::string x_generator;
+    std::string location;
+    std::string redirect_url;
     bool        is_redirect  = false;
     bool        is_4xx       = false;
     bool        is_ssl       = false;
-    std::string raw_snippet;    // first 200 bytes of response (printable)
-    TlsCertInfo tls_cert;       // populated when is_ssl == true
+    std::string raw_snippet;
+    TlsCertInfo tls_cert;
 
-    // Every response header, lowercased-name -> value. Populated generically
-    // for ALL headers (not just the ones with a dedicated field below), so
-    // signatures.conf [platform.*] rules can reference any header by name
-    // via field_any_nonempty without requiring a matching C++ field.
     std::map<std::string, std::string> raw_headers;
 
-    // ---- Tamper / anomaly signals -----------------------------------------
-    // Populated in fetch_and_fingerprint() from collect_all_headers()'s
-    // dup_out, and in extract_html_body_signals() when the page's own
-    // meta-generator claim contradicts what the structural (path/JS-global/
-    // comment/body) evidence actually points to. Both are heuristics, not
-    // proof -- surfaced to the operator as a flag, not auto-acted-on.
-    std::vector<std::string> duplicate_headers; // "Name: \"v1\" | \"v2\""
-    std::string               tamper_hint;       // e.g. "meta:generator claims WordPress but structural signals point to Joomla (score=5 vs 0)"
+    std::vector<std::string> duplicate_headers;
+    std::string               tamper_hint;
 
-    // One-pass [terms] scan over the whole decoded response (headers + body),
-    // location derived from byte offset. Catches product/version info that no
-    // hardcoded field or structural rule names.
     std::vector<ts::Finding> term_findings;
 
-    // ---- CDN / Cache / Proxy infrastructure headers ----
     std::string x_amz_cf_pop;
     std::string x_amz_cf_id;
     std::string x_cache;
@@ -754,18 +735,15 @@ struct HttpFingerprint {
     std::string x_magento_cache_debug;
     std::string x_wordpress_cache;
     std::string x_prestashop_cache;
-    // ---- Security ----
     std::string www_authenticate;
     std::string x_content_type_options;
     std::string strict_transport_security;
-    std::string report_to_group;          // "group" value from Report-To: {"group":"NAME",...}
-    std::string coop_report_to_group;     // report-to="NAME" from Cross-Origin-Opener-Policy-Report-Only
-    // ---- APM / Tracing ----
+    std::string report_to_group;
+    std::string coop_report_to_group;
     std::string x_newrelic_app_data;
     std::string x_request_id;
     std::string server_timing;
     std::string x_cloud_trace_context;
-    // ---- CDN vendor specifics ----
     std::string x_cdn;
     std::string x_edge_location;
     std::string x_edge_connect;
@@ -778,13 +756,11 @@ struct HttpFingerprint {
     std::string x_backend_server;
     std::string x_orig_cache;
     std::string x_proxy_cache;
-    // ---- AWS extended ----
     std::string x_amz_storage_class;
     std::string x_amz_delete_marker;
     std::string x_amz_expiration;
     std::string x_amz_replication_status;
     std::string x_amz_request_charged;
-    // ---- GCP / GCS ----
     std::string x_google_cache_control;
     std::string x_google_cache_hit;
     std::string x_google_load_balancer;
@@ -794,7 +770,6 @@ struct HttpFingerprint {
     std::string x_guploader;
     std::string x_gcs_bucket;
     std::string x_gcs_object_generation;
-    // ---- Azure / MS Edge ----
     std::string x_ms_edge_ref;
     std::string x_ms_request_id;
     std::string x_ms_client_request_id;
@@ -802,7 +777,6 @@ struct HttpFingerprint {
     std::string x_azure_ref;
     std::string x_azure_request_id;
     std::string x_msedge_ref;
-    // ---- Load balancer ----
     std::string x_lb_node;
     std::string x_lb_tag;
     std::string x_lb_instance;
@@ -814,7 +788,6 @@ struct HttpFingerprint {
     std::string x_haproxy_node;
     std::string x_haproxy_backend;
     std::string x_haproxy_config;
-    // ---- Nginx / Varnish / Squid ----
     std::string x_nginx_cache_status;
     std::string x_nginx_proxy;
     std::string x_cache_id;
@@ -831,7 +804,6 @@ struct HttpFingerprint {
     std::string x_varnish_session;
     std::string x_varnish_hit;
     std::string x_varnish_ttl;
-    // ---- Auth ----
     std::string x_auth_token;
     std::string x_auth_request_redirect;
     std::string x_auth_request_url;
@@ -841,7 +813,6 @@ struct HttpFingerprint {
     std::string x_csrf_token;
     std::string x_csrf_param;
     std::string x_csrf_header;
-    // ---- Debug / CMS ----
     std::string x_debug;
     std::string x_debug_token;
     std::string x_debug_token_link;
@@ -854,7 +825,6 @@ struct HttpFingerprint {
     std::string x_magento_layout;
     std::string x_prestashop_store;
     std::string x_prestashop_theme;
-    // ---- Timing / Rate limiting ----
     std::string x_response_time;
     std::string x_execution_time;
     std::string x_process_time;
@@ -865,7 +835,6 @@ struct HttpFingerprint {
     std::string x_ratelimit_reset;
     std::string x_ratelimit_retry_after;
     std::string x_ratelimit_resource;
-    // ---- Misc ----
     std::string x_mailer;
     std::string x_php_script;
     std::string x_php_origin;
@@ -876,15 +845,12 @@ struct HttpFingerprint {
     std::string x_bucket_location;
     std::string x_bucket_versioning;
 
-    // ---- CI/CD / DevOps identity headers ----
-    std::string x_jenkins;            // X-Jenkins: (Jenkins version string)
-    std::string x_hudson;             // X-Hudson: (Hudson / older Jenkins)
-    std::string x_teamcity_node_id;   // X-TeamCity-Node-Id:
-    std::string x_gitlab_meta;        // X-Gitlab-Meta: (GitLab request metadata)
-    std::string x_harness_account;    // x-harness-account: (Harness.io)
+    std::string x_jenkins;
+    std::string x_hudson;
+    std::string x_teamcity_node_id;
+    std::string x_gitlab_meta;
+    std::string x_harness_account;
 
-    // ---- HTML body signals (meta tags, comments, link tags, JS globals) ----
-    // meta name="generator/software/author/framework/cms/powered-by/built-with" etc.
     std::string meta_generator;
     std::string meta_software;
     std::string meta_author;
@@ -905,16 +871,12 @@ struct HttpFingerprint {
     std::vector<std::string> link_platform_paths; 
     std::vector<std::string> js_globals;   
     std::string body_platform_hint;        
-    // ---- Client-Side Routing / SPA location references (status-200 redirects) ----
-    std::vector<std::string> spa_locations; // URLs found via JS location / meta-refresh patterns
+    std::vector<std::string> spa_locations;
 
-    // Print fields only — caller controls the section header and deduplication.
-    // 'seen_keys' accumulates field labels already printed so duplicates are skipped.
     void print(std::ostream &out,
                std::set<std::string> *seen_keys = nullptr,
                const std::string    &title_override = "",
                const std::set<std::string> *shown_values = nullptr) const {
-        // Helper that skips a field if its label was already emitted.
         auto emit = [&](const std::string &label, const std::string &val) {
 	    if (val.empty()) return;
 	    if (seen_keys && seen_keys->count(label)) return;
@@ -925,7 +887,6 @@ struct HttpFingerprint {
 	    }
 	    if (seen_keys) seen_keys->insert(label);
 
-	    // Normalize val: collapse embedded \r \n \t and whitespace runs to single space
 	    std::string clean;
 	    clean.reserve(val.size());
 	    bool in_ws = false;
@@ -937,8 +898,6 @@ struct HttpFingerprint {
 	    while (!clean.empty() && clean.front() == ' ') clean.erase(clean.begin());
 	    while (!clean.empty() && clean.back()  == ' ') clean.pop_back();
 
-	    // Truncate val to fit box (80 chars max after label column, wide enough
-	    // for merged redirect-hop values like "nginx | openresty | apache")
 	    static constexpr size_t VAL_MAX = 80;
 	    if (clean.size() > VAL_MAX) clean = clean.substr(0, VAL_MAX - 3) + "...";
 	    ts::sanitize_inplace(clean);
@@ -951,23 +910,17 @@ struct HttpFingerprint {
         emit("X-Powered-By", powered_by);
         emit("Report-To",    report_to_group);
         emit("COOP-Report",  coop_report_to_group);
-        // Title: use override (from probe match) if provided, otherwise this FP's title
         if (!title_override.empty())
             emit("Title", title_override);
         else
             emit("Title", title);
-        // Via: strip leading HTTP-version token (e.g. "1.1 ") before display,
-        // and collapse CloudFront's long hash hostname to just "CloudFront".
         {
             std::string via_display = via;
-            // Strip the leading version token ("1.1 ", "2 ", etc.)
             auto sp = via_display.find(' ');
             if (sp != std::string::npos)
                 via_display = via_display.substr(sp + 1);
-            // Trim any leading whitespace left over
             while (!via_display.empty() && via_display.front() == ' ')
                 via_display.erase(via_display.begin());
-            // Collapse CloudFront's "hash.cloudfront.net (CloudFront)" → "CloudFront"
             {
                 std::string lower = via_display;
                 for (char &c : lower) c = (char)tolower((unsigned char)c);
@@ -980,7 +933,6 @@ struct HttpFingerprint {
         if (!redirect_url.empty() && redirect_url != location)
             emit("Redirect->", redirect_url);
 
-        // ---- Infrastructure / CDN / security headers (emit deduplicates) ----
         emit("X-Amz-Cf-Pop",           x_amz_cf_pop);
         emit("X-Amz-Cf-Id",            x_amz_cf_id);
         emit("X-Cache",                x_cache);
@@ -997,7 +949,6 @@ struct HttpFingerprint {
         emit("X-Amz-Bucket-Region",    x_amz_bucket_region);
         emit("X-Amzn-RequestId",       x_amzn_request_id);
         emit("X-Amzn-Error-Type",      x_amzn_error_type);
-        // Via already emitted above; emit() will skip if seen_keys tracks it
         emit("X-Via",                  x_via);
         emit("X-Forwarded-For",        x_forwarded_for);
         emit("X-Forwarded-Proto",      x_forwarded_proto);
@@ -1014,7 +965,6 @@ struct HttpFingerprint {
         emit("X-WordPress-Cache",      x_wordpress_cache);
         emit("X-Prestashop-Cache",     x_prestashop_cache);
         emit("WWW-Authenticate",       www_authenticate);
-        // X-Content-Type-Options and Strict-Transport-Security intentionally omitted
         emit("X-NewRelic-App-Data",    x_newrelic_app_data);
         emit("X-Request-Id",           x_request_id);
         emit("Server-Timing",          server_timing);
@@ -1119,7 +1069,6 @@ struct HttpFingerprint {
         emit("X-Object-Storage-Class", x_object_storage_class);
         emit("X-Bucket-Location",      x_bucket_location);
         emit("X-Bucket-Versioning",    x_bucket_versioning);
-        // ---- CI/CD / DevOps identity headers ----
         emit("X-Jenkins",             x_jenkins);
         emit("X-Hudson",              x_hudson);
         emit("X-TeamCity-NodeId",     x_teamcity_node_id);
@@ -1148,31 +1097,29 @@ struct HttpFingerprint {
         for (size_t di = 0; di < duplicate_headers.size() && di < 5; ++di) {
             emit("Dup Header", duplicate_headers[di]);
         }
-        // ---- SPA / Client-Side Routing locations ----
         for (size_t si = 0; si < spa_locations.size() && si < 5; ++si) {
             emit("SPA-Location", spa_locations[si]);
         }
-        // html_comments block (lines 777–784) — replace with:
 	if (!html_comments.empty()) {
 	    for (const auto &c : html_comments) {
 		if (seen_keys && seen_keys->count("html_comment:" + c)) continue;
 		if (seen_keys) seen_keys->insert("html_comment:" + c);
 		std::string val = c.size() > 42 ? c.substr(0, 39) + "..." : c;
+		ts::sanitize_inplace(val);
 		out << std::left << std::setw(13) << "HTML-Comment" << val << "\n";
 	    }
 	}
 
-	// link_platform_paths block (lines 786–793) — replace with:
 	if (!link_platform_paths.empty()) {
 	    for (const auto &lp : link_platform_paths) {
 		if (seen_keys && seen_keys->count("link_path:" + lp)) continue;
 		if (seen_keys) seen_keys->insert("link_path:" + lp);
 		std::string val = lp.size() > 42 ? lp.substr(0, 39) + "..." : lp;
+		ts::sanitize_inplace(val);
 		out << std::left << std::setw(13) << "Link-Path" << val << "\n";
 	    }
 	}
 
-	// js_globals block (lines 795–802) — replace with:
 	if (!js_globals.empty()) {
 	    for (const auto &g : js_globals) {
 		if (seen_keys && seen_keys->count("js_global:" + g)) continue;
@@ -1188,46 +1135,24 @@ struct HttpFingerprint {
 
 std::string g_signature_conf_path = "/usr/share/shiv/signatures.conf";
 
-
 struct PathSigEntry { std::string needle; std::string label; };
 struct AttrSigEntry { std::string attr;   std::string label; };
 
-// An entry in signatures.conf's [identity_headers] section: a single HTTP
-// response header that should be surfaced on the -sV version line whenever
-// it's present. This is the ONLY thing you need to touch to make a new
-// header show up there -- no HttpFingerprint field, no extract_header()
-// call, no C++ recompile. Lookup happens directly against
-// HttpFingerprint::raw_headers, which already captures every response
-// header generically (see collect_all_headers()).
-//   header : the HTTP header name, case-insensitive (e.g. "X-Powered-By-Plesk")
-//   label  : what to print it as
-//   bare   : true  -> the header's value is already self-descriptive and is
-//                      printed as-is, e.g. Server: "cloudflare" -> "cloudflare"
-//            false -> the value is just a bare token/number, so it's printed
-//                      as "label: value", e.g. X-Jenkins: "2.440.3" ->
-//                      "Jenkins: 2.440.3"
 struct IdentityHeaderSpec { std::string header; std::string label; bool bare; };
 
 struct PlatformRule {
     enum class Kind {
-        PathContains,          // arg = substring to find in link_platform_paths entries
-        JsGlobalEq,            // arg = exact string to match in js_globals entries
-        CommentContains,       // arg = substring to find in html_comments entries
-        MetaGeneratorContains, // arg = substring to find in meta_generator
-        FieldAnyNonEmpty,      // arg = comma-separated HTTP header names; bump if any is present & non-empty
-        BodyContains,          // arg = substring to find anywhere in the lowercased response body
-                                //       (covers text outside href=/comments -- e.g. src="...", plain
-                                //       visible text, inline JSON blobs)
-        HeaderValueContains    // header = specific HTTP response header name (lowercased);
-                                // arg    = substring to find inside THAT header's value (lowercased).
-                                //          Unlike FieldAnyNonEmpty (presence-only), this lets a rule
-                                //          key off *what a header says*, e.g. Server containing
-                                //          "openresty" or "nginx", or X-Powered-By containing "PHP".
-                                //          signatures.conf syntax: header_contains|Header=needle|weight
+        PathContains,
+        JsGlobalEq,
+        CommentContains,
+        MetaGeneratorContains,
+        FieldAnyNonEmpty,
+        BodyContains,
+        HeaderValueContains
     };
     Kind        kind;
     std::string arg;
-    std::string header;   // only used by HeaderValueContains
+    std::string header;
     int         weight = 1;
 };
 
@@ -1237,24 +1162,16 @@ struct SuppressRule {
     std::string suppressed_platform;
 };
 
-// NOTE: field_any_nonempty used to require each header to be registered here
-// by hand as a named HttpFingerprint field. That's gone -- it now looks
-// straight into HttpFingerprint::raw_headers (see the FieldAnyNonEmpty case
-// in the scorer below), so any header can be referenced purely from
-// signatures.conf. Underscores in the signatures.conf arg are treated as
-// equivalent to hyphens (e.g. "x_iinfo" matches the "X-Iinfo" header), so
-// existing entries using the old underscore convention keep working as-is.
-
 class PlatformSignatureSet {
 public:
     std::vector<std::string>                         js_globals;
     std::vector<PathSigEntry>                         path_sigs;
     std::vector<AttrSigEntry>                         attr_sigs;
-    std::map<std::string, std::vector<PlatformRule>>  platform_rules; // platform name -> rules
+    std::map<std::string, std::vector<PlatformRule>>  platform_rules;
     std::vector<std::string>                          meta_hint_platforms;
     std::vector<SuppressRule>                          suppress_rules;
-    std::vector<IdentityHeaderSpec>                    identity_headers; // [identity_headers]
-    std::shared_ptr<ts::TermSet>                       terms;            // [terms] -> Aho-Corasick automaton
+    std::vector<IdentityHeaderSpec>                    identity_headers;
+    std::shared_ptr<ts::TermSet>                       terms;
 
     static PlatformSignatureSet loadFromFile(const std::string &path);
 };
@@ -1295,13 +1212,12 @@ static inline std::vector<std::string> split_comma(const std::string &s)
     return parts;
 }
 
-} // namespace platform_sig_detail
+}
 
 PlatformSignatureSet PlatformSignatureSet::loadFromFile(const std::string &path)
 {
     using namespace platform_sig_detail;
 
-    // ---- fast, safe read: mmap (MAP_POPULATE + madvise), no ifstream -------
     ts::MappedFile mf;
     {
         std::string merr;
@@ -1317,14 +1233,13 @@ PlatformSignatureSet PlatformSignatureSet::loadFromFile(const std::string &path)
     bool terms_added = false;
     size_t terms_skipped = 0;
 
-    std::string section;          // e.g. "jsglobals", "paths", "attrs", "meta_hint_platforms", "suppress", "terms"
-    std::string current_platform; // set when section starts with "platform."
+    std::string section;
+    std::string current_platform;
 
     std::string raw_line;
     size_t lineno = 0;
     size_t cursor = 0;
     while (cursor < whole.size()) {
-        // zero-copy line split (memchr); only the line actually parsed is copied below
         const void *nlp = std::memchr(whole.data() + cursor, '\n', whole.size() - cursor);
         const size_t eol = nlp ? (size_t)(static_cast<const char *>(nlp) - whole.data()) : whole.size();
         std::string_view lv = whole.substr(cursor, eol - cursor);
@@ -1332,8 +1247,6 @@ PlatformSignatureSet PlatformSignatureSet::loadFromFile(const std::string &path)
         ++lineno;
         if (lv.size() > 8192)
             throw std::runtime_error(path + ":" + std::to_string(lineno) + ": line longer than 8192 bytes");
-        // [terms] is the hot, huge section: handled straight off the mapping,
-        // skipped entirely when the compiled cache was valid.
         if (section == "terms" && ts::trim_sv(lv).substr(0, 1) != "[") {
             std::string_view t = ts::trim_sv(lv);
             if (t.empty() || t[0] == '#') continue;
@@ -1349,13 +1262,10 @@ PlatformSignatureSet PlatformSignatureSet::loadFromFile(const std::string &path)
             continue;
         }
         raw_line.assign(lv.data(), lv.size());
-        // Strip trailing \r for files edited on Windows.
         if (!raw_line.empty() && raw_line.back() == '\r') raw_line.pop_back();
-        // Right-trim only: data lines (e.g. [attrs] needles like " id=") may rely
-        // on significant leading whitespace, so it must survive into 'line'.
         std::string line = raw_line;
         while (!line.empty() && (line.back() == ' ' || line.back() == '\t')) line.pop_back();
-        std::string check = trim(line); // used only to classify the line
+        std::string check = trim(line);
         if (check.empty() || check[0] == '#') continue;
 
         if (check.front() == '[' && check.back() == ']') {
@@ -1386,13 +1296,12 @@ PlatformSignatureSet PlatformSignatureSet::loadFromFile(const std::string &path)
                 throw std::runtime_error(path + ":" + std::to_string(lineno) +
                                           ": [attrs] entry needs 'attr|label'");
             }
-            sigs.attr_sigs.push_back({ f[0], trim(f[1]) }); // keep attr as-is (may have leading space)
+            sigs.attr_sigs.push_back({ f[0], trim(f[1]) });
         }
         else if (section == "meta_hint_platforms") {
             sigs.meta_hint_platforms.push_back(check);
         }
         else if (section == "identity_headers") {
-            // header|label|bare
             auto f = split_pipe(line);
             if (f.size() != 3) {
                 throw std::runtime_error(path + ":" + std::to_string(lineno) +
@@ -1412,7 +1321,6 @@ PlatformSignatureSet PlatformSignatureSet::loadFromFile(const std::string &path)
             sigs.identity_headers.push_back(std::move(spec));
         }
         else if (section == "suppress") {
-            // trigger_platform>=min_score|suppressed_platform
             auto f = split_pipe(line);
             if (f.size() != 2) {
                 throw std::runtime_error(path + ":" + std::to_string(lineno) +
@@ -1439,7 +1347,6 @@ PlatformSignatureSet PlatformSignatureSet::loadFromFile(const std::string &path)
             sigs.suppress_rules.push_back(std::move(r));
         }
         else if (!current_platform.empty()) {
-            // Rule line inside [platform.NAME]: kind|arg|weight
             auto f = split_pipe(line);
             if (f.size() != 3) {
                 throw std::runtime_error(path + ":" + std::to_string(lineno) +
@@ -1447,7 +1354,7 @@ PlatformSignatureSet PlatformSignatureSet::loadFromFile(const std::string &path)
             }
             std::string kind_str = trim(f[0]);
             PlatformRule rule;
-            rule.arg    = f[1]; // preserve as-is; some args (attrs) are meaningfully space-sensitive
+            rule.arg    = f[1];
             {
 	        const std::string num = trim(f[2]);
 	        char *endp = nullptr;
@@ -1466,12 +1373,9 @@ PlatformSignatureSet PlatformSignatureSet::loadFromFile(const std::string &path)
             else if (kind_str == "field_any_nonempty")       rule.kind = PlatformRule::Kind::FieldAnyNonEmpty;
             else if (kind_str == "body_contains") {
                 rule.kind = PlatformRule::Kind::BodyContains;
-                // Stored lowercased up front since it's always matched against lbody.
                 for (char &c : rule.arg) c = (char)tolower((unsigned char)c);
             }
             else if (kind_str == "header_contains") {
-                // arg is "Header=needle"; split on the FIRST '=' so a needle
-                // containing '=' (unlikely but not impossible) still works.
                 rule.kind = PlatformRule::Kind::HeaderValueContains;
                 size_t eq = rule.arg.find('=');
                 if (eq == std::string::npos) {
@@ -1530,8 +1434,6 @@ static std::vector<std::string> extract_spa_locations(const std::string &body);
 static void extract_html_body_signals(const std::vector<u8> &resp,
                                       HttpFingerprint        &fp)
 {
-    // ---- locate body start -----------------------------------------------
-    // We want everything after the blank line separating headers from body.
     size_t body_start = 0;
     const size_t limit = std::min(resp.size(), (size_t)MAX_RESPONSE);
 
@@ -1542,7 +1444,6 @@ static void extract_html_body_signals(const std::vector<u8> &resp,
         }
     }
     if (body_start == 0) {
-        // Fallback: \n\n
         for (size_t i = 0; i + 1 < limit; ++i) {
             if (resp[i]=='\n' && resp[i+1]=='\n') {
                 body_start = i + 2;
@@ -1551,20 +1452,14 @@ static void extract_html_body_signals(const std::vector<u8> &resp,
         }
     }
 
-    // If no separator found, scan whole buffer (e.g. raw HTML without HTTP headers)
     std::string body(resp.begin() + (std::ptrdiff_t)body_start,
                      resp.begin() + (std::ptrdiff_t)limit);
 
-    // Lower-case copy for case-insensitive searches
     std::string lbody = body;
     for (char &c : lbody) c = (char)tolower((unsigned char)c);
 
-
     {
-        // Collect all <meta ...> tags via manual find — avoids regex DFS stack overflow.
-        // Helper: extract a quoted or unquoted attribute value from a tag string.
         auto get_attr = [](const std::string &tag, const std::string &attr_lc) -> std::string {
-            // Work on a lowercased copy for matching, but extract value from original
             std::string ltag = tag;
             for (char &c : ltag) c = (char)tolower((unsigned char)c);
 
@@ -1572,13 +1467,11 @@ static void extract_html_body_signals(const std::vector<u8> &resp,
             while (pos < ltag.size()) {
                 size_t ap = ltag.find(attr_lc, pos);
                 if (ap == std::string::npos) break;
-                // Must be preceded by whitespace or start-of-string
                 if (ap > 0 && !isspace((unsigned char)ltag[ap - 1])) { pos = ap + 1; continue; }
                 size_t after = ap + attr_lc.size();
-                // Skip spaces then '='
                 while (after < ltag.size() && ltag[after] == ' ') ++after;
                 if (after >= ltag.size() || ltag[after] != '=') { pos = ap + 1; continue; }
-                ++after; // skip '='
+                ++after;
                 while (after < ltag.size() && ltag[after] == ' ') ++after;
                 if (after >= ltag.size()) break;
                 char q = ltag[after];
@@ -1591,7 +1484,6 @@ static void extract_html_body_signals(const std::vector<u8> &resp,
                     while (!v.empty() && isspace((unsigned char)v.back()))  v.pop_back();
                     return v;
                 } else {
-                    // unquoted value
                     size_t vend = after;
                     while (vend < tag.size() && !isspace((unsigned char)tag[vend]) &&
                            tag[vend] != '>' && tag[vend] != '"' && tag[vend] != '\'') ++vend;
@@ -1604,10 +1496,8 @@ static void extract_html_body_signals(const std::vector<u8> &resp,
             return "";
         };
 
-        // Scan body for <meta ...> tags manually (bounded: skip tags > 500 chars)
         size_t scan_pos = 0;
         while (scan_pos < body.size()) {
-            // case-insensitive find of "<meta"
             size_t mp = std::string::npos;
             for (size_t k = scan_pos; k + 5 <= body.size(); ++k) {
                 if (tolower((unsigned char)body[k])   == '<' &&
@@ -1621,7 +1511,6 @@ static void extract_html_body_signals(const std::vector<u8> &resp,
             }
             if (mp == std::string::npos) break;
 
-            // Find closing '>' — cap search at 500 chars to stay safe
             size_t ge = body.find('>', mp);
             if (ge == std::string::npos || ge - mp > 500) { scan_pos = mp + 5; continue; }
             scan_pos = ge + 1;
@@ -1632,7 +1521,6 @@ static void extract_html_body_signals(const std::vector<u8> &resp,
 
             if (name_val.empty() || content_val.empty()) continue;
 
-            // lower-case the name for comparison
             std::string lname = name_val;
             for (char &c : lname) c = (char)tolower((unsigned char)c);
 
@@ -1660,8 +1548,6 @@ static void extract_html_body_signals(const std::vector<u8> &resp,
     }
 
     {
-        // Extract HTML comments manually — avoids [\s\S]{0,300}? regex DFS overflow.
-        // Keywords that suggest a tech-reveal comment
         static const std::vector<std::string> kw = {
             "generated by", "built with", "powered by", "created with",
             "wordpress", "drupal", "magento", "joomla", "prestashop",
@@ -1675,11 +1561,9 @@ static void extract_html_body_signals(const std::vector<u8> &resp,
             if (cs == std::string::npos) break;
             size_t ce = body.find("-->", cs + 4);
             if (ce == std::string::npos) break;
-            // Limit inner content to 300 chars
             size_t inner_len = ce - (cs + 4);
             if (inner_len <= 300) {
                 std::string inner = body.substr(cs + 4, inner_len);
-                // trim
                 while (!inner.empty() && isspace((unsigned char)inner.front())) inner.erase(inner.begin());
                 while (!inner.empty() && isspace((unsigned char)inner.back()))  inner.pop_back();
                 if (!inner.empty()) {
@@ -1687,14 +1571,13 @@ static void extract_html_body_signals(const std::vector<u8> &resp,
                     for (char &c : lower_inner) c = (char)tolower((unsigned char)c);
                     for (const auto &k : kw) {
                         if (lower_inner.find(k) != std::string::npos) {
-                            // Collapse internal whitespace for cleaner output
                             std::string cleaned;
                             bool ws = false;
                             for (char c : inner) {
                                 if (isspace((unsigned char)c)) { if (!ws) { cleaned += ' '; ws = true; } }
                                 else                           { cleaned += c; ws = false; }
                             }
-                            fp.html_comments.push_back(cleaned);
+                            if (fp.html_comments.size() < 32) fp.html_comments.push_back(cleaned);
                             break;
                         }
                     }
@@ -1702,7 +1585,6 @@ static void extract_html_body_signals(const std::vector<u8> &resp,
             }
             cpos = ce + 3;
         }
-        // Deduplicate
         std::sort(fp.html_comments.begin(), fp.html_comments.end());
         fp.html_comments.erase(std::unique(fp.html_comments.begin(), fp.html_comments.end()),
                                fp.html_comments.end());
@@ -1712,7 +1594,6 @@ static void extract_html_body_signals(const std::vector<u8> &resp,
        
         size_t scan_p = 0;
         while (scan_p < body.size()) {
-            // Case-insensitive find of '<p'
             size_t ptag = std::string::npos;
             for (size_t k = scan_p; k + 2 <= body.size(); ++k) {
                 if ((body[k] == '<' || body[k] == '<') &&
@@ -1723,19 +1604,15 @@ static void extract_html_body_signals(const std::vector<u8> &resp,
                 }
             }
             if (ptag == std::string::npos) break;
-            // Find the '>' that closes the opening <p ...>
             size_t pgt = body.find('>', ptag);
             if (pgt == std::string::npos || pgt - ptag > 300) { scan_p = ptag + 2; continue; }
             std::string open_tag = body.substr(ptag, pgt - ptag + 1);
-            // Check if class contains "command" (case-insensitive)
             std::string open_lc = open_tag;
             for (char &c : open_lc) c = (char)tolower((unsigned char)c);
             if (open_lc.find("class=") != std::string::npos &&
                 open_lc.find("command") != std::string::npos)
             {
-                // Extract text content up to </p>
                 size_t content_start = pgt + 1;
-                // Find </p> case-insensitively
                 size_t close_pos = std::string::npos;
                 for (size_t k = content_start; k + 3 <= body.size(); ++k) {
                     if (body[k] == '<' &&
@@ -1748,7 +1625,6 @@ static void extract_html_body_signals(const std::vector<u8> &resp,
                 size_t text_end = (close_pos != std::string::npos)
                                 ? close_pos : std::min(content_start + 200, body.size());
                 std::string text = body.substr(content_start, text_end - content_start);
-                // Strip any inner HTML tags
                 std::string plain;
                 bool in_tag = false;
                 for (char c : text) {
@@ -1756,7 +1632,6 @@ static void extract_html_body_signals(const std::vector<u8> &resp,
                     else if (c == '>') in_tag = false;
                     else if (!in_tag) plain += c;
                 }
-                // Collapse whitespace
                 std::string clean_text;
                 bool ws2 = false;
                 for (char c : plain) {
@@ -1769,7 +1644,7 @@ static void extract_html_body_signals(const std::vector<u8> &resp,
                     std::string entry = "[p.command] " + clean_text;
                     bool dup = false;
                     for (const auto &e : fp.html_comments) if (e == entry) { dup = true; break; }
-                    if (!dup) fp.html_comments.push_back(entry);
+                    if (!dup && fp.html_comments.size() < 32) fp.html_comments.push_back(entry);
                 }
                 scan_p = (close_pos != std::string::npos) ? close_pos + 4 : pgt + 1;
             } else {
@@ -1778,16 +1653,11 @@ static void extract_html_body_signals(const std::vector<u8> &resp,
         }
     }
 
-
     {
-        // Detect platform-specific URL paths in href attributes.
-        // Manual scan of href="..." values — avoids regex DFS on large HTML bodies.
-        // Signature data (needle -> label) comes from signatures.conf [paths].
         const auto &sigs = platform_signatures();
 
         size_t hpos = 0;
         while (hpos < lbody.size()) {
-            // Find next href=
             size_t hp = lbody.find("href=", hpos);
             if (hp == std::string::npos) break;
             hpos = hp + 5;
@@ -1797,9 +1667,7 @@ static void extract_html_body_signals(const std::vector<u8> &resp,
             ++hpos;
             size_t val_end = lbody.find(q, hpos);
             if (val_end == std::string::npos || val_end - hpos > 300) continue;
-            // lbody slice for this href value (already lowercase)
             std::string href_val = lbody.substr(hpos, val_end - hpos);
-            // original-case value for display
             std::string href_orig = body.substr(hpos, val_end - hpos);
             hpos = val_end + 1;
 
@@ -1809,24 +1677,19 @@ static void extract_html_body_signals(const std::vector<u8> &resp,
                     bool dup = false;
                     for (const auto &existing : fp.link_platform_paths)
                         if (existing == entry) { dup = true; break; }
-                    if (!dup) fp.link_platform_paths.push_back(entry);
+                    if (!dup && fp.link_platform_paths.size() < 32) fp.link_platform_paths.push_back(entry);
                 }
             }
         }
     }
 
-
     {
-        // Collect all <script ...> blocks manually — avoids [\s\S]{0,8000}? DFS overflow.
-        // Global names to search for come from signatures.conf [jsglobals].
         const auto &sigs = platform_signatures();
 
         std::vector<std::string> script_blocks;
         {
             size_t spos = 0;
-            // lowercase body for case-insensitive tag search
             while (spos < body.size()) {
-                // Find opening <script tag
                 size_t tag_start = std::string::npos;
                 for (size_t k = spos; k + 7 <= body.size(); ++k) {
                     if (tolower((unsigned char)body[k])   == '<' &&
@@ -1841,12 +1704,10 @@ static void extract_html_body_signals(const std::vector<u8> &resp,
                     }
                 }
                 if (tag_start == std::string::npos) break;
-                // Find the '>' closing the opening tag
                 size_t tag_gt = body.find('>', tag_start);
                 if (tag_gt == std::string::npos) break;
                 size_t content_start = tag_gt + 1;
 
-                // Find </script>
                 size_t close_pos = std::string::npos;
                 for (size_t k = content_start; k + 9 <= body.size(); ++k) {
                     if (body[k] == '<' &&
@@ -1867,17 +1728,13 @@ static void extract_html_body_signals(const std::vector<u8> &resp,
                 if (block_len > 0 && block_len <= 8000)
                     script_blocks.push_back(body.substr(content_start, block_len));
 
-                // Advance past </script>
                 size_t close_gt = body.find('>', close_pos);
                 spos = (close_gt != std::string::npos) ? close_gt + 1 : close_pos + 9;
             }
         }
 
-        // For each script block, search for JS globals using simple find()
-        // instead of constructing a new regex per global per block.
         for (const auto &block : script_blocks) {
             for (const auto &gname : sigs.js_globals) {
-                // Patterns: "window.<gname>" or "var <gname>"
                 bool found = (block.find("window." + gname) != std::string::npos ||
                               block.find("var "    + gname) != std::string::npos);
                 if (found) {
@@ -1892,12 +1749,10 @@ static void extract_html_body_signals(const std::vector<u8> &resp,
     }
 
     {
-        // Framework/CMS HTML attribute signatures come from signatures.conf [attrs].
         const auto &sigs = platform_signatures();
 
         for (const auto &sig : sigs.attr_sigs) {
-            if (sig.label.empty()) continue;  // deliberately suppressed
-            // Search in the lowercase body copy for case-insensitive match
+            if (sig.label.empty()) continue;
             std::string la = sig.attr;
             for (char &c : la) c = (char)tolower((unsigned char)c);
             if (lbody.find(la) != std::string::npos) {
@@ -1911,10 +1766,6 @@ static void extract_html_body_signals(const std::vector<u8> &resp,
     }
 
     {
-        // Score each platform/framework against the signals collected above.
-        // All per-platform rules, meta-tag hints, and cross-platform suppression
-        // (e.g. Next.js implies React, so don't double-report React) come from
-        // signatures.conf [platform.*] / [meta_hint_platforms] / [suppress].
         const auto &sigs = platform_signatures();
 
         std::map<std::string, int> scores;
@@ -1944,10 +1795,6 @@ static void extract_html_body_signals(const std::vector<u8> &resp,
                         break;
 
                     case PlatformRule::Kind::FieldAnyNonEmpty: {
-                        // arg = comma-separated list of HTTP header names (e.g. "X-Iinfo" or
-                        // "x_iinfo" -- underscores and hyphens are interchangeable). Looked up
-                        // directly against fp.raw_headers, so any response header can be used
-                        // as a signature straight from signatures.conf with no C++ change.
                         bool any = false;
                         for (auto fname : platform_sig_detail::split_comma(rule.arg)) {
                             for (char &c : fname) {
@@ -1962,13 +1809,11 @@ static void extract_html_body_signals(const std::vector<u8> &resp,
                     }
 
                     case PlatformRule::Kind::BodyContains:
-                        // rule.arg was already lowercased at parse time.
                         if (lbody.find(rule.arg) != std::string::npos)
                             bump(platform, rule.weight);
                         break;
 
                     case PlatformRule::Kind::HeaderValueContains: {
-                        // rule.header and rule.arg were already lowercased at parse time.
                         auto it = fp.raw_headers.find(rule.header);
                         if (it != fp.raw_headers.end()) {
                             std::string lv = it->second;
@@ -1982,17 +1827,8 @@ static void extract_html_body_signals(const std::vector<u8> &resp,
             }
         }
 
-        // Snapshot the *structural-only* scores (paths, JS globals, HTML
-        // comments, response body, header presence) before meta-tag hints
-        // get mixed in below. This is what lets us catch a spoofed
-        // meta:generator: a page can trivially lie in a <meta name=generator>
-        // tag (WAFs/honeypots sometimes do this on purpose to mislead
-        // scanners), but faking convincing paths, JS globals, and body
-        // content for a *different* platform at the same time is much
-        // harder, so a strong disagreement between the two is a real signal.
         std::map<std::string, int> structural_scores = scores;
 
-        // --- Generic CMS/framework hints from meta tags (meta_generator, meta_cms, ...) ---
         auto gen_hint = [&](const std::string &val, const std::string &platform, int w) {
             if (!val.empty()) {
                 std::string lv = val;
@@ -2010,7 +1846,6 @@ static void extract_html_body_signals(const std::vector<u8> &resp,
             gen_hint(fp.meta_built_with, platform, 1);
         }
 
-        // --- Cross-platform suppression (e.g. Next.js >= 2 implies React; don't double-report) ---
         for (const auto &sr : sigs.suppress_rules) {
             auto it = scores.find(sr.trigger_platform);
             if (it != scores.end() && it->second >= sr.trigger_min_score)
@@ -2020,15 +1855,13 @@ static void extract_html_body_signals(const std::vector<u8> &resp,
                 structural_scores[sr.suppressed_platform] = 0;
         }
 
-                // Pick winner (score >= 2 to avoid single-field false positives)
         std::string best;
-        int best_score = 1; // minimum threshold
+        int best_score = 1;
         bool any_qualified = false;
         for (const auto &[name, score] : scores) {
             if (score > best_score) { best_score = score; best = name; any_qualified = true; }
         }
 
-        // If two platforms tie, report both
         std::vector<std::string> tied;
         if (any_qualified) {
             for (const auto &[name, score] : scores)
@@ -2046,9 +1879,6 @@ static void extract_html_body_signals(const std::vector<u8> &resp,
             fp.body_platform_hint += " (tied, score=" + std::to_string(best_score) + ")";
         }
 
-        // --- Generator-tag spoof check ---------------------------------
-        // Find the platform name meta_generator itself literally claims
-        // (if any), independent of the scored winner above.
         std::string claimed;
         {
             std::string lgen = fp.meta_generator;
@@ -2060,10 +1890,8 @@ static void extract_html_body_signals(const std::vector<u8> &resp,
             }
         }
 
-        // Strongest structural (non-meta-tag) platform, independent of what
-        // the generator tag says.
         std::string structural_top;
-        int structural_top_score = 1; // same "> 1" confidence bar as the main winner
+        int structural_top_score = 1;
         for (const auto &[name, score] : structural_scores) {
             if (score > structural_top_score) { structural_top_score = score; structural_top = name; }
         }
@@ -2078,13 +1906,6 @@ static void extract_html_body_signals(const std::vector<u8> &resp,
                 for (char &c : ln) c = (char)tolower((unsigned char)c);
                 if (ln == lc) { claimed_structural_score = score; break; }
             }
-            // Flag only a *confident, contradicted* claim: real independent
-            // structural evidence (score >= 3, i.e. more than one corroborating
-            // signal) for a platform other than the one the generator tag
-            // names, while that claimed platform has little/no structural
-            // backing of its own. This intentionally stays quiet on weak/
-            // single-signal cases to avoid crying wolf on ordinary noise
-            // (shared JS libraries, boilerplate comments, etc.).
             if (lc != ls && structural_top_score >= 3 && claimed_structural_score <= 1) {
                 fp.tamper_hint = "meta:generator claims '" + claimed + "' but structural evidence "
                                   "(paths/JS/comments/body/headers) points to '" + structural_top +
@@ -2099,31 +1920,24 @@ static void extract_html_body_signals(const std::vector<u8> &resp,
 static std::vector<u8> dechunk_body(const u8 *body_ptr, size_t body_len)
 {
     std::vector<u8> out;
-    out.reserve(body_len); // final size <= encoded size
+    out.reserve(body_len);
 
     size_t pos = 0;
     while (pos < body_len) {
-        // ---- find end of the chunk-size line (terminated by \r\n) -------
         size_t line_end = pos;
         while (line_end + 1 < body_len &&
                !(body_ptr[line_end] == '\r' && body_ptr[line_end + 1] == '\n'))
             ++line_end;
-        if (line_end + 1 >= body_len) break; // malformed / truncated
+        if (line_end + 1 >= body_len) break;
 
-        // Chunk-size may have extensions after ';' (e.g. "1a3;foo=bar") —
-        // only the hex digits before ';' matter.
         size_t size_str_len = line_end - pos;
         std::string size_field(reinterpret_cast<const char *>(body_ptr + pos), size_str_len);
         size_t semi = size_field.find(';');
         if (semi != std::string::npos) size_field.resize(semi);
 
-        // Trim any stray whitespace
         while (!size_field.empty() && isspace((unsigned char)size_field.back()))
             size_field.pop_back();
 
-        // Strict hex parse with explicit overflow detection.
-        // (strtoul accepts "-1", "+5", "0x1F" and silently saturates to ULONG_MAX
-        //  on overflow; that saturated value later wrapped data_start + chunk_size.)
         size_t chunk_size = 0;
         {
             size_t i = 0;
@@ -2137,19 +1951,17 @@ static std::vector<u8> dechunk_body(const u8 *body_ptr, size_t body_len)
                 else if (c >= 'a' && c <= 'f') d = c - 'a' + 10;
                 else if (c >= 'A' && c <= 'F') d = c - 'A' + 10;
                 else { bad = true; break; }
-                if (chunk_size > ((size_t)-1 >> 4)) { bad = true; break; } // next shift would overflow
+                if (chunk_size > ((size_t)-1 >> 4)) { bad = true; break; }
                 chunk_size = (chunk_size << 4) | d;
             }
-            if (bad || digits == 0) break; // malformed chunk-size line
+            if (bad || digits == 0) break;
         }
 
-        size_t data_start = line_end + 2; // skip the \r\n after the size line
+        size_t data_start = line_end + 2;
 
-        if (chunk_size == 0) break; // terminating chunk — trailer/final CRLF follows, ignore
+        if (chunk_size == 0) break;
 
-        if (chunk_size > body_len - data_start) { // overflow-safe form of data_start + chunk_size > body_len
-            // Truncated/incomplete final chunk (e.g. connection cut mid-read):
-            // take what we have and stop rather than reading out of bounds.
+        if (chunk_size > body_len - data_start) {
             size_t avail = body_len - data_start;
             out.insert(out.end(), body_ptr + data_start, body_ptr + data_start + avail);
             break;
@@ -2158,7 +1970,6 @@ static std::vector<u8> dechunk_body(const u8 *body_ptr, size_t body_len)
         out.insert(out.end(), body_ptr + data_start, body_ptr + data_start + chunk_size);
 
         pos = data_start + chunk_size;
-        // Skip the trailing \r\n that follows each chunk's data
         if (pos + 1 < body_len && body_ptr[pos] == '\r' && body_ptr[pos + 1] == '\n')
             pos += 2;
     }
@@ -2166,15 +1977,8 @@ static std::vector<u8> dechunk_body(const u8 *body_ptr, size_t body_len)
     return out;
 }
 
-
-// Hard ceiling on decompressed body size. Fingerprinting only looks at the
-// first ~64 KB of body, so 4 MiB is generous while still bounding memory.
 static constexpr size_t MAX_DECOMPRESSED_BODY = 4u * 1024u * 1024u;
 
-// zlib inflate with (a) an output cap and (b) guaranteed termination.
-// Returns true if at least one byte was produced and the stream either ended,
-// was truncated (input ran out), or hit the cap. Partial output is kept on
-// truncation because a cut-off response is still useful for fingerprinting.
 static bool inflate_capped(const u8 *in_ptr, size_t in_len, int wbits,
                            std::vector<u8> &out)
 {
@@ -2192,17 +1996,14 @@ static bool inflate_capped(const u8 *in_ptr, size_t in_len, int wbits,
     for (;;) {
         if (zs.avail_out == 0) {
             size_t old = out.size();
-            if (old >= MAX_DECOMPRESSED_BODY) { ok = true; break; } // cap reached: keep what we have
+            if (old >= MAX_DECOMPRESSED_BODY) { ok = true; break; }
             size_t grown = std::min(old * 2, MAX_DECOMPRESSED_BODY);
             out.resize(grown);
-            zs.next_out  = out.data() + old;   // re-derive: resize may have moved the buffer
+            zs.next_out  = out.data() + old;
             zs.avail_out = (uInt)(grown - old);
         }
         int ret = inflate(&zs, Z_SYNC_FLUSH);
-        if (ret == Z_OK) continue;              // progress was made; go again
-        // Z_STREAM_END = complete. Z_BUF_ERROR = no progress possible, i.e. input
-        // exhausted before the stream ended (truncated). Both terminate the loop.
-        // Anything else (Z_DATA_ERROR, Z_MEM_ERROR, Z_NEED_DICT) is a failure.
+        if (ret == Z_OK) continue;
         ok = (ret == Z_STREAM_END || ret == Z_BUF_ERROR);
         break;
     }
@@ -2212,14 +2013,10 @@ static bool inflate_capped(const u8 *in_ptr, size_t in_len, int wbits,
 }
 
 #ifdef HAVE_ZSTD
-// Streaming zstd decode with an output cap. Never trusts the frame header's
-// declared content size for allocation (it is attacker-controlled).
 static bool zstd_decode_capped(const u8 *in_ptr, size_t in_len, std::vector<u8> &out)
 {
     ZSTD_DCtx *dctx = ZSTD_createDCtx();
     if (!dctx) return false;
-    // Refuse frames that demand more than 2^23 = 8 MiB of window memory.
-    // (ZSTD_d_windowLogMax is stable API from zstd 1.4.0.)
     ZSTD_DCtx_setParameter(dctx, ZSTD_d_windowLogMax, 23);
 
     out.clear();
@@ -2236,9 +2033,9 @@ static bool zstd_decode_capped(const u8 *in_ptr, size_t in_len, std::vector<u8> 
             break;
         }
         out_pos = zout.pos;
-        if (r == 0) break;                                   // frame complete
-        if (out_pos < out.size()) break;                     // room left but zstd wants more input: truncated
-        if (out.size() >= MAX_DECOMPRESSED_BODY) break;      // cap reached
+        if (r == 0) break;
+        if (out_pos < out.size()) break;
+        if (out.size() >= MAX_DECOMPRESSED_BODY) break;
         out.resize(std::min(out.size() * 2, MAX_DECOMPRESSED_BODY));
     }
     ZSTD_freeDCtx(dctx);
@@ -2249,7 +2046,6 @@ static bool zstd_decode_capped(const u8 *in_ptr, size_t in_len, std::vector<u8> 
 
 static std::vector<u8> decompress_body(const std::vector<u8> &resp)
 {
-    // ---- 1. Find header/body boundary ------------------------------------
     size_t hdr_end = 0;
     for (size_t i = 0; i + 3 < resp.size(); ++i) {
         if (resp[i]=='\r' && resp[i+1]=='\n' && resp[i+2]=='\r' && resp[i+3]=='\n') {
@@ -2258,24 +2054,21 @@ static std::vector<u8> decompress_body(const std::vector<u8> &resp)
         }
     }
     if (hdr_end == 0) {
-        // Try \n\n fallback
         for (size_t i = 0; i + 1 < resp.size(); ++i) {
             if (resp[i]=='\n' && resp[i+1]=='\n') { hdr_end = i + 2; break; }
         }
     }
-    if (hdr_end == 0 || hdr_end >= resp.size()) return resp; // no body
+    if (hdr_end == 0 || hdr_end >= resp.size()) return resp;
 
-    // ---- 2. Extract Content-Encoding value (lowercase) -------------------
     std::string ce = extract_header(resp, "Content-Encoding");
 
-    // ---- 2a. Extract Transfer-Encoding and dechunk first if needed -------
     std::string te = extract_header(resp, "Transfer-Encoding");
     for (char &c : te) c = (char)tolower((unsigned char)c);
 
     const u8 *raw_body_ptr = resp.data() + hdr_end;
     size_t    raw_body_len = resp.size() - hdr_end;
 
-    std::vector<u8> dechunked_storage; // keeps dechunked bytes alive if used
+    std::vector<u8> dechunked_storage;
     const u8 *body_ptr = raw_body_ptr;
     size_t    body_len = raw_body_len;
 
@@ -2286,8 +2079,6 @@ static std::vector<u8> decompress_body(const std::vector<u8> &resp)
     }
 
     if (ce.empty()) {
-        // No Content-Encoding: if we dechunked, we still need to hand back
-        // the dechunked plaintext body instead of the wire-framed original.
         if (te.find("chunked") != std::string::npos) {
             std::vector<u8> out;
             out.reserve(hdr_end + body_len);
@@ -2295,34 +2086,29 @@ static std::vector<u8> decompress_body(const std::vector<u8> &resp)
             out.insert(out.end(), body_ptr, body_ptr + body_len);
             return out;
         }
-        return resp; // nothing to do
+        return resp;
     }
 
-    // Lowercase for comparison
     for (char &c : ce) c = (char)tolower((unsigned char)c);
 
     std::vector<u8> decompressed;
     bool success = false;
 
-    // ---- 3a. gzip / deflate via zlib ------------------------------------
     if (ce.find("gzip") != std::string::npos ||
         ce.find("deflate") != std::string::npos)
     {
-        // windowBits 15+16 = gzip only; 15+32 = auto-detect gzip or zlib wrapper
         int wbits = (ce.find("gzip") != std::string::npos) ? 15 + 16
                                                             : 15 + 32;
         success = inflate_capped(body_ptr, body_len, wbits, decompressed);
         if (!success) {
-            // deflate: try raw inflate (no zlib header) as last resort
             success = inflate_capped(body_ptr, body_len, -15, decompressed);
         }
     }
 
-    // ---- 3b. Brotli (br) ------------------------------------------------
 #ifdef HAVE_BROTLI
     else if (ce.find("br") != std::string::npos)
     {
-        size_t decoded_size = body_len * 6 > 131072 ? body_len * 6 : 131072;
+        size_t decoded_size = std::min<size_t>(body_len * 6 > 131072 ? body_len * 6 : 131072, MAX_DECOMPRESSED_BODY);
         decompressed.resize(decoded_size);
         BrotliDecoderResult bret = BrotliDecoderDecompress(
             body_len, body_ptr,
@@ -2331,8 +2117,7 @@ static std::vector<u8> decompress_body(const std::vector<u8> &resp)
             decompressed.resize(decoded_size);
             success = !decompressed.empty();
         } else {
-            // Buffer too small: try larger buffer (some br bodies are very sparse)
-            decoded_size = body_len * 20 > 524288 ? body_len * 20 : 524288;
+            decoded_size = std::min<size_t>(body_len * 20 > 524288 ? body_len * 20 : 524288, MAX_DECOMPRESSED_BODY);
             decompressed.resize(decoded_size);
             bret = BrotliDecoderDecompress(
                 body_len, body_ptr,
@@ -2342,12 +2127,37 @@ static std::vector<u8> decompress_body(const std::vector<u8> &resp)
                 success = !decompressed.empty();
             }
         }
+        if (!success) {
+            BrotliDecoderState *bst = BrotliDecoderCreateInstance(nullptr, nullptr, nullptr);
+            if (bst) {
+                std::vector<u8> partial;
+                std::vector<u8> chunk(65536);
+                size_t avail_in = body_len;
+                const uint8_t *next_in = body_ptr;
+                for (;;) {
+                    size_t avail_out = chunk.size();
+                    uint8_t *next_out = chunk.data();
+                    BrotliDecoderResult sr = BrotliDecoderDecompressStream(
+                        bst, &avail_in, &next_in, &avail_out, &next_out, nullptr);
+                    partial.insert(partial.end(), chunk.data(), chunk.data() + (chunk.size() - avail_out));
+                    if (partial.size() >= MAX_DECOMPRESSED_BODY) {
+                        partial.resize(MAX_DECOMPRESSED_BODY);
+                        break;
+                    }
+                    if (sr == BROTLI_DECODER_RESULT_NEEDS_MORE_OUTPUT || avail_out == 0) continue;
+                    break;
+                }
+                BrotliDecoderDestroyInstance(bst);
+                if (!partial.empty()) {
+                    decompressed = std::move(partial);
+                    success = true;
+                }
+            }
+        }
     }
 #else
     else if (ce.find("br") != std::string::npos)
     {
-        // Brotli not compiled in — return the (already dechunked) body unchanged.
-        // Build with -DHAVE_BROTLI -lbrotlidec to enable.
         fprintf(stderr, "  [decompress] br encoding detected but Brotli not compiled in"
                         " — body will be undecompressed\n");
         std::vector<u8> out;
@@ -2358,7 +2168,6 @@ static std::vector<u8> decompress_body(const std::vector<u8> &resp)
     }
 #endif
 
-    // ---- 3c. Zstandard (zstd) -------------------------------------------
 #ifdef HAVE_ZSTD
     else if (ce.find("zstd") != std::string::npos)
     {
@@ -2377,11 +2186,7 @@ static std::vector<u8> decompress_body(const std::vector<u8> &resp)
     }
 #endif
 
-    // ---- 4. Reassemble response: headers + decompressed body -------------
     if (!success || decompressed.empty()) {
-        // Compression failed (or unrecognized ce) — still return the
-        // dechunked-but-not-decompressed body rather than the raw wire
-        // bytes, so downstream code never sees leftover chunk framing.
         std::vector<u8> out;
         out.reserve(hdr_end + body_len);
         out.insert(out.end(), resp.begin(), resp.begin() + (std::ptrdiff_t)hdr_end);
@@ -2391,22 +2196,17 @@ static std::vector<u8> decompress_body(const std::vector<u8> &resp)
 
     std::vector<u8> out;
     out.reserve(hdr_end + decompressed.size());
-    // Copy headers verbatim
     out.insert(out.end(), resp.begin(), resp.begin() + (std::ptrdiff_t)hdr_end);
-    // Append decompressed body
     out.insert(out.end(), decompressed.begin(), decompressed.end());
     return out;
 }
 
-/* Populate an HttpFingerprint from a raw response buffer */
 static HttpFingerprint make_http_fingerprint(const std::vector<u8> &resp,
                                              const std::string     &phase,
                                              bool                   is_ssl,
                                              const TlsCertInfo     &cert_info = TlsCertInfo{})
 {
 
-    // decompress_body() can throw (bad_alloc / length_error on hostile input).
-    // Never let a single bad response take the scanner down: fall back to raw bytes.
     std::vector<u8> decompressed_tmp;
     try {
         decompressed_tmp = decompress_body(resp);
@@ -2431,7 +2231,6 @@ static HttpFingerprint make_http_fingerprint(const std::vector<u8> &resp,
     fp.location    = extract_header(effective, "Location");
     fp.raw_headers = collect_all_headers(effective, &fp.duplicate_headers);
 
-    // ---- CDN / Cache / Proxy infrastructure headers ----
     fp.x_amz_cf_pop              = extract_header(effective, "X-Amz-Cf-Pop");
     fp.x_amz_cf_id               = extract_header(effective, "X-Amz-Cf-Id");
     fp.x_cache                   = extract_header(effective, "X-Cache");
@@ -2463,18 +2262,15 @@ static HttpFingerprint make_http_fingerprint(const std::vector<u8> &resp,
     fp.x_magento_cache_debug     = extract_header(effective, "X-Magento-Cache-Debug");
     fp.x_wordpress_cache         = extract_header(effective, "X-WordPress-Cache");
     fp.x_prestashop_cache        = extract_header(effective, "X-Prestashop-Cache");
-    // ---- Security ----
     fp.www_authenticate          = extract_header(effective, "WWW-Authenticate");
     fp.x_content_type_options    = extract_header(effective, "X-Content-Type-Options");
     fp.strict_transport_security = extract_header(effective, "Strict-Transport-Security");
     fp.report_to_group           = extract_report_to_group(effective);
     fp.coop_report_to_group      = extract_coop_report_to(effective);
-    // ---- APM / Tracing ----
     fp.x_newrelic_app_data       = extract_header(effective, "X-NewRelic-App-Data");
     fp.x_request_id              = extract_header(effective, "X-Request-Id");
     fp.server_timing             = extract_header(effective, "Server-Timing");
     fp.x_cloud_trace_context     = extract_header(effective, "X-Cloud-Trace-Context");
-    // ---- CDN vendor specifics ----
     fp.x_cdn                     = extract_header(effective, "X-CDN");
     fp.x_edge_location           = extract_header(effective, "X-Edge-Location");
     fp.x_edge_connect            = extract_header(effective, "X-Edge-Connect");
@@ -2487,13 +2283,11 @@ static HttpFingerprint make_http_fingerprint(const std::vector<u8> &resp,
     fp.x_backend_server          = extract_header(effective, "X-Backend-Server");
     fp.x_orig_cache              = extract_header(effective, "X-Orig-Cache");
     fp.x_proxy_cache             = extract_header(effective, "X-Proxy-Cache");
-    // ---- AWS extended ----
     fp.x_amz_storage_class       = extract_header(effective, "X-Amz-Storage-Class");
     fp.x_amz_delete_marker       = extract_header(effective, "X-Amz-Delete-Marker");
     fp.x_amz_expiration          = extract_header(effective, "X-Amz-Expiration");
     fp.x_amz_replication_status  = extract_header(effective, "X-Amz-Replication-Status");
     fp.x_amz_request_charged     = extract_header(effective, "X-Amz-Request-Charged");
-    // ---- GCP / GCS ----
     fp.x_google_cache_control    = extract_header(effective, "X-Google-Cache-Control");
     fp.x_google_cache_hit        = extract_header(effective, "X-Google-Cache-Hit");
     fp.x_google_load_balancer    = extract_header(effective, "X-Google-Load-Balancer");
@@ -2503,7 +2297,6 @@ static HttpFingerprint make_http_fingerprint(const std::vector<u8> &resp,
     fp.x_guploader               = extract_header(effective, "X-GUploader");
     fp.x_gcs_bucket              = extract_header(effective, "X-GCS-Bucket");
     fp.x_gcs_object_generation   = extract_header(effective, "X-GCS-Object-Generation");
-    // ---- Azure / MS Edge ----
     fp.x_ms_edge_ref             = extract_header(effective, "X-MS-Edge-Ref");
     fp.x_ms_request_id           = extract_header(effective, "X-MS-RequestId");
     fp.x_ms_client_request_id    = extract_header(effective, "X-MS-Client-RequestId");
@@ -2511,7 +2304,6 @@ static HttpFingerprint make_http_fingerprint(const std::vector<u8> &resp,
     fp.x_azure_ref               = extract_header(effective, "X-Azure-Ref");
     fp.x_azure_request_id        = extract_header(effective, "X-Azure-RequestId");
     fp.x_msedge_ref              = extract_header(effective, "X-MSEdge-Ref");
-    // ---- Load balancer ----
     fp.x_lb_node                 = extract_header(effective, "X-LB-Node");
     fp.x_lb_tag                  = extract_header(effective, "X-LB-Tag");
     fp.x_lb_instance             = extract_header(effective, "X-LB-Instance");
@@ -2523,7 +2315,6 @@ static HttpFingerprint make_http_fingerprint(const std::vector<u8> &resp,
     fp.x_haproxy_node            = extract_header(effective, "X-HAProxy-Node");
     fp.x_haproxy_backend         = extract_header(effective, "X-HAProxy-Backend");
     fp.x_haproxy_config          = extract_header(effective, "X-HAProxy-Config");
-    // ---- Nginx / Varnish / Squid ----
     fp.x_nginx_cache_status      = extract_header(effective, "X-Nginx-Cache-Status");
     fp.x_nginx_proxy             = extract_header(effective, "X-Nginx-Proxy");
     fp.x_cache_id                = extract_header(effective, "X-Cache-Id");
@@ -2540,7 +2331,6 @@ static HttpFingerprint make_http_fingerprint(const std::vector<u8> &resp,
     fp.x_varnish_session         = extract_header(effective, "X-Varnish-Session");
     fp.x_varnish_hit             = extract_header(effective, "X-Varnish-Hit");
     fp.x_varnish_ttl             = extract_header(effective, "X-Varnish-TTL");
-    // ---- Auth ----
     fp.x_auth_token              = extract_header(effective, "X-Auth-Token");
     fp.x_auth_request_redirect   = extract_header(effective, "X-Auth-Request-Redirect");
     fp.x_auth_request_url        = extract_header(effective, "X-Auth-Request-URL");
@@ -2550,7 +2340,6 @@ static HttpFingerprint make_http_fingerprint(const std::vector<u8> &resp,
     fp.x_csrf_token              = extract_header(effective, "X-CSRF-Token");
     fp.x_csrf_param              = extract_header(effective, "X-CSRF-Param");
     fp.x_csrf_header             = extract_header(effective, "X-CSRF-Header");
-    // ---- Debug / CMS ----
     fp.x_debug                   = extract_header(effective, "X-Debug");
     fp.x_debug_token             = extract_header(effective, "X-Debug-Token");
     fp.x_debug_token_link        = extract_header(effective, "X-Debug-Token-Link");
@@ -2563,7 +2352,6 @@ static HttpFingerprint make_http_fingerprint(const std::vector<u8> &resp,
     fp.x_magento_layout          = extract_header(effective, "X-Magento-Layout");
     fp.x_prestashop_store        = extract_header(effective, "X-Prestashop-Store");
     fp.x_prestashop_theme        = extract_header(effective, "X-Prestashop-Theme");
-    // ---- Timing / Rate limiting ----
     fp.x_response_time           = extract_header(effective, "X-Response-Time");
     fp.x_execution_time          = extract_header(effective, "X-Execution-Time");
     fp.x_process_time            = extract_header(effective, "X-Process-Time");
@@ -2574,7 +2362,6 @@ static HttpFingerprint make_http_fingerprint(const std::vector<u8> &resp,
     fp.x_ratelimit_reset         = extract_header(effective, "X-RateLimit-Reset");
     fp.x_ratelimit_retry_after   = extract_header(effective, "X-RateLimit-Retry-After");
     fp.x_ratelimit_resource      = extract_header(effective, "X-RateLimit-Resource");
-    // ---- Misc ----
     fp.x_mailer                  = extract_header(effective, "X-Mailer");
     fp.x_php_script              = extract_header(effective, "X-PHP-Script");
     fp.x_php_origin              = extract_header(effective, "X-PHP-Origin");
@@ -2584,7 +2371,6 @@ static HttpFingerprint make_http_fingerprint(const std::vector<u8> &resp,
     fp.x_object_storage_class    = extract_header(effective, "X-Object-Storage-Class");
     fp.x_bucket_location         = extract_header(effective, "X-Bucket-Location");
     fp.x_bucket_versioning       = extract_header(effective, "X-Bucket-Versioning");
-    // ---- CI/CD / DevOps identity headers ----
     fp.x_jenkins                 = extract_header(effective, "X-Jenkins");
     fp.x_hudson                  = extract_header(effective, "X-Hudson");
     fp.x_teamcity_node_id        = extract_header(effective, "X-TeamCity-Node-Id");
@@ -2594,19 +2380,14 @@ static HttpFingerprint make_http_fingerprint(const std::vector<u8> &resp,
     fp.is_4xx      = (fp.status_code >= 400 && fp.status_code < 500);
     fp.tls_cert    = cert_info;
 
-    // Build printable snippet (first 200 chars of response)
     size_t snip = std::min(effective.size(), (size_t)200);
     for (size_t i = 0; i < snip; ++i) {
         unsigned char c = effective[i];
         fp.raw_snippet += (c >= 32 && c < 127) ? (char)c : '.';
     }
 
-    // ---- HTML body signals (meta tags, comments, links, JS globals) ----
     extract_html_body_signals(effective, fp);
 
-    // ---- one-pass [terms] scan over the whole decoded response -----------
-    // Runs on the same bytes as everything above (dechunked + decompressed),
-    // so compressed bodies are searched too. Never throws; capped internally.
     {
         static const ts::TermSet empty_terms;
         const auto &sigs_for_terms = platform_signatures();
@@ -2616,22 +2397,20 @@ static HttpFingerprint make_http_fingerprint(const std::vector<u8> &resp,
     return fp;
 }
 
-
 static HttpFingerprint merge_http_fingerprints(
     const std::vector<HttpFingerprint> &fps)
 {
     if (fps.empty()) return {};
-    if (fps.size() == 1) return fps[0];   // nothing to merge
+    if (fps.size() == 1) return fps[0];
     auto merge_field = [](const std::vector<HttpFingerprint> &src,
                           std::string HttpFingerprint::*field) -> std::string {
-        std::vector<std::string> seen_lc;   // lowercase copies for dedup
-        std::vector<std::string> ordered;   // original-case, insertion order
+        std::vector<std::string> seen_lc;
+        std::vector<std::string> ordered;
 
         for (const auto &fp : src) {
             const std::string &val = fp.*field;
             if (val.empty()) continue;
 
-            // Normalise: collapse whitespace, trim
             std::string clean;
             clean.reserve(val.size());
             bool ws = false;
@@ -2657,7 +2436,6 @@ static HttpFingerprint merge_http_fingerprints(
         return result;
     };
 
-    // Helper for vector<string> fields: union of all unique entries
     auto merge_vec = [](const std::vector<HttpFingerprint> &src,
                         std::vector<std::string> HttpFingerprint::*field)
         -> std::vector<std::string>
@@ -2682,7 +2460,6 @@ static HttpFingerprint merge_http_fingerprints(
     HttpFingerprint merged;
     merged.phase = "merged";
 
-    // Merge all simple string fields
     merged.server         = merge_field(fps, &HttpFingerprint::server);
     merged.osd_name       = merge_field(fps, &HttpFingerprint::osd_name);
     merged.powered_by     = merge_field(fps, &HttpFingerprint::powered_by);
@@ -2690,8 +2467,6 @@ static HttpFingerprint merge_http_fingerprints(
     {
         auto is_redirect_title = [](const std::string &t) -> bool {
             if (t.size() < 13) return false;
-            // lower-case compare of first 13 chars against "redirecting to"
-            // (we check both 13-char prefix "redirecting t" and full "redirecting to ")
             static const char kRedirPrefix[] = "redirecting to";
             for (size_t i = 0; i < sizeof(kRedirPrefix) - 1 && i < t.size(); ++i) {
                 if ((char)tolower((unsigned char)t[i]) != kRedirPrefix[i])
@@ -2706,13 +2481,12 @@ static HttpFingerprint merge_http_fingerprints(
             if (fp.title.empty()) continue;
             last_any_title = fp.title;
             if (!is_redirect_title(fp.title))
-                best_title = fp.title;   // keep updating — we want the LAST such title
+                best_title = fp.title;
         }
         merged.title = best_title.empty() ? last_any_title : best_title;
     }
     merged.via            = merge_field(fps, &HttpFingerprint::via);
     merged.x_generator    = merge_field(fps, &HttpFingerprint::x_generator);
-    // Location / redirect_url: keep from last hop that had one
     for (const auto &fp : fps) {
         if (!fp.location.empty())     merged.location     = fp.location;
         if (!fp.redirect_url.empty()) merged.redirect_url = fp.redirect_url;
@@ -2857,13 +2631,11 @@ static HttpFingerprint merge_http_fingerprints(
     merged.x_object_storage_class    = merge_field(fps, &HttpFingerprint::x_object_storage_class);
     merged.x_bucket_location         = merge_field(fps, &HttpFingerprint::x_bucket_location);
     merged.x_bucket_versioning       = merge_field(fps, &HttpFingerprint::x_bucket_versioning);
-    // CI/CD
     merged.x_jenkins                 = merge_field(fps, &HttpFingerprint::x_jenkins);
     merged.x_hudson                  = merge_field(fps, &HttpFingerprint::x_hudson);
     merged.x_teamcity_node_id        = merge_field(fps, &HttpFingerprint::x_teamcity_node_id);
     merged.x_gitlab_meta             = merge_field(fps, &HttpFingerprint::x_gitlab_meta);
     merged.x_harness_account         = merge_field(fps, &HttpFingerprint::x_harness_account);
-    // Meta tags
     merged.meta_generator            = merge_field(fps, &HttpFingerprint::meta_generator);
     merged.meta_software             = merge_field(fps, &HttpFingerprint::meta_software);
     merged.meta_author               = merge_field(fps, &HttpFingerprint::meta_author);
@@ -2885,13 +2657,11 @@ static HttpFingerprint merge_http_fingerprints(
     merged.tamper_hint               = merge_field(fps, &HttpFingerprint::tamper_hint);
     for (const auto &f : fps) ts::merge_findings(merged.term_findings, f.term_findings);
 
-    // Vector fields: union
     merged.html_comments       = merge_vec(fps, &HttpFingerprint::html_comments);
     merged.link_platform_paths = merge_vec(fps, &HttpFingerprint::link_platform_paths);
     merged.js_globals          = merge_vec(fps, &HttpFingerprint::js_globals);
     merged.spa_locations       = merge_vec(fps, &HttpFingerprint::spa_locations);
 
-    // SSL / cert: take from first SSL hop
     merged.is_ssl = false;
     for (const auto &fp : fps) {
         if (fp.is_ssl) {
@@ -2920,7 +2690,6 @@ struct MetaFieldSpec {
 };
 
 static const MetaFieldSpec kMetaIdentityFields[] = {
-    // ---- self-descriptive (bare) ----
     { &HttpFingerprint::meta_generator,        "meta:generator",   true  },
     { &HttpFingerprint::meta_cms,              "meta:cms",         true  },
     { &HttpFingerprint::meta_framework,        "meta:framework",   true  },
@@ -2929,11 +2698,9 @@ static const MetaFieldSpec kMetaIdentityFields[] = {
     { &HttpFingerprint::meta_built_with,       "meta:built-with",  true  },
     { &HttpFingerprint::meta_created_by,       "meta:created-by",  true  },
     { &HttpFingerprint::meta_application_name, "app-name",         true  },
-    // ---- bare-token fields: need the label to make sense of the value ----
     { &HttpFingerprint::meta_author,           "Author",           false },
     { &HttpFingerprint::meta_developer,        "Developer",        false },
 };
-
 
 static void print_result(const ScanResult                  &result,
                          const std::string                 &method_label,
@@ -2966,22 +2733,17 @@ static void print_result(const ScanResult                  &result,
             if (fp.title.empty()) continue;
             last_any = fp.title;
             if (!is_redirect_title(fp.title))
-                fp_title = fp.title;   // updated to LAST non-redirect title
+                fp_title = fp.title;
         }
-        if (fp_title.empty()) fp_title = last_any;  // fallback
+        if (fp_title.empty()) fp_title = last_any;
 
-        // Trim SEO title: keep only the first segment before | separator.
-        // e.g. "plucky-agen.fr | Plucky, le plaisir simple..."  -> "plucky-agen.fr"
-        // e.g. "Plex Media Server 1.2.3"                        -> unchanged
         if (!fp_title.empty()) {
             size_t pipe = fp_title.find('|');
             if (pipe != std::string::npos)
                 fp_title = fp_title.substr(0, pipe);
-            // Trim whitespace
             size_t s = fp_title.find_first_not_of(" \t");
             size_t e = fp_title.find_last_not_of(" \t");
             fp_title = (s == std::string::npos) ? "" : fp_title.substr(s, e - s + 1);
-            // If still too long after trimming, it's not a useful tech identity
             if (fp_title.size() > 50) fp_title = "";
         }
     }
@@ -2993,12 +2755,10 @@ static void print_result(const ScanResult                  &result,
         display_extra.clear();
     }
 
-    // Helper to trim whitespace and normalize newlines/spaces
     auto clean_field = [](const std::string& s) -> std::string {
         std::string cleaned;
         cleaned.reserve(s.size());
 
-        // First, collapse all whitespace (including newlines) to single spaces
         bool in_whitespace = false;
         for (char c : s) {
             if (c == '\r' || c == '\n' || c == '\t' || c == ' ') {
@@ -3012,7 +2772,6 @@ static void print_result(const ScanResult                  &result,
             }
         }
 
-        // Trim leading/trailing spaces
         size_t start = cleaned.find_first_not_of(" \t");
         if (start == std::string::npos) return "";
         size_t end = cleaned.find_last_not_of(" \t");
@@ -3022,9 +2781,6 @@ static void print_result(const ScanResult                  &result,
         return cleaned;
     };
 
-    // Strip a redundant leading "version:"/"version " token from a value
-    // that's about to be combined with a product name, so we don't print
-    // "Jenkins CI server: version: 2.440.3" — just "Jenkins CI server: 2.440.3".
     auto strip_version_label = [](std::string s) -> std::string {
         std::string lower = s;
         for (char &c : lower) c = (char)tolower((unsigned char)c);
@@ -3034,7 +2790,6 @@ static void print_result(const ScanResult                  &result,
         return (p == std::string::npos) ? "" : s.substr(p);
     };
 
-    // Clean the product/version fields
     std::string clean_product = clean_field(result.product);
     std::string clean_version = clean_field(display_version);
     std::string clean_extra   = clean_field(display_extra);
@@ -3049,25 +2804,19 @@ static void print_result(const ScanResult                  &result,
         return r;
     };
 
-    // Does the string contain a digit sequence (version-like token)?
     auto has_version_token = [](const std::string &s) -> bool {
         for (char c : s) if (isdigit((unsigned char)c)) return true;
         return false;
     };
 
-    // Is candidate 'a' subsumed by (or equal to) already-chosen 'b'?
-    // True when the alnum core of one contains the alnum core of the other.
     auto is_subsumed = [&](const std::string &a, const std::string &b) -> bool {
         if (a.empty() || b.empty()) return false;
         std::string al = alnum_lc(a), bl = alnum_lc(b);
         if (al == bl) return true;
-        // shorter one inside longer one
         if (al.size() <= bl.size()) return bl.find(al) != std::string::npos;
         return al.find(bl) != std::string::npos;
     };
 
-    // Between two candidates for the same conceptual slot, pick the better one:
-    // prefer the one with a version token; if tie, prefer the longer one.
     auto better_candidate = [&](const std::string &a, const std::string &b) -> const std::string & {
         bool av = has_version_token(a), bv = has_version_token(b);
         if (av && !bv) return a;
@@ -3075,9 +2824,8 @@ static void print_result(const ScanResult                  &result,
         return (a.size() >= b.size()) ? a : b;
     };
 
-    // ---- gather raw candidates from HTTP fingerprints ----------------------
     std::string fp_server, fp_osd, fp_powered_by, fp_x_generator, fp_via;
-    std::string fp_report_to; // proxy/backend name from Report-To or COOP-Report-Only
+    std::string fp_report_to;
     std::string fp_meta_generator, fp_meta_cms, fp_meta_framework,
                 fp_meta_software, fp_meta_powered_by, fp_meta_built_with,
                 fp_meta_app_name, fp_meta_created_by;
@@ -3145,18 +2893,6 @@ static void print_result(const ScanResult                  &result,
         generic_candidates.push_back({ raw, display, spec.label });
     }
 
-    // ---- body_platform_hint: only add its own slot when it's NOT already
-    // implied by a meta field just printed above ------------------------
-    // body_platform_hint is the *scored* CMS/framework verdict from
-    // extract_html_body_signals(): structural evidence (paths, JS globals,
-    // HTML comments, body text) combined with meta-tag hints. When it agrees
-    // with a meta field already on the line (e.g. meta:generator already
-    // reads "Joomla 1.5"), printing "Joomla (score=2)" too is the same fact
-    // twice with nothing new -- that's the "why is Joomla printed twice"
-    // redundancy. It earns its own slot only when it names a platform not
-    // already visible in ANY meta field gen_hint() scores against -- exactly
-    // the useful case: no meta tag at all (or a misleading one), where
-    // structural signals are the *only* reason the platform is known.
     {
         std::string hint, meta_gen, meta_cms, meta_fw, meta_pb, meta_bw;
         for (const auto &fp : effective_fps) {
@@ -3171,8 +2907,6 @@ static void print_result(const ScanResult                  &result,
             std::string already = meta_gen + " " + meta_cms + " " + meta_fw + " " + meta_pb + " " + meta_bw;
             for (char &c : already) c = (char)tolower((unsigned char)c);
 
-            // Strip the trailing "(score=N)" / "(tied, score=N)" annotation
-            // to get just the platform name(s), possibly "A / B" if tied.
             std::string names = hint;
             size_t paren = names.find(" (");
             if (paren != std::string::npos) names = names.substr(0, paren);
@@ -3190,33 +2924,12 @@ static void print_result(const ScanResult                  &result,
                 start = sep + 3;
             }
 
-            // The version line should show WHAT was detected, not the
-            // internal confidence score that drove the decision -- "score=3"
-            // is debugging detail, not identity info, and printing it here
-            // was the same class of noise as the earlier Joomla duplication,
-            // just triggered by a different case (a platform gen_hint()
-            // never saw, e.g. a real WordPress site alongside spoofed
-            // Drupal/HubSpot meta tags). 'names' (already stripped of the
-            // "(score=N)"/"(tied, score=N)" suffix above) is what gets
-            // shown; the full 'hint' -- WITH the score -- still exists on
-            // fp.body_platform_hint for the verbose dump and stays
-            // available to extract_html_body_signals()'s tamper check.
             if (any_new) generic_candidates.push_back({ names, names, "Platform" });
         }
     }
 
-    // ---- [terms] one-pass scan findings -------------------------------------
-    // Anything the term scanner found anywhere in the decoded response joins the
-    // universal pass below (which dedups against slot1/slot2/other candidates).
-    // Weak, body-only guesses (score < 3) and generic Name/x.y.z discoveries
-    // are kept only when they carry a version, to keep the line free of noise.
-    //
-    // Confidence: the scanner grades each finding possible / likely / confirmed.
-    // When the SECOND, independent method (the structural [platform.*] verdict from
-    // extract_html_body_signals) names the same product, the finding is promoted to
-    // confirmed -- two unrelated detectors agreeing is the strongest signal we have.
     {
-        std::string platform_names_key;       // alnum-lowercased concatenation of platform verdicts
+        std::string platform_names_key;
         for (const auto &fp : effective_fps) {
             std::string h = fp.body_platform_hint;
             size_t paren = h.find(" (");
@@ -3245,7 +2958,6 @@ static void print_result(const ScanResult                  &result,
     auto extract_tech_version = [](const std::string &raw) -> std::string {
         if (raw.empty()) return raw;
 
-        // Trim leading/trailing whitespace
         size_t s = 0, e = raw.size();
         while (s < e && isspace((unsigned char)raw[s])) ++s;
         while (e > s && isspace((unsigned char)raw[e-1])) --e;
@@ -3254,21 +2966,18 @@ static void print_result(const ScanResult                  &result,
         if (val.empty()) return val;
         auto looks_clean = [](const std::string &v) -> bool {
             if (v.empty()) return true;
-            // Too long to be a clean tech identity token
             if (v.size() > 60) return false;
             unsigned char fc = (unsigned char)v.front();
             if (!isalnum(fc)) return false;
-            // Sentence/marketing punctuation — never in a tech version string
             for (unsigned char c : v) {
                 if (c == ',' || c == '&' || c == '?' || c == '!'
-                    || c == 0xE2  // UTF-8 lead byte for • … etc
-                    || c == '|')  // pipe inside value = SEO title separator
+                    || c == 0xE2
+                    || c == '|')
                     return false;
             }
-            // Check for suspiciously long alphanum runs (junk indicator)
             size_t run = 0;
             for (unsigned char c : v) {
-                if (isalpha(c)) { ++run; if (run >= 10) return false; }
+                if (isalpha(c)) { ++run; if (run >= 25) return false; }
                 else run = 0;
             }
             return true;
@@ -3288,7 +2997,6 @@ static void print_result(const ScanResult                  &result,
             }
         }
 
-        // Helper: does this token look like a version number?
         auto is_version_tok = [](const std::string &t) -> bool {
             if (t.empty() || !isdigit((unsigned char)t[0])) return false;
             bool has_dot = false;
@@ -3299,17 +3007,6 @@ static void print_result(const ScanResult                  &result,
             }
             return has_dot;
         };
-
-        // Helper: does this token look like a tech name (not pure garbage)?
-        // A tech-name token contains at least one letter and is <= 30 chars,
-        // once trailing branding punctuation (the "!" in "Joomla!", trailing
-        // ":" / ";") is stripped. That trailing punctuation is legitimately
-        // part of some products' own branding and must not disqualify the
-        // token -- it previously made extract_tech_version() silently drop
-        // the product name (e.g. "Joomla! 1.5" -> just "1.5"), which both
-        // looks like a parse failure and throws away real identity info an
-        // operator needs. The stripped form is what's returned so the stray
-        // punctuation doesn't show up on the version line either.
         auto is_tech_tok = [](const std::string &t) -> std::pair<bool, std::string> {
             std::string s = t;
             while (!s.empty() && (s.back() == '!' || s.back() == ':' || s.back() == ';'))
@@ -3323,17 +3020,14 @@ static void print_result(const ScanResult                  &result,
             return { has_letter, s };
         };
 
-        // Step 2+3: find first version token; take the preceding tech word if valid.
         for (size_t i = 0; i < tokens.size(); ++i) {
             if (is_version_tok(tokens[i])) {
                 if (i > 0) {
                     auto [ok, tech] = is_tech_tok(tokens[i-1]);
                     if (ok) {
-                        // tech + version
                         return tech + " " + tokens[i];
                     }
                 }
-                // Step 4: bare version
                 return tokens[i];
             }
         }
@@ -3346,13 +3040,9 @@ static void print_result(const ScanResult                  &result,
             }
             if (!has_sentence_punct) return val;
         }
-        return "";  // discard — human/marketing text, not a tech identity
+        return "";
     };
 
-    // ---- slot 1: primary identity ------------------------------------------
-    // Merge probe-engine product + version/extrainfo into a single
-    // "Product: Version" string (colon, not space) so it reads unambiguously
-    // instead of floating around as a separate "version: X" fragment.
     std::string pv, pv_label;
     {
         std::string ver_part = !clean_version.empty() ? clean_version
@@ -3373,7 +3063,7 @@ static void print_result(const ScanResult                  &result,
     }
 
     std::string slot1, slot1_label;
-    std::string pv_leftover; // set if pv loses to fp_server, so it isn't lost
+    std::string pv_leftover;
     {
         if (!fp_server.empty() && !pv.empty()) {
             const std::string &winner = better_candidate(pv, fp_server);
@@ -3402,11 +3092,6 @@ static void print_result(const ScanResult                  &result,
 
     struct LabeledCandidate { std::string value; std::string label; };
 
-    // Header/meta candidates are listed BEFORE the HTML <title> on purpose:
-    // a title is marketing copy ("Acme Inc — Home"), while these are actual
-    // tech identity signals. Ties are broken by document order below, so
-    // putting title last means it only wins slot2 when nothing more
-    // informative is available.
     std::vector<LabeledCandidate> app_candidates_labeled;
     app_candidates_labeled.push_back({ fp_meta_app_name,  "app-name"       });
     app_candidates_labeled.push_back({ fp_powered_by,     "X-Powered-By"   });
@@ -3420,7 +3105,6 @@ static void print_result(const ScanResult                  &result,
     app_candidates_labeled.push_back({ fp_meta_created_by,"meta:created-by"});
     app_candidates_labeled.push_back({ fp_title,          "title"          });
 
-    // Dedup: among subsumption-related candidates keep the better one.
     std::vector<LabeledCandidate> app_winners;
     for (const auto &cand : app_candidates_labeled) {
         if (cand.value.empty()) continue;
@@ -3438,12 +3122,6 @@ static void print_result(const ScanResult                  &result,
         if (!merged) app_winners.push_back(cand);
     }
 
-    // The HTML title is the weakest identity signal we have (it's copy
-    // written for humans, not tech fingerprinting) so it gets dropped
-    // entirely once real header/meta identity info is available: either a
-    // header carries an actual version token (e.g. "4.0.30319"), or there
-    // are simply enough other identity candidates that the title would just
-    // be crowding out more useful information.
     {
         size_t non_title_count = 0;
         bool   have_versioned  = false;
@@ -3481,7 +3159,6 @@ static void print_result(const ScanResult                  &result,
     struct LabeledExtra { std::string value; std::string label; };
     std::vector<LabeledExtra> extra_candidates;
 
-
     if (!fp_server.empty() && !is_subsumed(fp_server, slot1))
         extra_candidates.push_back({ fp_server, "server" });
     if (!pv_leftover.empty() && !is_subsumed(pv_leftover, slot1))
@@ -3492,9 +3169,6 @@ static void print_result(const ScanResult                  &result,
     if (!fp_asset_title.empty() && !is_subsumed(fp_asset_title, slot2)
         && !is_subsumed(fp_asset_title, slot1))
         extra_candidates.push_back({ fp_asset_title, "title (asset)" });
-    // Note: value is what's actually printed for slots 3+ (see filled_slots
-    // below), so a bare token like "cf-nel" needs its label folded in here —
-    // otherwise it prints unlabeled and the reader has no idea what it is.
     if (!fp_via.empty())
         extra_candidates.push_back({ "Proxy: " + fp_via, "Proxy" });
     if (!fp_report_to.empty() && !is_subsumed(fp_report_to, fp_via))
@@ -3503,8 +3177,6 @@ static void print_result(const ScanResult                  &result,
         if (i == slot2_idx) continue;
         extra_candidates.push_back({ app_winners[i].value, app_winners[i].label });
     }
-    // Universal pass: anything generic_candidates picked up that isn't
-    // already covered by slot1/slot2/an existing extra candidate.
     for (const auto &gc : generic_candidates) {
         bool dup = is_subsumed(gc.raw, slot1) || (!slot2.empty() && is_subsumed(gc.raw, slot2));
         if (!dup) {
@@ -3515,12 +3187,10 @@ static void print_result(const ScanResult                  &result,
         if (!dup) extra_candidates.push_back({ gc.display, gc.label });
     }
 
-    // Fill slot3..slot10 from extra_candidates, skipping anything already
-    // covered (subsumed) by slot1, slot2, or an earlier extra slot.
-    std::vector<std::string> filled_slots; // slot3..slotN values, in order
+    std::vector<std::string> filled_slots;
     {
         for (const auto &ec : extra_candidates) {
-            if (filled_slots.size() + 2 >= kMaxSlots) break; // slot1+slot2 already used 2 of 10
+            if (filled_slots.size() + 2 >= kMaxSlots) break;
             if (ec.value.empty()) continue;
             if (is_subsumed(ec.value, slot1)) continue;
             if (!slot2.empty() && is_subsumed(ec.value, slot2)) continue;
@@ -3538,7 +3208,7 @@ static void print_result(const ScanResult                  &result,
     {
         const std::string pipe_sep = " | ";
         if (val.find(pipe_sep) == std::string::npos)
-            return fn(val);   // single value — fast path
+            return fn(val);
 
         std::string result;
         size_t pos = 0;
@@ -3557,32 +3227,19 @@ static void print_result(const ScanResult                  &result,
         }
         return result.empty() ? val : result;
     };
-
-    if (!slot1.empty())
+    auto needs_cleaning = [](const std::string &label) {
+        return label == "server" || label == "osd-name";
+    };
+    if (!slot1.empty() && needs_cleaning(slot1_label))
         slot1 = apply_per_segment(slot1, extract_tech_version);
     if (!slot2.empty())
         slot2 = apply_per_segment(slot2, extract_tech_version);
 
-    // ---- assemble final output ---------------------------------------------
     std::vector<std::string> out_parts;
     if (!slot1.empty()) out_parts.push_back(slot1);
     if (!slot2.empty()) out_parts.push_back(slot2);
     for (const auto &v : filled_slots) out_parts.push_back(v);
     if (out_parts.size() > kMaxSlots) out_parts.resize(kMaxSlots);
-
-    // ---- tamper / anomaly marker -------------------------------------------
-    // Appended AFTER the kMaxSlots cap (and not counted against it) so a
-    // possible-spoofing signal can never get silently truncated off the end
-    // of a long version line -- that's exactly the kind of response an
-    // operator most needs to see. Two independent heuristics feed this:
-    //   1. tamper_hint: meta:generator's claimed platform disagrees with
-    //      what the structural (path/JS-global/comment/body) scorer found
-    //      (see extract_html_body_signals) -- a common WAF/honeypot trick is
-    //      serving a fake generator tag while running something else.
-    //   2. duplicate_headers: the same header name appeared twice in one
-    //      response with two different values -- a sign of response
-    //      splitting, a rewriting proxy, or a spoofed banner layered in
-    //      front of the real one.
     {
         std::string tamper_note;
         for (const auto &fp : effective_fps) {
@@ -3632,7 +3289,6 @@ static void print_result(const ScanResult                  &result,
             if (!fp.server.empty())    has_server  = true;
             if (fp.is_ssl && fp.tls_cert.populated) {
                 has_tls_fp  = true;
-                // Take the first populated cert
                 if (!best_cert.populated) {
                     best_cert   = fp.tls_cert;
                     best_status = fp.status_code;
@@ -3651,35 +3307,30 @@ static void print_result(const ScanResult                  &result,
             const std::string &subj = best_cert.subject;
             size_t cn_pos = subj.find("CN=");
             if (cn_pos == std::string::npos) {
-                // Try case-insensitive
                 std::string lsubj = subj;
                 for (char &c : lsubj) c = (char)tolower((unsigned char)c);
                 cn_pos = lsubj.find("cn=");
             }
             if (cn_pos != std::string::npos) {
                 size_t val_start = cn_pos + 3;
-                // Find end: next unescaped comma or end of string
                 size_t val_end = val_start;
                 while (val_end < subj.size()) {
-                    if (subj[val_end] == '\\') { val_end += 2; continue; } // skip escaped char
+                    if (subj[val_end] == '\\') { val_end += 2; continue; }
                     if (subj[val_end] == ',')  break;
                     ++val_end;
                 }
                 cn = subj.substr(val_start, val_end - val_start);
-                // Trim whitespace
                 while (!cn.empty() && isspace((unsigned char)cn.front())) cn.erase(cn.begin());
                 while (!cn.empty() && isspace((unsigned char)cn.back()))  cn.pop_back();
             }
 
             if (!cn.empty()) {
                 std::cout << ts::sanitized(cn) << "  [TLS cert fallback]\n";
-                // Also print the full subject for context if it adds info
                 if (best_cert.subject != cn)
                     std::cout << "Cert Subject : "
                               << ts::sanitized(best_cert.subject.substr(0, 52))
                               << (best_cert.subject.size() > 52 ? "..." : "")
                               << "\n";
-                // Print TLS version so operator knows this came from a cert
                 if (!best_cert.tls_version.empty())
                     std::cout << "TLS Ver : " << ts::sanitized(best_cert.tls_version) << "\n";
             }
@@ -3689,7 +3340,6 @@ static void print_result(const ScanResult                  &result,
     if (result.service.empty() && result.product.empty() && effective_fps.empty())
         std::cout << "(no match found)\n";
 
-    // Raw fingerprint only when there are no HTTP FPs
     if (!result.fingerprint.empty() && effective_fps.empty()) {
         std::cout << "\n+- Raw Fingerprint (first 200 chars) ----------------------\n";
         std::cout << ts::sanitized(result.fingerprint.substr(0, 200)) << "\n";
@@ -3702,21 +3352,19 @@ static std::mutex                         g_dns_cache_mu;
 
 static std::string resolve_host(const std::string &host)
 {
-    // -- 1. Numeric IP literal (v4 or v6) — delegate to shiv's normalizer --
     std::string norm;
     if (normalize_ip_string(host, norm)) return norm;
 
-    // -- 2. Cache hit --------------------------------------------------------
     {
         std::lock_guard<std::mutex> lk(g_dns_cache_mu);
         auto it = g_dns_cache.find(host);
         if (it != g_dns_cache.end()) return it->second;
     }
 
-    // -- 3. DNS resolution — one call now checks both A and AAAA records ----
     std::string result;
     if (resolve_domain_to_ip(host, result)) {
         std::lock_guard<std::mutex> lk(g_dns_cache_mu);
+        if (g_dns_cache.size() >= 4096) g_dns_cache.clear();
         g_dns_cache[host] = result;
         return result;
     }
@@ -3737,11 +3385,11 @@ static bool is_lan_ip(const std::string &s)
         inet_pton(AF_INET, s.c_str(), &addr);
         uint32_t ip = ntohl(addr.s_addr);
 
-        return ((ip & 0xFF000000) == 0x0A000000) ||  // 10.0.0.0/8
-               ((ip & 0xFFF00000) == 0xAC100000) ||  // 172.16.0.0/12
-               ((ip & 0xFFFF0000) == 0xC0A80000) ||  // 192.168.0.0/16
-               ((ip & 0xFFFF0000) == 0xA9FE0000) ||  // 169.254.0.0/16
-               ((ip & 0xFF000000) == 0x7F000000);    // 127.0.0.0/8
+        return ((ip & 0xFF000000) == 0x0A000000) ||
+               ((ip & 0xFFF00000) == 0xAC100000) ||
+               ((ip & 0xFFFF0000) == 0xC0A80000) ||
+               ((ip & 0xFFFF0000) == 0xA9FE0000) ||
+               ((ip & 0xFF000000) == 0x7F000000);
     }
 
     if (ver == 6) {
@@ -3749,11 +3397,63 @@ static bool is_lan_ip(const std::string &s)
         inet_pton(AF_INET6, s.c_str(), &a6);
         const uint8_t *b = a6.s6_addr;
 
-        if ((b[0] & 0xFE) == 0xFC) return true;                 // fc00::/7  (ULA)
-        if (b[0] == 0xFE && (b[1] & 0xC0) == 0x80) return true; // fe80::/10 (link-local)
+        if ((b[0] & 0xFE) == 0xFC) return true;
+        if (b[0] == 0xFE && (b[1] & 0xC0) == 0x80) return true;
 
         static const uint8_t loopback6[16] = {0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,1};
-        return memcmp(b, loopback6, 16) == 0;                    // ::1
+        return memcmp(b, loopback6, 16) == 0;
+    }
+
+    return false;
+}
+
+static bool is_internal_v4(uint32_t ip)
+{
+    return (ip & 0xFF000000u) == 0x00000000u ||
+           (ip & 0xFF000000u) == 0x0A000000u ||
+           (ip & 0xFFC00000u) == 0x64400000u ||
+           (ip & 0xFF000000u) == 0x7F000000u ||
+           (ip & 0xFFFF0000u) == 0xA9FE0000u ||
+           (ip & 0xFFF00000u) == 0xAC100000u ||
+           (ip & 0xFFFFFF00u) == 0xC0000000u ||
+           (ip & 0xFFFF0000u) == 0xC0A80000u ||
+           (ip & 0xFFFE0000u) == 0xC6120000u ||
+           (ip & 0xF0000000u) == 0xE0000000u ||
+           (ip & 0xF0000000u) == 0xF0000000u;
+}
+
+static bool is_blocked_redirect_target(const std::string &s)
+{
+    int ver = get_ip_version(s.c_str());
+
+    if (ver == 4) {
+        struct in_addr addr{};
+        if (inet_pton(AF_INET, s.c_str(), &addr) != 1) return true;
+        return is_internal_v4(ntohl(addr.s_addr));
+    }
+
+    if (ver == 6) {
+        struct in6_addr a6{};
+        if (inet_pton(AF_INET6, s.c_str(), &a6) != 1) return true;
+        const uint8_t *b = a6.s6_addr;
+
+        static const uint8_t zeros10[10] = {0,0,0,0,0,0,0,0,0,0};
+        if (memcmp(b, zeros10, 10) == 0 && b[10] == 0xFF && b[11] == 0xFF)
+            return is_internal_v4((uint32_t(b[12]) << 24) | (uint32_t(b[13]) << 16) |
+                                  (uint32_t(b[14]) << 8)  |  uint32_t(b[15]));
+
+        static const uint8_t nat64[12] = {0,0x64,0xFF,0x9B,0,0,0,0,0,0,0,0};
+        if (memcmp(b, nat64, 12) == 0)
+            return is_internal_v4((uint32_t(b[12]) << 24) | (uint32_t(b[13]) << 16) |
+                                  (uint32_t(b[14]) << 8)  |  uint32_t(b[15]));
+
+        static const uint8_t zeros15[15] = {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0};
+        if (memcmp(b, zeros15, 15) == 0 && (b[15] == 0 || b[15] == 1)) return true;
+        if ((b[0] & 0xFE) == 0xFC) return true;
+        if (b[0] == 0xFE && (b[1] & 0xC0) == 0x80) return true;
+        if (b[0] == 0xFE && (b[1] & 0xC0) == 0xC0) return true;
+        if (b[0] == 0xFF) return true;
+        return false;
     }
 
     return false;
@@ -3769,7 +3469,6 @@ static std::string resolve_ip_to_domain(const std::string &ip)
         ptr_cache_store(ip, ok ? domain : "");
         return ok ? domain : "";
     }
-    // Accept both IPv4 and IPv6 reverse-DNS lookups
     struct sockaddr_storage ss{};
     socklen_t ss_len = 0;
     make_sockaddr_from_ip(ip, 0, ss, ss_len);
@@ -3778,6 +3477,7 @@ static std::string resolve_ip_to_domain(const std::string &ip)
     std::future<std::string> fut = prom->get_future();
     std::string ip_copy = ip;
 
+    try {
     std::thread([prom, ss, ss_len, ip_copy]() mutable {
         char host[NI_MAXHOST] = {};
         int rc = getnameinfo(reinterpret_cast<const struct sockaddr *>(&ss),
@@ -3794,14 +3494,16 @@ static std::string resolve_ip_to_domain(const std::string &ip)
         try {
             prom->set_value(result);
         } catch (const std::future_error &) {
-            // ignore -- shouldn't happen since prom is kept alive via the shared_ptr
         }
     }).detach();
+    } catch (const std::system_error &) {
+        return "";
+    }
 
     if (fut.wait_for(std::chrono::seconds(2)) == std::future_status::timeout) {
         fprintf(stderr, "[Host] Reverse-DNS for %s timed out (2s) -- skipping PTR lookup\n",
                 ip.c_str());
-        return "";   // does NOT block -- the detached thread finishes on its own
+        return "";
     }
     std::string result = fut.get();
     ptr_cache_store(ip, result);
@@ -3811,20 +3513,17 @@ static std::string resolve_ip_to_domain(const std::string &ip)
 static int connect_with_timeout(const std::string &ip, int port,
                                 int connect_timeout_sec)
 {
-    // Build address — support both IPv4 and IPv6 targets.
     struct sockaddr_storage addr_storage{};
     socklen_t addr_len = 0;
     int family = make_sockaddr_from_ip(ip, (uint16_t)port, addr_storage, addr_len);
-    if (addr_len == 0) return -1;  // not a valid IP address
+    if (addr_len == 0) return -1;
     int fd = ::socket(family, SOCK_STREAM, 0);
     if (fd < 0) return -1;
 
-    // SO_KEEPALIVE: lets the OS detect dead connections during long reads
     {
         int one = 1;
         setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof(one));
     }
-    // TCP_NODELAY: disable Nagle — we control framing ourselves; avoids 40ms delays
 #ifdef TCP_NODELAY
     {
         int one = 1;
@@ -3832,18 +3531,16 @@ static int connect_with_timeout(const std::string &ip, int port,
     }
 #endif
 
-    // Switch to non-blocking for the connect race
     int flags = fcntl(fd, F_GETFL, 0);
     if (flags < 0) { close(fd); return -1; }
     if (fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) { close(fd); return -1; }
 
     int rc = ::connect(fd, reinterpret_cast<struct sockaddr *>(&addr_storage), addr_len);
     if (rc < 0 && errno != EINPROGRESS) {
-        close(fd); return -1;
+        int e = errno; close(fd); errno = e; return -1;
     }
 
     if (rc != 0) {
-        // EINPROGRESS — wait for writability via poll() (no FD_SETSIZE limit)
         struct pollfd pfd{ fd, POLLOUT, 0 };
         int timeout_ms = connect_timeout_sec * 1000;
         int ret;
@@ -3852,17 +3549,16 @@ static int connect_with_timeout(const std::string &ip, int port,
         } while (ret < 0 && errno == EINTR);
 
         if (ret <= 0) {
-            // 0 = timeout (firewall drop); <0 = fatal poll error
-            close(fd); return -1;
+            int e = (ret == 0) ? ETIMEDOUT : errno;
+            close(fd); errno = e; return -1;
         }
-        // Check for async connect error via SO_ERROR
         int err = 0; socklen_t elen = sizeof(err);
         if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &elen) < 0 || err != 0) {
-            close(fd); return -1;
+            int e = (err != 0) ? err : errno;
+            close(fd); errno = e; return -1;
         }
     }
 
-    // Restore blocking mode — callers set their own I/O timeouts via setsockopt
     if (fcntl(fd, F_SETFL, flags) < 0) { close(fd); return -1; }
     return fd;
 }
@@ -3897,7 +3593,6 @@ static bool buffer_tail_has_html_close(const std::vector<u8> &data)
     return false;
 }
 
-// Reactor tuning for the current scan (see VersionDetectOptions)
 struct ReactorTuning {
     size_t      max_response_bytes = 0;
     std::string ciphers_tls12;
@@ -3905,9 +3600,15 @@ struct ReactorTuning {
     int         min_connect_ms = 0;
 };
 static thread_local ReactorTuning g_tuning;
-// Facts about the most recent plain-TCP capture on this thread (feeds tcpwrapped detection)
-struct LastTcpCapture { bool eof_no_data = false; long elapsed_ms = -1; };
+struct LastTcpCapture { bool eof_no_data = false; long elapsed_ms = -1;
+                        bool connect_failed = false; int connect_errno = 0; };
 static thread_local LastTcpCapture g_last_tcp;
+static bool last_connect_blocked() {
+    return g_last_tcp.connect_failed &&
+           (g_last_tcp.connect_errno == ETIMEDOUT ||
+            g_last_tcp.connect_errno == EHOSTUNREACH ||
+            g_last_tcp.connect_errno == ENETUNREACH);
+}
 
 static std::vector<u8> capture_tcp(const std::string &ip, int port,
                                    int timeout_sec,
@@ -3916,7 +3617,6 @@ static std::vector<u8> capture_tcp(const std::string &ip, int port,
                                    int connect_timeout_sec = 0,
                                    async_io::SourcePort src_port = {})
 {
-    // Default: connect timeout is min(3, timeout) — skip filtered ports fast
     if (connect_timeout_sec <= 0)
         connect_timeout_sec = std::min(3, timeout_sec);
 
@@ -3927,18 +3627,17 @@ static std::vector<u8> capture_tcp(const std::string &ip, int port,
     if (payload) op->send_payload = *payload;
     op->timeouts.connect_sec    = connect_timeout_sec;
     op->timeouts.first_byte_sec = timeout_sec;
-    // idle_sec left at 0 => reactor default (max(2, timeout_sec/2)), same
-    // math as the old recv_all_tcp()'s idle_timeout_sec.
     op->max_response_bytes = g_tuning.max_response_bytes ? g_tuning.max_response_bytes : (size_t)MAX_RESPONSE;
     op->timeouts.min_connect_ms = g_tuning.min_connect_ms;
-    op->src_port = src_port; // default EPHEMERAL — every normal call site is unaffected
+    op->src_port = src_port;
 
     const auto cap_t0 = std::chrono::steady_clock::now();
     auto data = async_io::run_blocking(async_io::shared_reactor(), op);
     g_last_tcp.elapsed_ms = (long)std::chrono::duration_cast<std::chrono::milliseconds>(
                                 std::chrono::steady_clock::now() - cap_t0).count();
-    // SUCCESS with no bytes == the peer closed the connection (a timeout reports TIMEOUT)
     g_last_tcp.eof_no_data = data.empty() && op->result.load() == async_io::OpResult::SUCCESS;
+    g_last_tcp.connect_failed = (op->result.load() == async_io::OpResult::CONNECT_FAILED);
+    g_last_tcp.connect_errno  = g_last_tcp.connect_failed ? op->last_errno : 0;
 
     if (verbose) {
         auto r = op->result.load();
@@ -3960,30 +3659,314 @@ static std::vector<u8> capture_tcp(const std::string &ip, int port,
 }
 
 struct TlsConfig {
-    // Server certificate verification
-    std::string ca_file;       // PEM CA bundle (e.g. /etc/ssl/certs/ca-certificates.crt)
-    std::string ca_path;       // directory of hashed CA certs (alternative to ca_file)
-    bool        verify_peer = false; // false = fingerprint only, no hard fail on bad cert
+    std::string ca_file;
+    std::string ca_path;
+    bool        verify_peer = false;
 
-    // Mutual TLS (mTLS) — optional
-    std::string client_cert;   // PEM client certificate file
-    std::string client_key;    // PEM private key file for client cert
+    std::string client_cert;
+    std::string client_key;
 
-    // SNI override — if empty, the ip string is used
     std::string sni_name;
 
     bool has_client_cert() const { return !client_cert.empty() && !client_key.empty(); }
 };
 
-// Per-scan context. run_version_probe() may be called concurrently for many
-// targets; every capture for one scan runs on the calling thread, so this state
-// is thread_local instead of process-global (no cross-target Host/SNI/path mixups).
 static thread_local bool        g_verbose = false;
 static thread_local TlsConfig   g_tls_config;
 static thread_local std::string g_hostname;
 static thread_local std::string g_target_path = "/";
+static thread_local int         g_tls_dead_port = -1;
+static thread_local int         g_last_tls_alert = -1;
+static thread_local async_io::TlsTrace g_last_tls_trace;
+
+static const char *tls_alert_name(int a)
+{
+    switch (a) {
+        case 0:   return "close_notify";
+        case 10:  return "unexpected_message";
+        case 20:  return "bad_record_mac";
+        case 22:  return "record_overflow";
+        case 40:  return "handshake_failure";
+        case 42:  return "bad_certificate";
+        case 43:  return "unsupported_certificate";
+        case 44:  return "certificate_revoked";
+        case 45:  return "certificate_expired";
+        case 46:  return "certificate_unknown";
+        case 47:  return "illegal_parameter";
+        case 48:  return "unknown_ca";
+        case 49:  return "access_denied";
+        case 50:  return "decode_error";
+        case 51:  return "decrypt_error";
+        case 70:  return "protocol_version";
+        case 71:  return "insufficient_security";
+        case 80:  return "internal_error";
+        case 86:  return "inappropriate_fallback";
+        case 90:  return "user_canceled";
+        case 100: return "no_renegotiation";
+        case 109: return "missing_extension";
+        case 110: return "unsupported_extension";
+        case 112: return "unrecognized_name";
+        case 116: return "certificate_required";
+        case 120: return "no_application_protocol";
+        default:  return "unknown_alert";
+    }
+}
+
+static const char *tls_alert_hint(int a)
+{
+    switch (a) {
+        case 80:  return "server internal error";
+        case 40:  return "no common cipher/version";
+        case 70:  return "TLS version not supported";
+        case 71:  return "security level too low";
+        case 112: return "SNI name not recognised";
+        case 116:
+        case 42: case 48: case 49:
+                  return "client certificate required";
+        default:  return "alert sent by server";
+    }
+}
+
+static const char *tls_hs_name(unsigned char t)
+{
+    switch (t) {
+        case 1:  return "ClientHello";
+        case 2:  return "ServerHello";
+        case 4:  return "NewSessionTicket";
+        case 8:  return "EncryptedExtensions";
+        case 11: return "Certificate";
+        case 12: return "ServerKeyExchange";
+        case 13: return "CertificateRequest";
+        case 14: return "ServerHelloDone";
+        case 15: return "CertificateVerify";
+        case 20: return "Finished";
+        default: return "HandshakeMsg";
+    }
+}
+
+static std::string tls_err_reason(const std::string &e)
+{
+    size_t p = e.rfind(':');
+    std::string r = (p == std::string::npos) ? e : e.substr(p + 1);
+    while (!r.empty() && r.front() == ' ') r.erase(r.begin());
+    return r;
+}
+
+static bool tls_suite_is_ephemeral(const std::string &c)
+{
+    return c.rfind("ECDHE", 0) == 0 || c.rfind("DHE", 0) == 0 || c.rfind("EDH", 0) == 0 ||
+           c.rfind("ADH", 0) == 0   || c.rfind("AECDH", 0) == 0;
+}
+
+static std::string tls_diagnose(const async_io::TlsTrace &t)
+{
+    const bool got_sh = t.saw(2);
+    const std::string where = t.hs_recv.empty()
+        ? std::string("before ServerHello")
+        : std::string("after ") + tls_hs_name(t.hs_recv.back());
+    std::string suite;
+    if (got_sh && !t.cipher_name.empty())
+        suite = " (" + (t.version.empty() ? std::string() : t.version + " ") + t.cipher_name + ")";
+
+    if (t.alert_recv >= 0) {
+        std::string why;
+        switch (t.alert_recv) {
+            case 80:
+                if (!got_sh)
+                    why = "server failed handling our ClientHello";
+                else if (tls_suite_is_ephemeral(t.cipher_name) && !t.saw(12))
+                    why = "server could not build ServerKeyExchange";
+                else
+                    why = "server-side fault " + where;
+                break;
+            case 40:  why = got_sh ? "server rejected the negotiated parameters"
+                                   : "no common cipher/version/group"; break;
+            case 86:  why = "downgrade (fallback) rejected"; break;
+            case 120: why = "no common ALPN protocol";       break;
+            default:  why = tls_alert_hint(t.alert_recv);    break;
+        }
+        return std::string("server alert ") + tls_alert_name(t.alert_recv) + "(" +
+               std::to_string(t.alert_recv) + ") " + where + " | " + why + suite;
+    }
+    for (const auto &e : t.err_queue)
+        if (tls_err_reason(e).find("unexpected eof") != std::string::npos)
+            return "connection closed " + where + " | no alert, server/middlebox hung up";
+    if (t.alert_sent >= 0) {
+        std::string r = t.err_queue.empty() ? std::string("local check failed")
+                                            : tls_err_reason(t.err_queue.front());
+        return std::string("we aborted (") + tls_alert_name(t.alert_sent) + ") " + where + " | " + r + suite;
+    }
+    if (t.sys_errno == ETIMEDOUT || t.ssl_error == SSL_ERROR_WANT_READ || t.ssl_error == SSL_ERROR_WANT_WRITE)
+        return "handshake timed out " + where + " | server stalled or packets dropped";
+    if (t.ssl_error == SSL_ERROR_SYSCALL) {
+        if (t.sys_errno == 0 || t.sys_errno == EAGAIN || t.sys_errno == EWOULDBLOCK)
+            return "connection closed " + where + " | no alert, server/middlebox hung up";
+        if (t.sys_errno == ECONNRESET)
+            return "connection reset " + where + " | no alert, RST from server/firewall";
+        return "socket error " + where + " | " + strerror(t.sys_errno);
+    }
+    if (t.ssl_error == SSL_ERROR_ZERO_RETURN)
+        return "server sent close_notify " + where;
+    if (!t.err_queue.empty()) {
+        std::string r = tls_err_reason(t.err_queue.back());
+        if (r.find("unexpected eof") != std::string::npos)
+            return "connection closed " + where + " | no alert, server/middlebox hung up";
+        std::string hint;
+        if (r.find("wrong version number") != std::string::npos ||
+            r.find("packet length too long") != std::string::npos ||
+            r.find("record layer failure") != std::string::npos)
+            hint = " | likely not a TLS service";
+        return "TLS error " + where + " | " + r + hint;
+    }
+    return "handshake failed " + where;
+}
+
+static void tls_trace_verbose(bool verbose, const async_io::TlsTrace &t)
+{
+    if (!verbose || !t.valid) return;
+    auto names = [](const async_io::Bytes &v) {
+        std::string s;
+        for (unsigned char m : v) { if (!s.empty()) s += " > "; s += tls_hs_name(m); }
+        return s.empty() ? std::string("(nothing)") : s;
+    };
+    vlog::kv(verbose, "srv sent",  names(t.hs_recv), 3);
+    vlog::kv(verbose, "we sent",   names(t.hs_sent), 3);
+    if (t.alert_recv >= 0)
+        vlog::kv(verbose, "srv alert", std::string(tls_alert_name(t.alert_recv)) + "(" +
+                 std::to_string(t.alert_recv) + ") " + (t.alert_recv_level == 2 ? "fatal" : "warning"), 3);
+    if (t.alert_sent >= 0)
+        vlog::kv(verbose, "our alert", std::string(tls_alert_name(t.alert_sent)) + "(" +
+                 std::to_string(t.alert_sent) + ")", 3);
+    if (!t.cipher_name.empty())
+        vlog::kv(verbose, "suite", t.version + " " + t.cipher_name, 3);
+    vlog::kv(verbose, "ssl_error", std::to_string(t.ssl_error) +
+             (t.sys_errno ? std::string(" errno=") + strerror(t.sys_errno) : std::string()), 3);
+    vlog::kv(verbose, "bytes", "in=" + std::to_string(t.bytes_in) + " out=" + std::to_string(t.bytes_out), 3);
+    for (const auto &e : t.err_queue) vlog::kv(verbose, "error", e, 3);
+    if (t.cert_seen) {
+        vlog::kv(verbose, "cert",        t.cert_subject, 3);
+        vlog::kv(verbose, "cert issuer", t.cert_issuer + (t.cert_self_signed ? " (self-signed)" : ""), 3);
+        vlog::kv(verbose, "cert key",    t.cert_key + " " + t.cert_sigalg, 3);
+    }
+    vlog::kv(verbose, "diagnosis", tls_diagnose(t), 3);
+}
 static TlsConfig snapshot_tls_config() { return g_tls_config; }
-static std::mutex g_stdout_mu;        
+static std::mutex g_stdout_mu;
+
+enum class NoteKind { ISSUE, INFO };
+struct VersionNote { std::string ip; int port; NoteKind kind; std::string text; };
+static std::mutex               g_note_mu;
+static std::vector<VersionNote> g_notes;
+
+static void add_version_note(const std::string &ip, int port, NoteKind kind, std::string text)
+{
+    std::lock_guard<std::mutex> lk(g_note_mu);
+    for (const auto &n : g_notes)
+        if (n.ip == ip && n.port == port && n.kind == kind && n.text == text) return;
+    g_notes.push_back({ip, port, kind, std::move(text)});
+}
+
+static bool has_version_issue(const std::string &ip, int port)
+{
+    std::lock_guard<std::mutex> lk(g_note_mu);
+    for (const auto &n : g_notes)
+        if (n.ip == ip && n.port == port && n.kind == NoteKind::ISSUE) return true;
+    return false;
+}
+
+static void record_tls_fault(const std::string &ip, int port)
+{
+    if (g_tls_dead_port != port) return;
+    const async_io::TlsTrace &tr = g_last_tls_trace;
+    std::string t;
+    if (tr.valid) {
+        t = "TLS failed | " + tls_diagnose(tr);
+    } else if (g_last_tls_alert >= 0) {
+        t = std::string("TLS handshake rejected from server side | ") +
+            tls_alert_name(g_last_tls_alert) + "(" + std::to_string(g_last_tls_alert) + ") | " +
+            tls_alert_hint(g_last_tls_alert);
+    } else {
+        t = "TLS handshake failed | no TLS alert received | connection closed or reset";
+    }
+    add_version_note(ip, port, NoteKind::ISSUE, ts::sanitized(t));
+
+    if (tr.valid && tr.cert_seen) {
+        std::string c = "cert seen before failure | CN=" + tr.cert_subject;
+        if (tr.cert_self_signed)          c += " | self-signed";
+        else if (!tr.cert_issuer.empty()) c += " | issuer CN=" + tr.cert_issuer;
+        if (!tr.cert_key.empty())         c += " | " + tr.cert_key;
+        if (!tr.cert_sigalg.empty())      c += " " + tr.cert_sigalg;
+        add_version_note(ip, port, NoteKind::INFO, ts::sanitized(c));
+    }
+}
+
+static void record_http_issue(const std::string &ip, int port, int code)
+{
+    const char *why = nullptr;
+    switch (code) {
+        case 421: why = "Host/SNI not accepted by this vhost";   break;
+        case 429: why = "rate limited by server";                break;
+        case 500: why = "server internal error";                 break;
+        case 501: break;
+        case 502: why = "bad gateway (upstream failing)";        break;
+        case 503: why = "service unavailable";                   break;
+        case 504: why = "gateway timeout (upstream slow or down)"; break;
+        default:  if (code >= 500 && code < 600) why = "server error"; break;
+    }
+    if (!why) return;
+    add_version_note(ip, port, NoteKind::ISSUE, "HTTP " + std::to_string(code) + " | " + why);
+}
+
+static void record_tls_info(const std::string &ip, int port, const std::vector<HttpFingerprint> &fps)
+{
+    for (const auto &fp : fps) {
+        if (!fp.is_ssl || !fp.tls_cert.populated) continue;
+        const TlsCertInfo &c = fp.tls_cert;
+        std::string t = c.tls_version.empty() ? std::string("TLS") : c.tls_version;
+        if (c.verify_ok)
+            t += " | certificate trusted";
+        else
+            t += " | certificate not trusted: " + (c.verify_error.empty() ? std::string("verification failed")
+                                                                          : c.verify_error);
+        add_version_note(ip, port, NoteKind::INFO, std::move(t));
+        return;                                                  
+    }
+}
+
+void flush_version_reasons()
+{
+    std::vector<VersionNote> notes;
+    {
+        std::lock_guard<std::mutex> lk(g_note_mu);
+        notes.swap(g_notes);
+    }
+    if (notes.empty()) return;
+
+    std::stable_sort(notes.begin(), notes.end(), [](const VersionNote &a, const VersionNote &b) {
+        return a.ip != b.ip ? a.ip < b.ip : a.port < b.port;
+    });
+    bool multi_ip = false;
+    for (const auto &n : notes) if (n.ip != notes.front().ip) { multi_ip = true; break; }
+
+    const bool color = isatty(fileno(stdout)) != 0;
+    const char *Y = color ? "\x1b[33m" : "";
+    const char *R = color ? "\x1b[0m"  : "";
+
+    std::lock_guard<std::mutex> lk(g_stdout_mu);
+    auto print_section = [&](NoteKind kind, const char *title, const char *col, const char *reset) {
+        bool any = false;
+        for (const auto &n : notes) {
+            if (n.kind != kind) continue;
+            if (!any) { std::cout << "\n" << title << "\n"; any = true; }
+            std::string label = multi_ip ? n.ip + ":" + std::to_string(n.port) : std::to_string(n.port);
+            std::cout << std::left << std::setw(7) << label << ": " << col << n.text << reset << "\n";
+        }
+    };
+    print_section(NoteKind::ISSUE, "[Issues/Reasons]", Y, R);
+    print_section(NoteKind::INFO,  "[Info]",           "", "");
+    std::cout.flush();
+}
+static struct ReasonsAtExit { ~ReasonsAtExit() { flush_version_reasons(); } } g_reasons_at_exit;    
 static std::mutex g_srcport443_mu;
 static std::vector<u8> capture_ssl(const std::string &ip, int port,
                                    int timeout_sec,
@@ -3993,18 +3976,19 @@ static std::vector<u8> capture_ssl(const std::string &ip, int port,
                                    int connect_timeout_sec = 0,
                                    const std::string &sni_override = "")
 {
-    // Default: connect timeout is min(3, timeout) — skip filtered ports fast
     if (connect_timeout_sec <= 0)
         connect_timeout_sec = std::min(3, timeout_sec);
+    if (port == g_tls_dead_port) {
+        vlog::line(verbose, "ssl: skipped (TLS already failed on this port)", 2);
+        return {};
+    }
 
-    static bool ssl_initialised = false;
-    if (!ssl_initialised) {
-        // Use compat macros — no-ops on OpenSSL 1.1+, real calls on 1.0.x
+    static std::once_flag ssl_init_once;
+    std::call_once(ssl_init_once, [] {
         COMPAT_SSL_library_init();
         COMPAT_SSL_load_error_strings();
         COMPAT_OpenSSL_add_all_algorithms();
-        ssl_initialised = true;
-    }
+    });
 
     auto op = std::make_shared<async_io::Operation>();
     op->ip    = ip;
@@ -4025,7 +4009,7 @@ static std::vector<u8> capture_ssl(const std::string &ip, int port,
     op->tls.client_key    = tls_cfg.client_key;
     op->tls.sni = !sni_override.empty()    ? sni_override
                 : !tls_cfg.sni_name.empty() ? tls_cfg.sni_name
-                                            : std::string();   // empty => reactor derives; IPs never sent as SNI
+                                            : std::string();   
 
     struct CertState {
         std::mutex  mu;
@@ -4034,7 +4018,7 @@ static std::vector<u8> capture_ssl(const std::string &ip, int port,
     };
     auto cert_state = std::make_shared<CertState>();
     op->on_complete = [cert_state](async_io::Operation &o) {
-        if (o.ssl_handle && o.result.load() == async_io::OpResult::SUCCESS) {
+        if (o.ssl_handle) {
             TlsCertInfo tmp = extract_tls_cert_info(o.ssl_handle);
             std::lock_guard<std::mutex> lk(cert_state->mu);
             cert_state->info = std::move(tmp);
@@ -4043,6 +4027,12 @@ static std::vector<u8> capture_ssl(const std::string &ip, int port,
     };
 
     auto data = async_io::run_blocking(async_io::shared_reactor(), op);
+    g_last_tcp.connect_failed = (op->result.load() == async_io::OpResult::CONNECT_FAILED);
+    g_last_tcp.connect_errno  = g_last_tcp.connect_failed ? op->last_errno : 0;
+    if (op->result.load() == async_io::OpResult::TLS_FAILED && op->trace.valid) {
+        g_last_tls_trace = op->trace;
+        g_last_tls_alert = op->trace.alert_recv;
+    }
 
     TlsCertInfo cert_info;
     bool        got_cert = false;
@@ -4075,6 +4065,7 @@ static std::vector<u8> capture_ssl(const std::string &ip, int port,
                 }
                 vlog::fail(verbose, "ssl handshake failed on " + ip + ":" + std::to_string(port), 2);
                 vlog::line(verbose, err_cat + " (SSL_get_error=" + std::to_string(op->last_ssl_error) + ")", 3);
+                tls_trace_verbose(verbose, op->trace);
                 break;
             }
             default:
@@ -4103,7 +4094,7 @@ static bool ssl_port_check(const std::string &ip, int port,
     if (cert_out) *cert_out = cert;
 
     if (tls_ok) vlog::ok(verbose, "port " + std::to_string(port) + ": TLS confirmed", 2);
-    else        vlog::fail(verbose, "port " + std::to_string(port) + ": TLS not supported (plain TCP)", 2);
+    else        vlog::fail(verbose, "port " + std::to_string(port) + ": TLS handshake did not complete", 2);
 
     return tls_ok;
 }
@@ -4116,16 +4107,23 @@ static std::vector<u8> capture_ssl_permissive(const std::string &ip, int port,
                                               int connect_timeout_sec = 0,
                                               const std::string &sni_override = "")
 {
+    if (snapshot_tls_config().verify_peer) {
+        vlog::line(verbose, "ssl-permissive: refused because --tls-verify is enabled", 2);
+        return {};
+    }
     if (connect_timeout_sec <= 0)
         connect_timeout_sec = std::min(3, timeout_sec);
+    if (port == g_tls_dead_port) {
+        vlog::line(verbose, "ssl-permissive: skipped (TLS already failed on this port)", 2);
+        return {};
+    }
 
-    static bool ssl_initialised = false;
-    if (!ssl_initialised) {
+    static std::once_flag ssl_init_once;
+    std::call_once(ssl_init_once, [] {
         COMPAT_SSL_library_init();
         COMPAT_SSL_load_error_strings();
         COMPAT_OpenSSL_add_all_algorithms();
-        ssl_initialised = true;
-    }
+    });
 
     int fd = connect_with_timeout(ip, port, connect_timeout_sec);
     if (fd < 0) {
@@ -4135,45 +4133,78 @@ static std::vector<u8> capture_ssl_permissive(const std::string &ip, int port,
     }
     set_io_timeouts(fd, timeout_sec);
 
-    // Build a maximally permissive SSL context ---------------------------------
     SSL_CTX *ctx = SSL_CTX_new(TLS_client_method());
     if (!ctx) { close(fd); return {}; }
 
-    // Accept any protocol version the build supports.
-    // SSL_CTX_set_min_proto_version with 0 means "use the library's absolute
-    // minimum" (typically TLS 1.0 or SSL 3.0 depending on build flags).
     SSL_CTX_set_min_proto_version(ctx, 0);
 #ifdef TLS1_3_VERSION
     SSL_CTX_set_max_proto_version(ctx, TLS1_3_VERSION);
 #endif
 
-    // ALL ciphers including weak / export / NULL / anonymous suites.
-    // @SECLEVEL=0 is required on OpenSSL 1.1+ to permit low-security suites.
     if (SSL_CTX_set_cipher_list(ctx, "ALL:@SECLEVEL=0") != 1) {
         vlog::warn(verbose, "ssl-permissive: ALL:@SECLEVEL=0 rejected, trying DEFAULT", 2);
         SSL_CTX_set_cipher_list(ctx, "DEFAULT");
     }
 
-    // No peer verification, no hostname checking.
     SSL_CTX_set_verify(ctx, SSL_VERIFY_NONE, nullptr);
 
     vlog::line(verbose, "ssl-permissive: attempting on " + ip + ":" + std::to_string(port) +
                " (all versions, all ciphers, no cert validation)", 2);
 
+    async_io::TlsTrace trace;
     SSL *ssl = SSL_new(ctx);
     if (!ssl) { SSL_CTX_free(ctx); close(fd); return {}; }
     SSL_set_fd(ssl, fd);
+    async_io::tls_trace_attach(ssl, &trace);
 
     const TlsConfig tls_cfg = snapshot_tls_config();
     const std::string sni = !sni_override.empty()    ? sni_override
                            : !tls_cfg.sni_name.empty() ? tls_cfg.sni_name
                                                         : ip;
-    if (!sni.empty() && !is_ip_literal(sni))   // never send an IP literal as SNI (RFC 6066)
+    if (!sni.empty() && !is_ip_literal(sni))
         SSL_set_tlsext_host_name(ssl, sni.c_str());
 
-    // Attempt the TLS handshake with permissive settings ----------------------
-    if (SSL_connect(ssl) <= 0) {
-        int ssl_err = SSL_get_error(ssl, -1);
+    {
+        int nb_flags = fcntl(fd, F_GETFL, 0);
+        if (nb_flags >= 0) fcntl(fd, F_SETFL, nb_flags | O_NONBLOCK);
+    }
+    auto wait_fd = [&](short ev, std::chrono::steady_clock::time_point dl) -> bool {
+        for (;;) {
+            if (terminate_flag) return false;
+            auto now = std::chrono::steady_clock::now();
+            if (now >= dl) return false;
+            long long left = std::chrono::duration_cast<std::chrono::milliseconds>(dl - now).count();
+            struct pollfd pfd{ fd, ev, 0 };
+            int pr = ::poll(&pfd, 1, (int)std::min<long long>(left + 1, 100));
+            if (pr > 0) return true;
+            if (pr < 0 && errno != EINTR) return false;
+        }
+    };
+
+    int ssl_err = 0;
+    int hs_errno = 0;
+    bool hs_ok = false;
+    {
+        const auto hs_deadline = std::chrono::steady_clock::now() +
+                                 std::chrono::seconds(std::max(3, timeout_sec));
+        for (;;) {
+            ERR_clear_error();
+            errno = 0;
+            int hs_rc = SSL_connect(ssl);
+            hs_errno = errno;
+            if (hs_rc == 1) { hs_ok = true; break; }
+            ssl_err = SSL_get_error(ssl, hs_rc);
+            if (ssl_err == SSL_ERROR_WANT_READ  && wait_fd(POLLIN,  hs_deadline)) continue;
+            if (ssl_err == SSL_ERROR_WANT_WRITE && wait_fd(POLLOUT, hs_deadline)) continue;
+            break;
+        }
+    }
+    if (!hs_ok) {
+        async_io::tls_trace_snapshot(ssl, trace, ssl_err,
+                                     ssl_err == SSL_ERROR_SYSCALL ? hs_errno : 0);
+        g_last_tls_trace = trace;
+        g_last_tls_alert = trace.alert_recv;
+        const std::vector<std::string> &err_lines = trace.err_queue;
         if (verbose) {
             vlog::fail(verbose, "ssl-permissive handshake failed on " + ip + ":" +
                        std::to_string(port) + " (even with permissive settings)", 2);
@@ -4185,19 +4216,16 @@ static std::vector<u8> capture_ssl_permissive(const std::string &ip, int port,
                 default:                    err_cat = "other";             break;
             }
             vlog::line(verbose, err_cat + " (" + std::to_string(ssl_err) + ")", 3);
-            unsigned long e;
-            while ((e = ERR_get_error()) != 0) {
-                char eb[256]; ERR_error_string_n(e, eb, sizeof(eb));
-                vlog::line(verbose, std::string(eb), 3);
-            }
-        } else {
-            ERR_clear_error();
+            for (const auto &l : err_lines) vlog::line(verbose, l, 3);
+            if (g_last_tls_alert >= 0)
+                vlog::line(verbose, std::string("alert was sent by the PEER: ") +
+                           tls_alert_name(g_last_tls_alert) + " (" +
+                           std::to_string(g_last_tls_alert) + ")", 3);
+            tls_trace_verbose(verbose, trace);
         }
         SSL_free(ssl); SSL_CTX_free(ctx); close(fd);
         return {};
     }
-
-    // Extract cert info (best-effort; we already have VERIFY_NONE) -----------
     TlsCertInfo cert_info = extract_tls_cert_info(ssl);
     if (verbose) {
         cert_info.print(std::cerr);
@@ -4209,32 +4237,68 @@ static std::vector<u8> capture_ssl_permissive(const std::string &ip, int port,
     bool send_ok = true;
     if (payload && !payload->empty()) {
         size_t off = 0;
+        const auto wr_deadline = std::chrono::steady_clock::now() +
+                                 std::chrono::seconds(std::max(1, timeout_sec));
         while (off < payload->size()) {
+            ERR_clear_error();
             int w = SSL_write(ssl, payload->data() + off, (int)(payload->size() - off));
-            if (w <= 0) { send_ok = false; break; }
-            off += (size_t)w;
+            if (w > 0) { off += (size_t)w; continue; }
+            int we = SSL_get_error(ssl, w);
+            if (we == SSL_ERROR_WANT_WRITE && wait_fd(POLLOUT, wr_deadline)) continue;
+            if (we == SSL_ERROR_WANT_READ  && wait_fd(POLLIN,  wr_deadline)) continue;
+            send_ok = false;
+            break;
         }
         if (!send_ok) vlog::fail(verbose, "ssl-permissive: send failed", 2);
     }
 
-    // Read until EOF / timeout / cap. After the first bytes arrive, use a
-    // shorter idle timeout so we don't wait the full first-byte budget.
     const int idle_timeout_sec = std::max(1, std::max(2, timeout_sec / 2));
-    bool got_first = false;
+    const auto read_start = std::chrono::steady_clock::now();
+    const auto read_cap   = read_start + std::chrono::seconds(std::max(2, timeout_sec) * 3);
+    auto wait_deadline    = std::min(read_start + std::chrono::seconds(std::max(1, timeout_sec)), read_cap);
 
     std::vector<u8> data;
     char buf[CHUNK];
     while (send_ok && (int)data.size() < MAX_RESPONSE) {
         int want = std::min<int>((int)sizeof(buf), MAX_RESPONSE - (int)data.size());
+        ERR_clear_error();
         int n = SSL_read(ssl, buf, want);
-        if (n <= 0) break;
-        data.insert(data.end(), buf, buf + n);
-        if (!got_first) { got_first = true; set_io_timeouts(fd, idle_timeout_sec); }
+        if (n > 0) {
+            data.insert(data.end(), buf, buf + n);
+            wait_deadline = std::min(std::chrono::steady_clock::now() +
+                                     std::chrono::seconds(idle_timeout_sec), read_cap);
+            continue;
+        }
+        int re = SSL_get_error(ssl, n);
+        if (re == SSL_ERROR_WANT_READ  && wait_fd(POLLIN,  wait_deadline)) continue;
+        if (re == SSL_ERROR_WANT_WRITE && wait_fd(POLLOUT, wait_deadline)) continue;
+        break;
     }
     ERR_clear_error();
     if (SSL_in_init(ssl) == 0) SSL_shutdown(ssl);
     SSL_free(ssl); SSL_CTX_free(ctx); close(fd);
     return data;
+}
+
+struct TlsNegotiation { bool ok = false; bool permissive = false; bool connect_failed = false; };
+
+static TlsNegotiation negotiate_tls(const std::string &ip, int port,
+                                    int connect_timeout_sec, bool verbose)
+{
+    TlsNegotiation n;
+    g_last_tls_alert = -1;
+    g_last_tls_trace = async_io::TlsTrace{};
+    const int to = std::clamp(connect_timeout_sec > 0 ? connect_timeout_sec : 3, 1, 5);
+    auto attempt = [&](bool permissive) -> bool {
+        TlsCertInfo c;
+        if (permissive) capture_ssl_permissive(ip, port, to, nullptr, verbose, &c, to);
+        else            capture_ssl(ip, port, to, nullptr, verbose, &c, to);
+        return c.populated || !c.tls_version.empty();
+    };
+    if (attempt(false)) { n.ok = true; return n; }
+    if (last_connect_blocked()) { n.connect_failed = true; return n; }
+    if (attempt(true))  { n.ok = true; n.permissive = true; return n; }
+    return n;
 }
 
 static std::vector<u8> capture_udp(const std::string &ip, int port,
@@ -4278,16 +4342,20 @@ static std::vector<u8> capture_udp(const std::string &ip, int port,
         if (fd < 0) return {};
         struct timeval tv{ timeout_sec, 0 };
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-        ::sendto(fd, pbuf, plen, 0,
-                 reinterpret_cast<struct sockaddr *>(&addr_storage), addr_len);
+        if (::connect(fd, reinterpret_cast<struct sockaddr *>(&addr_storage), addr_len) != 0) {
+            vlog::fail(verbose, "udp attempt " + std::to_string(attempt) + ": connect failed (" +
+                       strerror(errno) + ")", 2);
+            ::close(fd);
+            continue;
+        }
+        ::send(fd, pbuf, plen, MSG_NOSIGNAL);
         if (attempt == 2)
-            ::sendto(fd, "", 0, 0,
-                     reinterpret_cast<struct sockaddr *>(&addr_storage), addr_len);
+            ::send(fd, "", 0, MSG_NOSIGNAL);
         std::vector<u8> data(CHUNK);
-        struct sockaddr_storage from{}; socklen_t fromlen = sizeof(from);
-        ssize_t n = ::recvfrom(fd, data.data(), data.size(), 0,
-                               reinterpret_cast<struct sockaddr *>(&from), &fromlen);
+        ssize_t n = ::recv(fd, data.data(), data.size(), 0);
+        const int recv_errno = errno;
         ::close(fd);
+        errno = recv_errno;
         if (n > 0) {
             vlog::ok(verbose, "udp attempt " + std::to_string(attempt) + " got " +
                       std::to_string(n) + " bytes", 2);
@@ -4326,13 +4394,14 @@ static std::vector<u8> capture_mqtt(const std::string &ip, int port,
     connect_pkt[ci++] = 0x00; connect_pkt[ci++] = 0x3c;
     connect_pkt[ci++] = 0x00; connect_pkt[ci++] = (u8)cid_len;
     memcpy(connect_pkt + ci, CLIENT_ID, cid_len); ci += cid_len;
-    ::send(fd, connect_pkt, ci, 0);
+    ::send(fd, connect_pkt, ci, MSG_NOSIGNAL);
 
     u8 connack[4] = {};
     ssize_t got = ::recv(fd, connack, 4, MSG_WAITALL);
     if (got < 4) {
-        vlog::fail(verbose, "mqtt incomplete CONNACK (" + std::to_string(got) + " bytes)", 2);
-        collected.insert(collected.end(), connack, connack + got);
+        const size_t have = got > 0 ? static_cast<size_t>(got) : 0;
+        vlog::fail(verbose, "mqtt incomplete CONNACK (" + std::to_string(have) + " bytes)", 2);
+        collected.insert(collected.end(), connack, connack + have);
         close(fd); return collected;
     }
     collected.insert(collected.end(), connack, connack + 4);
@@ -4349,11 +4418,15 @@ static std::vector<u8> capture_mqtt(const std::string &ip, int port,
     sub_pkt[si++] = 0x00; sub_pkt[si++] = 0x01;
     sub_pkt[si++] = 0x00; sub_pkt[si++] = (u8)tlen;
     memcpy(sub_pkt + si, TOPIC, tlen); si += tlen; sub_pkt[si++] = 0x00;
-    ::send(fd, sub_pkt, si, 0);
+    ::send(fd, sub_pkt, si, MSG_NOSIGNAL);
 
     char buf[CHUNK];
-    while ((int)collected.size() < MAX_RESPONSE && !terminate_flag) {
+    const auto mqtt_deadline = std::chrono::steady_clock::now() +
+                               std::chrono::seconds(std::max(2, timeout_sec) * 2);
+    while ((int)collected.size() < MAX_RESPONSE && !terminate_flag &&
+           std::chrono::steady_clock::now() < mqtt_deadline) {
         ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+        if (n < 0 && errno == EINTR) continue;
         if (n <= 0) break;
         collected.insert(collected.end(), buf, buf + n);
     }
@@ -4418,7 +4491,7 @@ static std::optional<int> safe_stoi(const std::string &s) {
     try {
         size_t pos = 0;
         int v = std::stoi(s, &pos);
-        if (pos != s.size()) return std::nullopt;   // trailing junk, e.g. "80x"
+        if (pos != s.size()) return std::nullopt;
         return v;
     } catch (const std::exception &) {
         return std::nullopt;
@@ -4454,10 +4527,6 @@ static std::vector<int> expand_port_list(const std::string &token)
     return ports;
 }
 
-// Build the port->payload tables from the probes already loaded into AllProbes
-// (single source of truth; the probe file is no longer parsed a second time).
-// First probe listing a port wins, matching nmap's probe-file order.
-// Exclude directives are enforced by ProbeEngine::matchResponse.
 static ProbeFileInfo build_probe_file_info(const AllProbes &probes)
 {
     ProbeFileInfo info;
@@ -4511,7 +4580,7 @@ static MethodDecision decide_method(int port, const ProbeFileInfo &info, bool fo
 
 static std::string bracket_if_ipv6(const std::string &host)
 {
-    if (!host.empty() && host.front() == '[') return host; // already bracketed
+    if (!host.empty() && host.front() == '[') return host;
     if (get_ip_version(host.c_str()) == 6) return "[" + host + "]";
     return host;
 }
@@ -4544,7 +4613,6 @@ static const char *kDefaultUserAgent =
 
 static const char *accept_encoding_value()
 {
-    // Advertise only what decompress_body() can actually decode in this build.
     return "gzip, deflate"
 #ifdef HAVE_BROTLI
            ", br"
@@ -4555,8 +4623,6 @@ static const char *accept_encoding_value()
         ;
 }
 
-// The request target ends up in a raw HTTP request line: percent-encode anything
-// that could break the line (CR/LF, spaces, control and non-ASCII bytes).
 static std::string sanitize_request_target(const std::string &path)
 {
     std::string out;
@@ -4678,14 +4744,12 @@ static std::vector<u8> capture_http_get(const std::string &ip, int port,
 
     for (size_t ci = 0; ci < candidates.size(); ++ci) {
         const std::string &host_cand = candidates[ci];
-        std::string req = make_get_request("/", ip, port, /*is_ssl=*/false, host_cand);
+        std::string req = make_get_request("/", ip, port, false, host_cand);
         std::vector<u8> payload(req.begin(), req.end());
         vlog::line(verbose, "http-get: GET / -> " + ip + ":" + std::to_string(port) +
                    "  Host: " + host_cand, 2);
         auto r = capture_tcp(ip, port, timeout_sec, &payload, verbose);
         if (r.empty()) {
-            // TCP connection failed — try next candidate (different Host won't help
-            // a dead port, but attempt remaining entries anyway for completeness)
             vlog::fail(verbose, "http-get Host:" + host_cand + " -> no TCP response", 2);
             continue;
         }
@@ -4693,9 +4757,8 @@ static std::vector<u8> capture_http_get(const std::string &ip, int port,
         if (code == 400 && ci + 1 < candidates.size()) {
             vlog::line(verbose, "http-get Host:" + host_cand +
                        " got 400 Bad Request — trying next fallback host", 2);
-            continue;   // 400: move to next Host candidate
+            continue;
         }
-        // Any other status (200, 301, 403, 500 …) or 400 on last candidate: use it.
         return r;
     }
     return {};
@@ -4731,7 +4794,7 @@ static std::string extract_location(const std::vector<u8> &resp) {
     }
 
     std::string s(resp.begin(), resp.begin() + (std::ptrdiff_t)header_end);
-    static const std::regex re(R"([Ll]ocation:\s*([^\r\n]+))", std::regex::icase);
+    static const std::regex re(R"((?:^|\n)[Ll]ocation:\s*([^\r\n]+))", std::regex::icase);
     std::smatch m;
     if (std::regex_search(s, m, re)) {
         std::string loc = m[1].str();
@@ -4745,123 +4808,103 @@ static std::string extract_location(const std::vector<u8> &resp) {
 static std::vector<std::string> extract_spa_locations(const std::string &body)
 {
     std::vector<std::string> results;
-    struct SpaPattern {
-        const char *src;
-        int         group;
-    };
-    static const SpaPattern kPatterns[] = {
-        // 1. window.location = '...', location.href = '...', etc.
-        {
-            R"((?:window|document|self|top|parent)?\.?location(?:\.href)?\s*=\s*['"`]([^'"`]+)['"`])",
-            1
-        },
-        // 2. location.replace('...'), location.assign('...')
-        {
-            R"((?:window|document|self|top|parent)?\.?location\.(?:replace|assign)\s*\(\s*['"`]([^'"`]+)['"`]\s*\))",
-            1
-        },
-        // 3. location = var + '/path.ext'  (concatenation, extension-bounded)
-        {
-            R"(location(?:\.href)?\s*=\s*.{0,60}\+\s*['"`]([^'"`]+\.(?:html?|php|jsp|js|htm|json|asp|aspx))['"`])",
-            1
-        },
-        // 4. .match(...)[N] + '/suffix'
-        {
-            R"(\.match\([^)]+\)\[\d\]\s*\+\s*['"`]([^'"`]+)['"`])",
-            1
-        },
-        // 5. Template-literal: location = `...`
-        {
-            R"(location\s*=\s*`([^`]+)`)",
-            1
-        },
-        // 6. location.pathname = '...'
-        {
-            R"(location\.pathname\s*=\s*['"`]([^'"`]+)['"`])",
-            1
-        },
-        // 7. Inline event handler: onclick="...location='...'"
-        {
-            R"(on(?:click|load|submit|change)\s*=\s*['"][^'"]{0,120}location\s*=\s*['"`]([^'"`]+)['"`])",
-            1
-        },
-        // 8. href="javascript:location.href=..."
-        {
-            R"(href\s*=\s*['"](?:javascript:)?location(?:\.href)?\s*=\s*([^'"]+)['"])",
-            1
-        },
-        // 9. <meta http-equiv="refresh" content="...url=..." or similar>
-        {
-            R"(<meta[^>]{0,200}url\s*=\s*([^'">\s]+))",
-            1
-        },
-        // 10. Quoted common admin/app paths: '/admin/index.html', '/dashboard.php', etc.
-        {
-            R"(['"`](/(?:web|admin|dashboard|ui|app|home|login|index)[^'"`]{0,80}\.(?:html?|php|jsp|js|htm|json|asp|aspx))['"`])",
-            1
-        },
-    };
+    const size_t limit = std::min<size_t>(body.size(), 65536);
+    const char *s = body.data();
+    const size_t kMaxUrl = 2048;
 
-    // Pre-compile all patterns once (thread-safe: C++11 guarantees a static
-    // local initialised by a lambda is constructed exactly once, and other
-    // threads block until it is complete).
-    static const std::vector<std::regex> compiled = [] {
-        std::vector<std::regex> v;
-        v.reserve(sizeof(kPatterns) / sizeof(kPatterns[0]));
-        for (const auto &p : kPatterns) {
-            try {
-                v.emplace_back(p.src,
-                    std::regex::ECMAScript | std::regex::icase | std::regex::optimize);
-            } catch (...) {
-                v.emplace_back(); // placeholder so indices stay aligned
-            }
+    auto lc = [](char c) { return static_cast<char>(tolower(static_cast<unsigned char>(c))); };
+    auto starts_ci = [&](size_t pos, const char *lit) {
+        size_t n = strlen(lit);
+        if (pos + n > limit) return false;
+        for (size_t i = 0; i < n; ++i)
+            if (lc(s[pos + i]) != lit[i]) return false;
+        return true;
+    };
+    auto skip_ws = [&](size_t p) {
+        while (p < limit && isspace(static_cast<unsigned char>(s[p]))) ++p;
+        return p;
+    };
+    auto is_quote = [](char c) { return c == '"' || c == '\'' || c == '`'; };
+    auto read_quoted = [&](size_t p, std::string &out) {
+        if (p >= limit || !is_quote(s[p])) return false;
+        char q = s[p];
+        size_t e = p + 1;
+        while (e < limit && s[e] != q && e - p <= kMaxUrl) ++e;
+        if (e >= limit || s[e] != q || e == p + 1) return false;
+        out.assign(s + p + 1, e - p - 1);
+        return true;
+    };
+    auto add = [&](std::string url) {
+        while (!url.empty() && isspace(static_cast<unsigned char>(url.front()))) url.erase(url.begin());
+        while (!url.empty() && isspace(static_cast<unsigned char>(url.back()))) url.pop_back();
+        if (url.empty()) return false;
+        if (url.find("javascript:") == 0) return false;
+        if (url.find("data:") == 0) return false;
+        if (url.find("mailto:") == 0) return false;
+        if (url.find("${") != std::string::npos) return false;
+        bool has_slash_or_dot = false;
+        for (char c : url) {
+            if (c == '/' || c == '.') { has_slash_or_dot = true; break; }
         }
-        return v;
-    }();
+        if (!has_slash_or_dot) return false;
+        for (const auto &r : results) if (r == url) return false;
+        results.push_back(std::move(url));
+        return results.size() >= 20;
+    };
 
-    // Cap scan to first 65536 bytes of body to bound worst-case backtracking
-    const std::string &scan_body = body.size() > 65536
-                                 ? body.substr(0, 65536)
-                                 : body;
-
-    for (size_t pi = 0; pi < compiled.size(); ++pi) {
-        const auto &re = compiled[pi];
-        try {
-            auto begin = std::sregex_iterator(scan_body.begin(), scan_body.end(), re);
-            auto end   = std::sregex_iterator();
-            for (auto it = begin; it != end; ++it) {
-                const std::smatch &m = *it;
-                int grp = kPatterns[pi].group;
-                if (grp < (int)m.size() && m[grp].matched) {
-                    std::string url = m[grp].str();
-                    // Trim whitespace
-                    while (!url.empty() && isspace((unsigned char)url.front()))
-                        url.erase(url.begin());
-                    while (!url.empty() && isspace((unsigned char)url.back()))
-                        url.pop_back();
-                    // Skip empty, bare-JS, or data: URIs — not routable
-                    if (url.empty()) continue;
-                    if (url.find("javascript:") == 0) continue;
-                    if (url.find("data:")       == 0) continue;
-                    if (url.find("mailto:")     == 0) continue;
-                    if (url.find("${")  != std::string::npos) continue; // template variable
-                    // Skip if url is just a bare variable reference (no slash or dot)
-                    bool has_slash_or_dot = false;
-                    for (char c : url) {
-                        if (c == '/' || c == '.') { has_slash_or_dot = true; break; }
-                    }
-                    if (!has_slash_or_dot) continue;
-                    // Deduplicate
-                    bool dup = false;
-                    for (const auto &r2 : results) if (r2 == url) { dup = true; break; }
-                    if (!dup) results.push_back(url);
-                    if (results.size() >= 20) goto spa_done; // cap at 20 per response
-                }
-            }
-        } catch (...) {
+    for (size_t i = 0; i + 8 <= limit; ++i) {
+        if (!starts_ci(i, "location")) continue;
+        size_t after = i + 8;
+        std::string url;
+        if (starts_ci(after, ".replace(") || starts_ci(after, ".assign(")) {
+            size_t p = after + (starts_ci(after, ".replace(") ? 9 : 8);
+            if (read_quoted(skip_ws(p), url) && add(url)) return results;
+            continue;
+        }
+        if (starts_ci(after, ".href")) after += 5;
+        else if (starts_ci(after, ".pathname")) after += 9;
+        size_t p = skip_ws(after);
+        if (p < limit && s[p] == '=' && !(p + 1 < limit && s[p + 1] == '=')) {
+            if (read_quoted(skip_ws(p + 1), url) && add(url)) return results;
         }
     }
-spa_done:
+
+    for (size_t i = 0; i + 5 <= limit; ++i) {
+        if (!starts_ci(i, "<meta")) continue;
+        size_t start = i + 5;
+        for (size_t j = start; j < limit && s[j] != '>' && j - start <= 200; ++j) {
+            if (!starts_ci(j, "url")) continue;
+            size_t p = skip_ws(j + 3);
+            if (p >= limit || s[p] != '=') continue;
+            p = skip_ws(p + 1);
+            size_t e = p;
+            while (e < limit && !isspace(static_cast<unsigned char>(s[e])) &&
+                   s[e] != '\'' && s[e] != '"' && s[e] != '>') ++e;
+            if (e > p && e - p <= kMaxUrl && add(std::string(s + p, e - p))) return results;
+            break;
+        }
+    }
+
+    static const char *kPrefixes[] = { "web", "admin", "dashboard", "ui", "app", "home", "login", "index" };
+    static const char *kExts[] = { ".html", ".htm", ".php", ".jsp", ".js", ".json", ".asp", ".aspx" };
+    for (size_t i = 0; i + 2 < limit; ++i) {
+        if (!is_quote(s[i]) || s[i + 1] != '/') continue;
+        bool pref = false;
+        for (const char *pf : kPrefixes) if (starts_ci(i + 2, pf)) { pref = true; break; }
+        if (!pref) continue;
+        size_t e = i + 2;
+        while (e < limit && !is_quote(s[e]) && e - i <= 100) ++e;
+        if (e >= limit || !is_quote(s[e])) continue;
+        std::string cand(s + i + 1, e - i - 1);
+        std::string lcand = cand;
+        for (char &c : lcand) c = lc(c);
+        bool ext_ok = false;
+        for (const char *x : kExts) {
+            size_t xl = strlen(x);
+            if (lcand.size() > xl && lcand.compare(lcand.size() - xl, xl, x) == 0) { ext_ok = true; break; }
+        }
+        if (ext_ok && add(cand)) return results;
+    }
     return results;
 }
 
@@ -4872,7 +4915,7 @@ struct ParsedUrl {
     std::string path;      
     std::string host_hdr;  
     std::string raw_host;
-    std::string sni;       // value, not a reference: safe to copy/move/assign
+    std::string sni;
 };
 
 static ParsedUrl parse_redirect_url(const std::string &loc,
@@ -4882,14 +4925,13 @@ static ParsedUrl parse_redirect_url(const std::string &loc,
 {
     ParsedUrl out;
 
-    // Relative path — keep everything from the current connection
     if (!loc.empty() && loc[0] == '/') {
         out.scheme   = cur_scheme;
         out.host     = cur_ip;
         out.port     = cur_port;
         out.path     = loc;
         out.host_hdr = cur_ip + ":" + std::to_string(cur_port);
-        out.raw_host = cur_ip;   // will be overridden by caller's cur_sni
+        out.raw_host = cur_ip;
         out.sni      = cur_ip;
         return out;
     }
@@ -4897,31 +4939,27 @@ static ParsedUrl parse_redirect_url(const std::string &loc,
         R"(^(https?)://([^\s/:?#]+)(?::(\d+))?((?:/[^\s]*)?)$)",
         std::regex::icase);
     std::smatch m;
-    if (!std::regex_match(loc, m, url_re)) {
-        // Unparseable — stay on current connection, treat as root
+    if (loc.size() > 2048 || !std::regex_match(loc, m, url_re)) {
         out.scheme   = cur_scheme;
         out.host     = cur_ip;
         out.port     = cur_port;
         out.path     = "/";
         out.host_hdr = cur_ip + ":" + std::to_string(cur_port);
-        out.raw_host = cur_ip;   // will be overridden by caller's cur_sni
+        out.raw_host = cur_ip;
         out.sni      = cur_ip;
         return out;
     }
 
     out.scheme = m[1].str();
-    // Convert scheme to lowercase
     for (char &c : out.scheme) c = (char)tolower((unsigned char)c);
 
-    // Resolve the hostname to an IP for connecting
     std::string raw_host = m[2].str();
     out.host = resolve_host(raw_host);
 
-    // Port: explicit > scheme default
     if (m[3].matched && !m[3].str().empty()) {
         const std::string ps = m[3].str();
         long pv = ps.size() <= 5 ? std::strtol(ps.c_str(), nullptr, 10) : 0;
-        if (pv < 1 || pv > 65535) {          // bad port: signal failure, caller stops
+        if (pv < 1 || pv > 65535) {
             out.host.clear();
             out.port = 0;
             out.path = "/";
@@ -4943,8 +4981,8 @@ static ParsedUrl parse_redirect_url(const std::string &loc,
 }
 
 static std::vector<u8> follow_redirects_fp(
-    const std::string              &origin_ip,    // starting IP
-    int                             origin_port,  // starting port
+    const std::string              &origin_ip,
+    int                             origin_port,
     int                             timeout_sec,
     bool                            verbose,
     std::vector<u8>                 first_resp,
@@ -4967,7 +5005,6 @@ static std::vector<u8> follow_redirects_fp(
             break;
         }
 
-        // -- Fingerprint the source (before following) ----------------------
         bool src_ssl = (cur_scheme == "https");
         std::string phase_src = (src_ssl ? "ssl-" : "") +
                                 std::string("redirect-src-hop") + std::to_string(hop + 1);
@@ -4975,12 +5012,9 @@ static std::vector<u8> follow_redirects_fp(
         fp_src.redirect_url = loc;
         http_fps_out.push_back(fp_src);
 
-        // -- Parse destination URL ------------------------------------------
         ParsedUrl dst = parse_redirect_url(loc, cur_ip, cur_port, cur_scheme);
         bool dst_ssl  = (dst.scheme == "https");
 
-        // For relative-path redirects, parse_redirect_url sets dst.sni = cur_ip
-        // which is the resolved IP — carry forward the real hostname instead.
         if (!dst.sni.empty() && dst.sni == cur_ip)
             dst.sni = cur_sni;
 
@@ -4988,9 +5022,7 @@ static std::vector<u8> follow_redirects_fp(
             vlog::fail(verbose, "redirect hop " + std::to_string(hop + 1) + ": unusable target, stopping", 2);
             break;
         }
-        // SSRF guard: a remote target must not be able to steer the scanner at
-        // loopback / private / link-local addresses via Location.
-        if (dst.host != cur_ip && is_lan_ip(dst.host) && !is_lan_ip(origin_ip)) {
+        if (dst.host != cur_ip && is_blocked_redirect_target(dst.host) && !is_lan_ip(origin_ip)) {
             vlog::fail(verbose, "redirect hop " + std::to_string(hop + 1) + ": refusing redirect to internal address " +
                        dst.host, 2);
             break;
@@ -5004,7 +5036,6 @@ static std::vector<u8> follow_redirects_fp(
                        std::to_string(cur_port) + "] -> [" + dst.scheme + " " + dst.host + ":" +
                        std::to_string(dst.port) + "]", 3);
 
-        // -- Build the next request -----------------------------------------
         std::string req = "GET " + sanitize_request_target(dst.path) + " HTTP/1.1\r\n"
                           "Host: " + dst.host_hdr + "\r\n"
                           "User-Agent: Mozilla/5.0\r\n"
@@ -5015,7 +5046,7 @@ static std::vector<u8> follow_redirects_fp(
         TlsCertInfo cert_info;
         if (dst_ssl) {
             next = capture_ssl(dst.host, dst.port, timeout_sec, &payload, verbose,
-                               &cert_info, /*connect_timeout_sec=*/0, dst.sni);
+                               &cert_info, 0, dst.sni);
         } else {
             next = capture_tcp(dst.host, dst.port, timeout_sec, &payload, verbose);
         }
@@ -5026,23 +5057,20 @@ static std::vector<u8> follow_redirects_fp(
             break;
         }
 
-        // -- Fingerprint the destination response ---------------------------
         std::string phase_dst = (dst_ssl ? "ssl-" : "") +
                                 std::string("redirect-dst-hop") + std::to_string(hop + 1);
         HttpFingerprint fp_dst = make_http_fingerprint(next, phase_dst, dst_ssl, cert_info);
         http_fps_out.push_back(fp_dst);
 
-        // Advance state for next iteration
         cur        = std::move(next);
         cur_ip     = dst.host;
         cur_port   = dst.port;
         cur_scheme = dst.scheme;
-        cur_sni    = dst.sni;   // carry the raw hostname forward for next hop's SNI
+        cur_sni    = dst.sni;
     }
     return cur;
 }
 
-// -- Thin compatibility wrappers so callers don't need changing -------------
 static std::vector<u8> follow_redirects_tcp_fp(
     const std::string &ip, int port, int timeout_sec, bool verbose,
     std::vector<u8> first_resp, std::vector<HttpFingerprint> &fps, int max_hops = 8)
@@ -5074,15 +5102,13 @@ static TwinFpResult do_400_ssl_twin_fingerprint(
 {
     TwinFpResult result;
 
-    // -- Phase 1: fingerprint the plain 4xx response -----------------------
-    HttpFingerprint fp_plain = make_http_fingerprint(plain_4xx_resp, "4xx-plain", /*ssl=*/false);
+    HttpFingerprint fp_plain = make_http_fingerprint(plain_4xx_resp, "4xx-plain", false);
     http_fps_out.push_back(fp_plain);
     if (verbose) fp_plain.print(std::cerr);
     vlog::line(verbose, "twin-fp: plain HTTP returned " + std::to_string(fp_plain.status_code) +
                " — server likely requires SSL; retrying over TLS for twin fingerprint", 2);
 
-    // -- Phase 2: retry over SSL/TLS ---------------------------------------
-    std::string req = make_get_request("/", ip, port, /*is_ssl=*/true);
+    std::string req = make_get_request("/", ip, port, true);
     std::vector<u8> payload(req.begin(), req.end());
     TlsCertInfo cert_info;
     auto ssl_resp = capture_ssl(ip, port, timeout_sec, &payload, verbose, &cert_info);
@@ -5094,13 +5120,11 @@ static TwinFpResult do_400_ssl_twin_fingerprint(
         return result;
     }
 
-    // -- Phase 3: fingerprint the SSL response -----------------------------
-    HttpFingerprint fp_ssl = make_http_fingerprint(ssl_resp, "ssl-after-4xx", /*ssl=*/true,
+    HttpFingerprint fp_ssl = make_http_fingerprint(ssl_resp, "ssl-after-4xx", true,
                                                    cert_info);
     http_fps_out.push_back(fp_ssl);
     if (verbose) fp_ssl.print(std::cerr);
 
-    // -- Phase 4: if the SSL response is also a redirect, follow it --------
     if (fp_ssl.is_redirect) {
         vlog::line(verbose, "twin-fp: SSL response is a " + std::to_string(fp_ssl.status_code) +
                    " redirect — following with dual FP", 2);
@@ -5124,7 +5148,7 @@ static std::vector<u8> try_source_port_443_fallback(const std::string &ip, int p
     std::lock_guard<std::mutex> lock(g_srcport443_mu);
     vlog::line(verbose, "last resort: retrying with source port 443", 1);
     auto r = capture_tcp(ip, port, timeout_sec, &http_payload, verbose,
-                         /*connect_timeout_sec=*/0, src443);
+                         0, src443);
     if (r.empty()) {
         vlog::fail(verbose, "no response even with source port 443 — target likely down/filtered", 1);
     }
@@ -5139,7 +5163,7 @@ static std::vector<u8> capture_fallback(const std::string            &ip,
                                         std::vector<HttpFingerprint> &http_fps_out)
 {
     const std::string &req_path = g_target_path.empty() ? "/" : g_target_path;
-    std::string http_str = make_get_request(req_path, ip, port, /*is_ssl=*/false);
+    std::string http_str = make_get_request(req_path, ip, port, false);
     std::vector<u8> http_payload(http_str.begin(), http_str.end());
 
     vlog::phase(verbose, "Fallback chain");
@@ -5149,7 +5173,6 @@ static std::vector<u8> capture_fallback(const std::string            &ip,
         vlog::ok(verbose, "got HTTP response: " + std::to_string(r.size()) + " bytes", 1);
         int code = extract_status_code(r);
 
-        // -- Auto-detect: 4xx on plain HTTP -> twin fingerprint with SSL ----
         if (code >= 400 && code < 500) {
             auto twin = do_400_ssl_twin_fingerprint(ip, port, timeout_sec, verbose,
                                                     r, http_fps_out);
@@ -5157,15 +5180,12 @@ static std::vector<u8> capture_fallback(const std::string            &ip,
                 method_out = "ssl-after-4xx";
                 return twin.best_response;
             }
-            // SSL failed; fall through with the 4xx response
         }
 
-        // -- Auto-detect: 3xx redirect -> dual fingerprint ------------------
         if (is_redirect(r)) {
             r = follow_redirects_tcp_fp(ip, port, timeout_sec, verbose,
                                         std::move(r), http_fps_out);
         } else {
-            // Fingerprint a normal (non-redirect, non-4xx) HTTP response
             http_fps_out.push_back(make_http_fingerprint(r, "http-initial", false));
         }
 
@@ -5179,7 +5199,6 @@ static std::vector<u8> capture_fallback(const std::string            &ip,
     r = capture_ssl(ip, port, timeout_sec, &http_payload, verbose, &https_cert);
     if (!r.empty()) {
         vlog::ok(verbose, "got HTTPS/SSL response: " + std::to_string(r.size()) + " bytes", 1);
-        // -- Auto-detect: 3xx redirect over SSL -> dual fingerprint ---------
         if (is_redirect(r)) {
             r = follow_redirects_ssl_fp(ip, port, timeout_sec, verbose,
                                         std::move(r), http_fps_out);
@@ -5215,9 +5234,6 @@ static std::vector<u8> capture_fallback(const std::string            &ip,
     return {};
 }
 
-// Follow the first SPA-style client-side redirect (JS location / meta-refresh) found
-// in the fingerprints. Same safety rules as real redirects: scheme must be http(s),
-// no hops onto internal addresses from a public target, one hop only.
 static bool follow_spa_location(const std::string &ip, int port, bool is_ssl,
                                 int timeout_sec, bool verbose,
                                 std::vector<HttpFingerprint> &fps)
@@ -5229,16 +5245,16 @@ static bool follow_spa_location(const std::string &ip, int port, bool is_ssl,
     if (loc.empty() || loc.size() > 2048) return false;
     if (loc[0] != '/' && loc.rfind("http://", 0) != 0 && loc.rfind("https://", 0) != 0 &&
         loc.rfind("HTTP://", 0) != 0 && loc.rfind("HTTPS://", 0) != 0)
-        return false;   // javascript:, data:, bare words, ...
+        return false;
 
     ParsedUrl dst = parse_redirect_url(loc, ip, port, is_ssl ? "https" : "http");
     if (dst.host.empty() || dst.port <= 0) return false;
-    if (dst.host != ip && is_lan_ip(dst.host) && !is_lan_ip(ip)) {
+    if (dst.host != ip && is_blocked_redirect_target(dst.host) && !is_lan_ip(ip)) {
         vlog::fail(verbose, "spa-follow: refusing internal address " + dst.host, 2);
         return false;
     }
     const bool dst_ssl = (dst.scheme == "https");
-    if (dst.host == ip && dst.port == port && dst_ssl == is_ssl && dst.path == "/") return false; // same page
+    if (dst.host == ip && dst.port == port && dst_ssl == is_ssl && dst.path == "/") return false;
 
     vlog::line(verbose, "spa-follow: " + loc + " -> " + dst.scheme + "://" + dst.host + ":" +
                std::to_string(dst.port) + dst.path, 1);
@@ -5257,7 +5273,6 @@ static bool follow_spa_location(const std::string &ip, int port, bool is_ssl,
     return true;
 }
 
-// A fingerprint "has identity" if it exposes any banner-ish info.
 static bool fp_has_identity(const HttpFingerprint &fp)
 {
     if (!fp.server.empty() || !fp.powered_by.empty() || !fp.x_generator.empty() ||
@@ -5309,16 +5324,14 @@ static bool invalid_method_fallback(const std::string &ip, int port, bool is_ssl
 }
 
 struct Args {
-    // Raw target string (argv[1]) — kept for display only
     std::string target_raw;
-    // Resolved fields (filled by parse_target + main)
-    std::string ip;          // numeric IPv4 (after DNS resolution)
-    std::string hostname;    // original hostname (used for SNI, Host header)
-    std::string scheme;      // "http" | "https" | "" (auto-detect)
-    std::string path;        // request path (default "/")
+    std::string ip;
+    std::string hostname;
+    std::string scheme;
+    std::string path;
     uint16_t    port           = 0;
-    int         timeout        = 3;   // read/response timeout (seconds)
-    int         connect_timeout = 0;  // TCP SYN→ACK timeout; 0 = use timeout value
+    int         timeout        = 3;
+    int         connect_timeout = 0;
     int         intensity   = 7;
     bool        udp         = false;
     bool        force_raw   = false;
@@ -5326,14 +5339,12 @@ struct Args {
     bool        force_https = false;
     bool        verbose     = false;
     std::string save_file;
-    // TLS certificate options
     std::string tls_ca_file;
     std::string tls_ca_path;
     std::string tls_cert;
     std::string tls_key;
     std::string tls_sni;
     bool        tls_verify = false;
-    // --host override: if set, this value is used verbatim in the Host: header
     std::string host_override;
 };
 
@@ -5359,9 +5370,62 @@ static int probe_read_timeout(const AllProbes &probes, int port,
     return std::max(default_sec, probe_sec);
 }
 
+enum class PortReach { REACHABLE, CLOSED, FILTERED };
+
+static bool errno_means_blocked(int e) {
+    return e == ETIMEDOUT || e == EHOSTUNREACH || e == ENETUNREACH;
+}
+
+static PortReach check_tcp_reachability(const std::string &ip, int port,
+                                        int connect_timeout_sec, int read_timeout_sec,
+                                        bool verbose)
+{
+    const int ct = connect_timeout_sec > 0 ? connect_timeout_sec : std::min(3, read_timeout_sec);
+
+    int fd = connect_with_timeout(ip, port, ct);
+    if (fd >= 0) {
+        close(fd);
+        vlog::ok(verbose, "check 1: TCP connect succeeded", 1);
+        return PortReach::REACHABLE;
+    }
+    const int e1 = errno;
+    if (e1 == ECONNREFUSED) {
+        vlog::fail(verbose, "check 1: connection refused -> port closed", 1);
+        return PortReach::CLOSED;
+    }
+    if (!errno_means_blocked(e1))
+        return PortReach::REACHABLE;    
+    vlog::fail(verbose, std::string("check 1: connect failed (") + strerror(e1) +
+               "); trying one HTTP GET", 1);
+
+    std::string req = make_get_request(g_target_path, ip, port,false);
+    std::vector<u8> payload(req.begin(), req.end());
+    capture_tcp(ip, port, std::clamp(read_timeout_sec, 1, 3), &payload, verbose, ct);
+
+    if (!g_last_tcp.connect_failed) {
+        vlog::ok(verbose, "check 2: connected -> not filtered", 1);
+        return PortReach::REACHABLE;
+    }
+    if (g_last_tcp.connect_errno == ECONNREFUSED) return PortReach::CLOSED;
+    if (errno_means_blocked(g_last_tcp.connect_errno)) {
+        vlog::fail(verbose, "check 2: connect failed too -> port filtered", 1);
+        return PortReach::FILTERED;
+    }
+    return PortReach::REACHABLE;
+}
+
 int run_version_probe(AllProbes &probes, const std::string &target_ip,
                        uint16_t target_port, const VersionDetectOptions &opts)
 {
+{
+        static std::once_flag sigpipe_once;
+        std::call_once(sigpipe_once, [] {
+            struct sigaction sa{};
+            sa.sa_handler = SIG_IGN;
+            sigemptyset(&sa.sa_mask);
+            sigaction(SIGPIPE, &sa, nullptr);
+        });
+    }
     if (opts.reactor_threads) {
         static std::once_flag reactor_cfg_once;
         std::call_once(reactor_cfg_once, [&] { async_io::configure_shared_reactor(opts.reactor_threads); });
@@ -5389,7 +5453,6 @@ int run_version_probe(AllProbes &probes, const std::string &target_ip,
     args.host_override  = opts.host_override;
     args.path           = opts.request_path.empty() ? "/" : opts.request_path;
     if (args.path.front() != '/') args.path.insert(args.path.begin(), '/');
-    // Reject CR/LF/whitespace: the path is written into a raw HTTP request line.
     for (char &c : args.path) if (c == '\r' || c == '\n' || c == ' ' || (unsigned char)c < 0x20) c = '_';
     args.target_raw     = target_ip + ":" + std::to_string(target_port);
     args.scheme         = opts.force_https ? "https" : opts.force_http ? "http" : "";
@@ -5400,6 +5463,10 @@ int run_version_probe(AllProbes &probes, const std::string &target_ip,
         g_tuning.ciphersuites_tls13  = opts.tls_ciphersuites_tls13;
         g_tuning.min_connect_ms      = opts.min_connect_ms;
         g_tls_config = TlsConfig{};
+        g_tls_dead_port = -1;
+        g_last_tcp = LastTcpCapture{};
+        g_last_tls_alert = -1;
+        g_last_tls_trace = async_io::TlsTrace{};
         g_verbose = args.verbose;
 
         g_tls_config.ca_file     = args.tls_ca_file;
@@ -5429,7 +5496,13 @@ int run_version_probe(AllProbes &probes, const std::string &target_ip,
             effective_host = args.hostname;
         }
 
-        g_tls_config.sni_name = args.tls_sni.empty() ? effective_host : args.tls_sni;
+        if (args.tls_verify) {
+            g_tls_config.sni_name = !args.tls_sni.empty()       ? args.tls_sni
+                                  : !args.host_override.empty() ? args.host_override
+                                                               : args.hostname;
+        } else {
+            g_tls_config.sni_name = args.tls_sni.empty() ? effective_host : args.tls_sni;
+        }
 
         g_hostname    = effective_host;
         g_target_path = args.path.empty() ? "/" : args.path;
@@ -5458,8 +5531,8 @@ int run_version_probe(AllProbes &probes, const std::string &target_ip,
     const ProbeFileInfo pfi = build_probe_file_info(probes);
 
     std::vector<u8>              response;
-    std::string                  response_probe;      // probe whose payload produced `response` (match hint)
-    long                         null_close_ms = -1;  // NULL probe: peer closed with no data after this many ms
+    std::string                  response_probe;
+    long                         null_close_ms = -1;
     std::string                  method_label;
     int                          proto_int = IPPROTO_TCP;
     std::vector<HttpFingerprint> http_fps;
@@ -5469,6 +5542,19 @@ int run_version_probe(AllProbes &probes, const std::string &target_ip,
     vlog::kv(g_verbose, "Effective", "connect=" + std::to_string(args.connect_timeout) + "s  read=" +
               std::to_string(read_to) + "s (" + (read_to > args.timeout ? "probe-derived" : "user --timeout") +
               ")  idle=" + std::to_string(std::max(2, read_to / 2)) + "s");
+    if (!args.udp) {
+        vlog::phase(g_verbose, "Reachability");
+        PortReach reach = check_tcp_reachability(ip, args.port, args.connect_timeout, read_to, g_verbose);
+        if (reach != PortReach::REACHABLE) {
+            std::lock_guard<std::mutex> lk(g_stdout_mu);
+            add_version_note(ip, args.port, NoteKind::ISSUE,
+                             reach == PortReach::CLOSED
+                                 ? "port refused the connection during version detection | server side blocking"
+                                 : "port stopped answering during version detection | server side blocking");
+            record_tls_fault(ip, args.port);
+            return 1;
+        }
+    }
 
     vlog::phase(g_verbose, "Capture");
 
@@ -5593,27 +5679,26 @@ int run_version_probe(AllProbes &probes, const std::string &target_ip,
         bool is_ssl = false;
         if (dec.method == ScanMethod::SSL) {
             is_ssl = true;
-            if (args.verbose) {
-                vlog::line(g_verbose, "port " + std::to_string(args.port) +
-                           " is declared as sslports -- verifying TLS support (diagnostic only)", 1);
-                TlsCertInfo ssl_check_cert;
-                bool strict_ok = ssl_port_check(ip, args.port, 3, args.verbose, &ssl_check_cert);
-                if (!strict_ok) {
-                    vlog::fail(g_verbose, "strict TLS handshake failed on port " + std::to_string(args.port) +
-                               "; retrying with permissive SSL for diagnostics", 2);
-                    TlsCertInfo perm_cert;
-                    auto perm_test = capture_ssl_permissive(
-                        ip, args.port, 3, nullptr, args.verbose, &perm_cert, args.connect_timeout);
-                    if (!perm_test.empty() || !perm_cert.tls_version.empty())
-                        vlog::ok(g_verbose, "permissive SSL handshake succeeded on port " +
-                                 std::to_string(args.port) + " (version: " + perm_cert.tls_version + ")", 2);
-                    else
-                        vlog::fail(g_verbose, "permissive SSL also failed on port " + std::to_string(args.port) +
-                                   "; port is declared sslports -- keeping SSL mode (not falling back to plain TCP)", 2);
-                }
+            vlog::line(g_verbose, "port " + std::to_string(args.port) +
+                       " is declared as sslports -- negotiating TLS once for this scan", 1);
+            TlsNegotiation neg = negotiate_tls(ip, args.port, args.connect_timeout, args.verbose);
+            if (neg.ok) {
+                vlog::ok(g_verbose, std::string("TLS handshake OK") +
+                         (neg.permissive ? " (permissive profile needed)" : ""), 2);
+            } else if (!neg.connect_failed) {
+                g_tls_dead_port = args.port;
+                if (g_last_tls_trace.valid)
+                    vlog::fail(g_verbose, "TLS handshake failed: " + tls_diagnose(g_last_tls_trace), 2);
+                else if (g_last_tls_alert >= 0)
+                    vlog::fail(g_verbose, std::string("TLS handshake rejected by the SERVER with alert ") +
+                               tls_alert_name(g_last_tls_alert) + " (" + std::to_string(g_last_tls_alert) +
+                               ") - " + tls_alert_hint(g_last_tls_alert), 2);
+                else
+                    vlog::fail(g_verbose, "peer accepted TCP but TLS handshake failed; no TLS alert was received "
+                               "(connection closed/reset or non-TLS reply)", 2);
             }
         } else {
-            {   // Always run: the result changes behaviour (is_ssl), so it must not depend on --verbose
+            {  
                 int precheck_to = std::min(2, args.connect_timeout > 0 ? args.connect_timeout : 2);
                 vlog::line(g_verbose, "port " + std::to_string(args.port) + " not declared as sslports -- "
                            "running diagnostic TLS pre-check (timeout=" + std::to_string(precheck_to) +
@@ -5676,6 +5761,14 @@ int run_version_probe(AllProbes &probes, const std::string &target_ip,
         vlog::kv(g_verbose, "Queued", std::to_string(attempts.size()) + " probes for port " +
                   std::to_string(args.port));
 
+        int  consecutive_blocked = 0;
+        bool port_blocked        = false;
+        if (is_ssl && g_tls_dead_port == args.port) {
+            vlog::line(g_verbose, "TLS failed in every variant on this port: skipping " +
+                       std::to_string(attempts.size()) + " TLS probes (handshake precedes payload, "
+                       "so probe content cannot change the result)", 1);
+            attempts.clear();
+        }
         vlog::phase(g_verbose, "Probing");
 
         for (size_t attempt_idx = 0; attempt_idx < attempts.size() && !terminate_flag; ++attempt_idx) {
@@ -5713,12 +5806,6 @@ int run_version_probe(AllProbes &probes, const std::string &target_ip,
 
                 {
                     std::string s(substituted_payload.begin(), substituted_payload.end());
-                    // NOTE: previously only matched "HTTP/1.1", which silently skipped this
-                    // whole fixup for HTTP/1.0 probes -- including the stock GetRequest probe
-                    // ("GET / HTTP/1.0\r\n\r\n"), the single most common probe run against any
-                    // web port. HTTP/1.0 is legal without Host:, but plenty of real-world
-                    // virtual-hosted/CDN-fronted targets need it anyway, so treat both versions
-                    // the same way here.
                     bool is_http_req = (s.size() >= 4 &&
                         (s.rfind("GET ",  0) == 0 ||
                          s.rfind("HEAD ", 0) == 0 ||
@@ -5774,7 +5861,7 @@ int run_version_probe(AllProbes &probes, const std::string &target_ip,
             if (is_ssl) {
                 r = capture_ssl(ip, args.port, probe_first_byte_to, pl, args.verbose,
                                 &probe_cert, args.connect_timeout);
-                if (r.empty() && !terminate_flag) {
+                if (r.empty() && !terminate_flag && !last_connect_blocked()) {
                     vlog::line(args.verbose, "probe #" + std::to_string(attempt_idx) +
                                ": strict SSL returned empty; retrying with permissive SSL", 2);
                     TlsCertInfo perm_cert2;
@@ -5788,6 +5875,17 @@ int run_version_probe(AllProbes &probes, const std::string &target_ip,
                 r = capture_tcp(ip, args.port, probe_first_byte_to, pl, args.verbose,
                                 args.connect_timeout);
             }
+            if (r.empty() && last_connect_blocked()) {
+                if (++consecutive_blocked >= 2) {
+                    vlog::fail(g_verbose, "2 consecutive connect timeouts -> port filtered; aborting remaining probes", 1);
+                    port_blocked = true;
+                    add_version_note(ip, args.port, NoteKind::ISSUE,
+                                     "port stopped answering during version detection | repeated connect timeouts (scan said open)");
+                    break;
+                }
+            } else {
+                consecutive_blocked = 0;
+            }
             if (!r.empty() && pl && !terminate_flag && r.size() >= 12 &&
                 std::memcmp(r.data(), "HTTP/1.", 7) == 0 && r[9] == '5') {
                 std::string rq(pl->begin(), pl->end());
@@ -5796,7 +5894,7 @@ int run_version_probe(AllProbes &probes, const std::string &target_ip,
                 if (eol != std::string::npos && term != std::string::npos && eol >= 9 &&
                     rq.compare(eol - 9, 9, " HTTP/1.0") == 0 &&
                     (rq.rfind("GET ", 0) == 0 || rq.rfind("HEAD ", 0) == 0)) {
-                    rq[eol - 1] = '1';                       // HTTP/1.0 -> HTTP/1.1
+                    rq[eol - 1] = '1';
                     std::string lq = rq;
                     for (char &c : lq) c = (char)tolower((unsigned char)c);
                     auto add_hdr = [&](const std::string &h) {
@@ -5923,14 +6021,20 @@ int run_version_probe(AllProbes &probes, const std::string &target_ip,
                                      std::to_string(hr_code) + " (" + std::to_string(hr.size()) +
                                      " bytes) -- using this response", 2);
                             if (is_redirect(hr)) {
-                                hr = follow_redirects_tcp_fp(ip, args.port, read_to,
-                                                             args.verbose, std::move(hr),
-                                                             http_fps);
-                                method_label = "http-get-fallback-redirect/" + pa.name;
+                                hr = is_ssl
+                                    ? follow_redirects_ssl_fp(ip, args.port, read_to,
+                                                              args.verbose, std::move(hr),
+                                                              http_fps)
+                                    : follow_redirects_tcp_fp(ip, args.port, read_to,
+                                                              args.verbose, std::move(hr),
+                                                              http_fps);
+                                method_label = std::string(is_ssl ? "http-get-fallback-ssl-redirect/"
+                                                                  : "http-get-fallback-redirect/") + pa.name;
                             } else {
                                 http_fps.push_back(
                                     make_http_fingerprint(hr, "http-get-fallback", is_ssl));
-                                method_label = "http-get-fallback/" + pa.name;
+                                method_label = std::string(is_ssl ? "http-get-fallback-ssl/"
+                                                                  : "http-get-fallback/") + pa.name;
                             }
                             response = std::move(hr);
                             goto capture_done;
@@ -5940,13 +6044,6 @@ int run_version_probe(AllProbes &probes, const std::string &target_ip,
                     }
                 }
 
-                // NOTE: previously gated on `!is_ssl`, so an HTTP probe (GET/HEAD/POST)
-                // that got a 4xx over SSL/TLS -- e.g. the stock GetRequest probe hitting
-                // a virtual-hosted HTTPS target without a Host: header -- had no retry
-                // path at all and the raw 400 was accepted as final. Now both transports
-                // are handled: plaintext keeps the original SSL-twin-fingerprint check
-                // (in case the port actually needs SSL), SSL retries directly with a
-                // proper Host-bearing GET over the same TLS connection.
                 if (probe_is_http_req) {
                     int code = extract_status_code(r);
                     if (code >= 400 && code < 500) {
@@ -5984,9 +6081,6 @@ int run_version_probe(AllProbes &probes, const std::string &target_ip,
                         vlog::fail(g_verbose, "probe #" + std::to_string(attempt_idx) +
                                    ": Host-header retry also got no response; keeping original 400", 2);
                         } else {
-                            // Already on SSL -- do_400_ssl_twin_fingerprint (plaintext-to-SSL
-                            // switch) and capture_http_get (plaintext-only) don't apply here.
-                            // Retry directly over SSL with a well-formed, Host-bearing GET.
                             vlog::line(g_verbose, "probe #" + std::to_string(attempt_idx) + ": HTTP probe '" +
                                        pa.name + "' got " + std::to_string(code) + " over SSL; probe may "
                                        "have sent Host-less request -> retrying with proper Host: header GET "
@@ -6010,7 +6104,7 @@ int run_version_probe(AllProbes &probes, const std::string &target_ip,
                                          ": SSL Host-header retry got " + std::to_string(hr_code) +
                                          " (" + std::to_string(hr.size()) + " bytes) -- using this response", 2);
                                 if (is_redirect(hr)) {
-                                    hr = follow_redirects_tcp_fp(ip, args.port, read_to,
+                                    hr = follow_redirects_ssl_fp(ip, args.port, read_to,
                                                                  args.verbose, std::move(hr),
                                                                  http_fps);
                                     method_label = "http-host-retry-ssl-redirect/" + pa.name;
@@ -6057,7 +6151,7 @@ int run_version_probe(AllProbes &probes, const std::string &target_ip,
             vlog::fail(g_verbose, "probe #" + std::to_string(attempt_idx) + " '" + pa.name + "' -> no response", 1);
         }
 
-        if (response.empty() && !terminate_flag && !udp_fell_back_to_tcp) {
+        if (response.empty() && !terminate_flag && !udp_fell_back_to_tcp && !port_blocked) {
             vlog::line(g_verbose, "all probes exhausted, trying fallback chain", 1);
             response = capture_fallback(ip, args.port, args.timeout, args.verbose,
                                         method_label, http_fps);
@@ -6079,7 +6173,14 @@ int run_version_probe(AllProbes &probes, const std::string &target_ip,
                 return 0;
             }
         }
-        fprintf(stdout, "%-7d: No response\n", args.port);
+        {
+            std::lock_guard<std::mutex> lk(g_stdout_mu);
+            fprintf(stdout, "%-7d: No response\n", args.port);
+        }
+        if (g_tls_dead_port == args.port)
+                record_tls_fault(ip, args.port);
+            else if (!has_version_issue(ip, args.port))
+                add_version_note(ip, args.port, NoteKind::ISSUE, "no response to any version probe");
         return 1;
     }
 
@@ -6089,14 +6190,20 @@ int run_version_probe(AllProbes &probes, const std::string &target_ip,
                       method_label == "Default TLS"                ||
                       method_label == "ssl-after-4xx"              ||
                       method_label.rfind("ssl-after-4xx/", 0) == 0 ||
-                      method_label.rfind("ssl-redirect/", 0)  == 0);
+                      method_label.rfind("ssl-redirect/", 0)  == 0 ||
+                      method_label.rfind("http-host-retry-ssl/", 0)          == 0 ||
+                      method_label.rfind("http-host-retry-ssl-redirect/", 0) == 0 ||
+                      method_label.rfind("http-get-fallback-ssl/", 0)          == 0 ||
+                      method_label.rfind("http-get-fallback-ssl-redirect/", 0) == 0);
 
     if (g_verbose) {
         vlog::section(g_verbose, "Capture summary");
         vlog::kv(g_verbose, "Bytes",     std::to_string(response.size()));
         vlog::kv(g_verbose, "Port",      std::to_string(args.port));
         vlog::kv(g_verbose, "Probe",     method_label);
-        vlog::kv(g_verbose, "Transport", final_ssl ? "TLS/SSL" : "plain TCP");
+        vlog::kv(g_verbose, "Transport",
+                 (proto_int == IPPROTO_UDP) ? (final_ssl ? "DTLS" : "plain UDP")
+                                            : (final_ssl ? "TLS/SSL" : "plain TCP"));
         vlog::kv(g_verbose, "HTTP FPs",  std::to_string(http_fps.size()));
 
         fprintf(stderr, "\n%s%sResponse hex (%zu bytes)%s\n", vlog::GRAY(), vlog::BOLD(),
@@ -6196,6 +6303,9 @@ int run_version_probe(AllProbes &probes, const std::string &target_ip,
         std::lock_guard<std::mutex> lk(g_stdout_mu);
         std::cout << std::left << std::setw(7) << target_port << ": ";
         print_result(result, method_label, http_fps, confirmed_websocket);
+        record_tls_fault(ip, args.port);
+        record_http_issue(ip, args.port, extract_status_code(response));
+        record_tls_info(ip, args.port, http_fps);
     }
     return 0;
 }

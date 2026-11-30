@@ -33,10 +33,6 @@
 
 using json = nlohmann::json;
 
-// ---------------------------------------------------------------------
-// Console palette -- same codes as dns_enum.cpp / main.cpp so report
-// output looks consistent across enumeration modules.
-// ---------------------------------------------------------------------
 namespace color {
     const std::string reset   = "\033[0m";
     const std::string bold    = "\033[1m";
@@ -51,14 +47,6 @@ namespace color {
 
 namespace {
 
-// -----------------------------------------------------------------
-// RAII wrappers around OpenSSL's ref-counted C objects. Every X509*,
-// SSL*, SSL_CTX* handed back by a "get" function is owned by us and
-// must be freed exactly once on every exit path, including timeouts
-// and error branches -- wrapping in unique_ptr makes that a
-// compile-time property instead of something to re-audit by hand
-// every time this file is touched.
-// -----------------------------------------------------------------
 struct X509Deleter     { void operator()(X509* p)      const { X509_free(p); } };
 struct SSLCtxDeleter   { void operator()(SSL_CTX* p)    const { SSL_CTX_free(p); } };
 struct SSLDeleter      { void operator()(SSL* p)        const { SSL_free(p); } };
@@ -71,10 +59,6 @@ using SSLPtr     = std::unique_ptr<SSL, SSLDeleter>;
 using BIOPtr     = std::unique_ptr<BIO, BIODeleter>;
 using GenNamesPtr= std::unique_ptr<GENERAL_NAMES, GenNamesDeleter>;
 
-// Safety caps on server-controlled string/list fields. A malicious or
-// misbehaving server can put almost anything in a certificate; these
-// bounds keep a single hostile handshake from blowing up memory/log
-// output rather than trusting X.509 field sizes to be well-behaved.
 constexpr size_t kMaxFieldLen   = 1024;
 constexpr size_t kMaxSanEntries = 200;
 
@@ -83,13 +67,10 @@ std::string clamp_len(std::string s) {
     return s;
 }
 
-// Strips control characters before anything server-supplied hits the
-// terminal or a JSON string -- same policy main.cpp/dns_enum.cpp apply
-// to untrusted text.
 std::string sanitize_echo(const std::string& s) {
     std::string out;
     out.reserve(s.size());
-    for (unsigned char c : s) out.push_back((c < 0x20 || c == 0x7F) ? '?' : static_cast<char>(c));
+    for (unsigned char c : s) out.push_back((c < 0x20 || c >= 0x7F) ? '?' : static_cast<char>(c));
     return out;
 }
 
@@ -100,11 +81,6 @@ bool icontains(const std::string& hay, const char* needle) {
                                    std::tolower(static_cast<unsigned char>(b));
                         }) != hay.end();
 }
-
-// ---------------------------------------------------------------------
-// Small ASN.1 -> std::string helpers (structured accessors, not text
-// scraping of `openssl x509` output).
-// ---------------------------------------------------------------------
 
 std::string bio_to_string(BIO* bio) {
     char* data = nullptr;
@@ -151,10 +127,6 @@ std::string hex_digest(const unsigned char* data, unsigned len) {
     return out;
 }
 
-// ---------------------------------------------------------------------
-// Certificate field extraction.
-// ---------------------------------------------------------------------
-
 CertIdentity extract_identity(X509* cert) {
     CertIdentity id;
     id.subject    = name_to_string(X509_get_subject_name(cert));
@@ -175,7 +147,7 @@ CertIdentity extract_identity(X509* cert) {
 
 PubKeyInfo extract_pubkey_info(X509* cert) {
     PubKeyInfo out;
-    EVP_PKEY* pkey_raw = X509_get_pubkey(cert); // up-refs; we own this copy
+    EVP_PKEY* pkey_raw = X509_get_pubkey(cert);
     if (!pkey_raw) return out;
     std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)> pkey(pkey_raw, EVP_PKEY_free);
 
@@ -185,7 +157,7 @@ PubKeyInfo extract_pubkey_info(X509* cert) {
     out.bits = EVP_PKEY_bits(pkey.get());
 
     unsigned char* der = nullptr;
-    int der_len = i2d_PUBKEY(pkey.get(), &der); // SubjectPublicKeyInfo DER
+    int der_len = i2d_PUBKEY(pkey.get(), &der);
     if (der_len > 0 && der) {
         unsigned char digest[EVP_MAX_MD_SIZE];
         unsigned int digest_len = 0;
@@ -220,16 +192,16 @@ std::vector<std::string> extract_dns_sans(X509* cert) {
         const GENERAL_NAME* gen = sk_GENERAL_NAME_value(gens.get(), i);
         if (gen->type != GEN_DNS) continue;
         ASN1_IA5STRING* dns = gen->d.dNSName;
-        names.push_back(clamp_len(std::string(
+        names.push_back(clamp_len(sanitize_echo(std::string(
             reinterpret_cast<const char*>(ASN1_STRING_get0_data(dns)),
-            static_cast<size_t>(ASN1_STRING_length(dns)))));
+            static_cast<size_t>(ASN1_STRING_length(dns))))));
     }
     return names;
 }
 
 KeyUsageInfo extract_key_usage(X509* cert) {
     KeyUsageInfo k;
-    uint32_t ku = X509_get_key_usage(cert); // UINT32_MAX if the extension is absent
+    uint32_t ku = X509_get_key_usage(cert);
     if (ku != static_cast<uint32_t>(-1)) {
         k.present             = true;
         k.digital_signature   = (ku & KU_DIGITAL_SIGNATURE) != 0;
@@ -299,9 +271,9 @@ AiaCrlInfo extract_aia_crl(X509* cert) {
             ACCESS_DESCRIPTION* ad = sk_ACCESS_DESCRIPTION_value(aia, i);
             if (!ad || !ad->location || ad->location->type != GEN_URI) continue;
             ASN1_IA5STRING* uri = ad->location->d.uniformResourceIdentifier;
-            std::string url = clamp_len(std::string(
+            std::string url = clamp_len(sanitize_echo(std::string(
                 reinterpret_cast<const char*>(ASN1_STRING_get0_data(uri)),
-                static_cast<size_t>(ASN1_STRING_length(uri))));
+                static_cast<size_t>(ASN1_STRING_length(uri)))));
             int nid = OBJ_obj2nid(ad->method);
             if (nid == NID_ad_OCSP) out.ocsp_urls.push_back(std::move(url));
             else if (nid == NID_ad_ca_issuers) out.ca_issuer_urls.push_back(std::move(url));
@@ -314,15 +286,15 @@ AiaCrlInfo extract_aia_crl(X509* cert) {
     if (crldp) {
         for (int i = 0; i < sk_DIST_POINT_num(crldp); ++i) {
             DIST_POINT* dp = sk_DIST_POINT_value(crldp, i);
-            if (!dp || !dp->distpoint || dp->distpoint->type != 0) continue; // 0 = fullname
+            if (!dp || !dp->distpoint || dp->distpoint->type != 0) continue;
             GENERAL_NAMES* gens = dp->distpoint->name.fullname;
             for (int j = 0; j < sk_GENERAL_NAME_num(gens); ++j) {
                 GENERAL_NAME* gen = sk_GENERAL_NAME_value(gens, j);
                 if (gen->type != GEN_URI) continue;
                 ASN1_IA5STRING* uri = gen->d.uniformResourceIdentifier;
-                out.crl_urls.push_back(clamp_len(std::string(
+                out.crl_urls.push_back(clamp_len(sanitize_echo(std::string(
                     reinterpret_cast<const char*>(ASN1_STRING_get0_data(uri)),
-                    static_cast<size_t>(ASN1_STRING_length(uri)))));
+                    static_cast<size_t>(ASN1_STRING_length(uri))))));
             }
         }
         sk_DIST_POINT_pop_free(crldp, DIST_POINT_free);
@@ -330,9 +302,6 @@ AiaCrlInfo extract_aia_crl(X509* cert) {
     return out;
 }
 
-// Heuristic weakness flags -- genuinely new value over info3.cpp, since
-// a pentest report cares less about "here is the cert" and more about
-// "here is what's wrong with it".
 void assess_weaknesses(SslHandshakeResult& out) {
     if (icontains(out.pubkey.algorithm, "rsa") && out.pubkey.bits > 0 && out.pubkey.bits < 2048) {
         out.weak_key = true;
@@ -352,8 +321,6 @@ void assess_weaknesses(SslHandshakeResult& out) {
 void assess_validity_window(X509* cert, SslHandshakeResult& out) {
     const ASN1_TIME* nb = X509_get0_notBefore(cert);
     const ASN1_TIME* na = X509_get0_notAfter(cert);
-    // X509_cmp_time(t, NULL) compares against "now": <0 means t is in the
-    // past, >0 means t is in the future, 0 is an error/unparseable time.
     if (na && X509_cmp_time(na, nullptr) < 0) out.expired = true;
     if (nb && X509_cmp_time(nb, nullptr) > 0) out.not_yet_valid = true;
 }
@@ -369,10 +336,6 @@ std::string drain_openssl_errors() {
     }
     return msg.empty() ? "TLS handshake failed" : msg;
 }
-
-// ---------------------------------------------------------------------
-// Non-blocking socket helpers.
-// ---------------------------------------------------------------------
 
 int family_of(const std::string& ip) {
     struct in_addr a4; struct in6_addr a6;
@@ -407,36 +370,15 @@ bool start_connect(int fd, int family, const std::string& ip, int port) {
         slen = sizeof(*a);
     }
     int rc = connect(fd, reinterpret_cast<sockaddr*>(&ss), slen);
-    if (rc == 0) return true;              // connected synchronously (e.g. loopback)
-    return errno == EINPROGRESS;           // normal case for a non-blocking connect
+    if (rc == 0) return true;
+    return errno == EINPROGRESS;
 }
 
-// ---------------------------------------------------------------------
-// OpenSSL callbacks. Both are dual-purpose (server+client) in libssl,
-// documented per-role here since misreading the return-value contract
-// is a classic source of subtle handshake bugs.
-// ---------------------------------------------------------------------
-
-// We deliberately accept every certificate at the verify-callback layer
-// so the handshake always completes -- including against self-signed,
-// expired, or hostname-mismatched certs -- because an enumeration tool
-// needs to *see* those certs to report on them, not bail out before it
-// can. Nothing about the real verdict is lost: SSL_get_verify_result()
-// on the completed connection still returns OpenSSL's actual validation
-// result, which is what we record and report. This connection is only
-// ever used to read the handshake/cert; no application data is sent.
-int always_accept_verify_cb(int /*preverify_ok*/, X509_STORE_CTX* /*store_ctx*/) {
+int always_accept_verify_cb(int, X509_STORE_CTX*) {
     return 1;
 }
 
-// Client-role stapled-OCSP callback: return a POSITIVE value to accept
-// (whether or not a response was actually stapled -- OCSP stapling is
-// opportunistic, so "none sent" is not an error), 0 to reject, negative
-// only for a genuine internal error. (The opposite convention is used
-// server-side; SSL_CTX_set_tlsext_status_cb's return-value meaning flips
-// with the role, which is worth spelling out since it's easy to get
-// backwards.)
-int ocsp_status_cb(SSL* ssl, void* /*arg*/) {
+int ocsp_status_cb(SSL* ssl, void*) {
     auto* out = static_cast<SslHandshakeResult*>(SSL_get_app_data(ssl));
     const unsigned char* resp = nullptr;
     long resp_len = SSL_get_tlsext_status_ocsp_resp(ssl, &resp);
@@ -447,31 +389,14 @@ int ocsp_status_cb(SSL* ssl, void* /*arg*/) {
     return 1;
 }
 
-// ---------------------------------------------------------------------
-// Job model + async engine.
-//
-// One "job" is a single (ip, port, SNI-mode) probe. The engine below
-// multiplexes every in-flight connect()/TLS-handshake through a single
-// poll() loop -- no thread-per-connection, no blocking sockets -- with
-// the number of simultaneously-open sockets bounded by
-// opts.concurrency, refilling the pool from the job queue as each
-// connection finishes (success, failure, or timeout). This mirrors the
-// state-machine shape dns_enum.cpp's dns_query_batch() uses for UDP.
-// ---------------------------------------------------------------------
-
 struct SslJobSpec {
     std::string ip;
     int port = 0;
-    std::string hostname;   // only meaningful when send_sni is true
+    std::string hostname;
     bool send_sni = false;
     int family = AF_INET;
-    size_t out_idx = 0;     // index into the flat results vector
+    size_t out_idx = 0;
 
-    // When non-zero, pins this single connection's negotiable range via
-    // SSL_set_min/max_proto_version (which overrides the SSL_CTX-level
-    // range independently, so this works even though the shared ctx sets
-    // its own floor). Used for the four version-support probe jobs; left
-    // at 0 for a normal, unrestricted handshake.
     int forced_min_version = 0;
     int forced_max_version = 0;
 };
@@ -486,7 +411,7 @@ void finalize_handshake(SSL* ssl, const SslJobSpec& job, SslHandshakeResult& out
     out.verify_result_code = SSL_get_verify_result(ssl);
     out.verify_result_string = X509_verify_cert_error_string(out.verify_result_code);
 
-    X509* leaf_raw = SSL_get1_peer_certificate(ssl); // +1 ref, we own it
+    X509* leaf_raw = SSL_get1_peer_certificate(ssl);
     if (!leaf_raw) {
         out.success = false;
         out.error = "server presented no certificate";
@@ -517,16 +442,13 @@ void finalize_handshake(SSL* ssl, const SslJobSpec& job, SslHandshakeResult& out
 
     out.chain.push_back(out.leaf);
     if (opts.fetch_chain) {
-        STACK_OF(X509)* chain = SSL_get_peer_cert_chain(ssl); // NOT owned by us
+        STACK_OF(X509)* chain = SSL_get_peer_cert_chain(ssl);
         if (chain) {
             int n = sk_X509_num(chain);
             for (int i = 0; i < n && out.chain.size() < opts.max_chain_certs; ++i) {
                 X509* c = sk_X509_value(chain, i);
                 if (!c) continue;
                 CertIdentity cid = extract_identity(c);
-                // In the client role SSL_get_peer_cert_chain() commonly
-                // includes the leaf again as element 0 -- skip an exact
-                // duplicate so the report doesn't show it twice.
                 if (i == 0 && cid.serial_hex == out.leaf.serial_hex && cid.subject == out.leaf.subject)
                     continue;
                 out.chain.push_back(std::move(cid));
@@ -554,8 +476,10 @@ std::vector<SslHandshakeResult> run_ssl_jobs(const std::vector<SslJobSpec>& jobs
         for (auto& r : results) r.error = "failed to create SSL_CTX";
         return results;
     }
-    SSL_CTX_set_min_proto_version(ctx.get(), TLS1_2_VERSION);
-    SSL_CTX_set_default_verify_paths(ctx.get()); // load system trust store
+    SSL_CTX_set_security_level(ctx.get(), 0);
+    SSL_CTX_set_cipher_list(ctx.get(), "ALL:@SECLEVEL=0");
+    SSL_CTX_set_min_proto_version(ctx.get(), TLS1_VERSION);
+    SSL_CTX_set_default_verify_paths(ctx.get());
     SSL_CTX_set_verify(ctx.get(), SSL_VERIFY_PEER, always_accept_verify_cb);
     SSL_CTX_set_tlsext_status_type(ctx.get(), TLSEXT_STATUSTYPE_ocsp);
     SSL_CTX_set_tlsext_status_cb(ctx.get(), ocsp_status_cb);
@@ -584,7 +508,10 @@ std::vector<SslHandshakeResult> run_ssl_jobs(const std::vector<SslJobSpec>& jobs
             const auto& j = jobs[next_job];
             int fd = make_nonblocking_socket(j.family);
             if (fd < 0) {
-                results[j.out_idx].error = std::string("socket(): ") + std::strerror(errno);
+                const int serr = errno;
+                if ((serr == EMFILE || serr == ENFILE || serr == ENOBUFS || serr == ENOMEM) && !inflight.empty())
+                    return false;
+                results[j.out_idx].error = std::string("socket(): ") + std::strerror(serr);
                 ++next_job;
                 continue;
             }
@@ -624,7 +551,7 @@ std::vector<SslHandshakeResult> run_ssl_jobs(const std::vector<SslJobSpec>& jobs
         int wait_ms = static_cast<int>(
             std::chrono::duration_cast<std::chrono::milliseconds>(soonest - now).count());
         if (wait_ms < 0) wait_ms = 0;
-        wait_ms = std::min(wait_ms, 200); // wake periodically to reap timeouts / launch queued jobs
+        wait_ms = std::min(wait_ms, 200);
 
         poll(pfds.data(), pfds.size(), wait_ms);
         now = std::chrono::steady_clock::now();
@@ -665,14 +592,10 @@ std::vector<SslHandshakeResult> run_ssl_jobs(const std::vector<SslJobSpec>& jobs
                 if (j.forced_max_version != 0) SSL_set_max_proto_version(f.ssl.get(), j.forced_max_version);
                 if (j.send_sni && !j.hostname.empty()) {
                     SSL_set_tlsext_host_name(f.ssl.get(), j.hostname.c_str());
-                    // Also drives X509_V_ERR_HOSTNAME_MISMATCH detection as
-                    // part of the standard verify-chain walk.
                     SSL_set1_host(f.ssl.get(), j.hostname.c_str());
                 }
                 f.st = InFlight::St::Handshaking;
                 f.want_write = true;
-                // fall through: attempt the handshake immediately instead
-                // of waiting for another poll() tick.
             }
 
             if (f.st == InFlight::St::Handshaking) {
@@ -704,11 +627,7 @@ std::vector<SslHandshakeResult> run_ssl_jobs(const std::vector<SslJobSpec>& jobs
     return results;
 }
 
-} // namespace
-
-// ---------------------------------------------------------------------
-// Public API
-// ---------------------------------------------------------------------
+}
 
 std::vector<SslEnumResult> run_ssl_enum_batch(const std::vector<SslTarget>& targets,
                                                const SslEnumOptions& opts) {
@@ -721,8 +640,6 @@ std::vector<SslEnumResult> run_ssl_enum_batch(const std::vector<SslTarget>& targ
 
     std::vector<int> ports = opts.ports.empty() ? std::vector<int>{443} : opts.ports;
 
-    // Fixed order used everywhere version-support is indexed/printed:
-    // TLS 1.0, 1.1, 1.2, 1.3.
     static const std::array<std::pair<int, int>, 4> kVersionProbes = {{
         {TLS1_VERSION,   TLS1_VERSION},
         {TLS1_1_VERSION, TLS1_1_VERSION},
@@ -734,8 +651,8 @@ std::vector<SslEnumResult> run_ssl_enum_batch(const std::vector<SslTarget>& targ
     struct JobMeta {
         size_t target_idx;
         JobKind kind;
-        size_t version_idx      = 0; // index into kVersionProbes, when kind == VersionProbe
-        size_t primary_flat_idx = 0; // which Primary job this belongs to, when kind == VersionProbe
+        size_t version_idx      = 0;
+        size_t primary_flat_idx = 0;
     };
     std::vector<SslJobSpec> jobs;
     std::vector<JobMeta> meta;
@@ -765,7 +682,7 @@ std::vector<SslEnumResult> run_ssl_enum_batch(const std::vector<SslTarget>& targ
 
             if (opts.detect_protocol_support) {
                 for (size_t vi = 0; vi < kVersionProbes.size(); ++vi) {
-                    SslJobSpec vj = j; // same ip/port/hostname/SNI-mode/family
+                    SslJobSpec vj = j;
                     vj.forced_min_version = kVersionProbes[vi].first;
                     vj.forced_max_version = kVersionProbes[vi].second;
                     vj.out_idx = jobs.size();
@@ -789,11 +706,8 @@ std::vector<SslEnumResult> run_ssl_enum_batch(const std::vector<SslTarget>& targ
 
     std::vector<SslHandshakeResult> flat = run_ssl_jobs(jobs, opts);
 
-    // Pass 1: file away Primary and Variance results. VersionProbe results
-    // are read (not moved) in pass 2 below, once every Primary's landing
-    // spot in results[ti].handshakes is known.
     std::vector<std::optional<SslHandshakeResult>> variance_probe(targets.size());
-    std::unordered_map<size_t, std::pair<size_t, size_t>> primary_location; // flat_idx -> (target_idx, handshake_idx)
+    std::unordered_map<size_t, std::pair<size_t, size_t>> primary_location;
     for (size_t i = 0; i < flat.size(); ++i) {
         size_t ti = meta[i].target_idx;
         switch (meta[i].kind) {
@@ -805,12 +719,10 @@ std::vector<SslEnumResult> run_ssl_enum_batch(const std::vector<SslTarget>& targ
                 primary_location[i] = {ti, results[ti].handshakes.size() - 1};
                 break;
             case JobKind::VersionProbe:
-                break; // handled in pass 2
+                break;
         }
     }
 
-    // Pass 2: fold each VersionProbe's pass/fail into its Primary's
-    // version_support matrix.
     for (size_t i = 0; i < flat.size(); ++i) {
         if (meta[i].kind != JobKind::VersionProbe) continue;
         auto it = primary_location.find(meta[i].primary_flat_idx);
@@ -829,10 +741,10 @@ std::vector<SslEnumResult> run_ssl_enum_batch(const std::vector<SslTarget>& targ
 
     for (size_t ti = 0; ti < targets.size(); ++ti) {
         if (!variance_probe[ti].has_value()) continue;
-        results[ti].checked_sni_variance = true;
         for (auto& h : results[ti].handshakes) {
             if (h.port == ports.front() && h.sni_sent) {
                 if (h.success && variance_probe[ti]->success) {
+                    results[ti].checked_sni_variance = true;
                     results[ti].sni_vs_no_sni_same_cert =
                         (h.sha256_fingerprint == variance_probe[ti]->sha256_fingerprint);
                 }
@@ -841,9 +753,6 @@ std::vector<SslEnumResult> run_ssl_enum_batch(const std::vector<SslTarget>& targ
         }
     }
 
-    // Dual-stack comparison: only meaningful when the caller has passed
-    // two targets that share a hostname but differ in address family
-    // (e.g. the A and AAAA records for the same domain).
     std::unordered_map<std::string, std::vector<size_t>> by_hostname;
     for (size_t ti = 0; ti < targets.size(); ++ti) {
         if (!targets[ti].hostname.empty()) by_hostname[targets[ti].hostname].push_back(ti);
@@ -881,12 +790,6 @@ SslEnumResult run_ssl_enum(const std::string& target_ip, const std::string& host
 
 namespace {
 
-// -----------------------------------------------------------------
-// Small report-layout helpers. Everything renders through a fixed
-// label column so fields line up regardless of value length, plus a
-// couple of box-drawing rules to visually separate targets/handshakes
-// from each other -- replaces the old flat "Label : value" dump.
-// -----------------------------------------------------------------
 constexpr int kLabelWidth = 11;
 
 std::string label(const std::string& text) {
@@ -906,11 +809,6 @@ std::string ok_badge(bool good, const std::string& good_text, const std::string&
                 : (color::red   + bad_text  + color::reset);
 }
 
-// Colors the CN=, O=, and C= components of an RFC2253 DN string (as
-// produced by X509_NAME_print_ex(..., XN_FLAG_RFC2253)) green, so the
-// fields a reader scans for first stand out from the rest of a long
-// subject/issuer line. Splits on unescaped commas only, since RFC2253
-// escapes a literal comma with a backslash rather than quoting it.
 std::string colorize_dn(const std::string& dn) {
     std::vector<std::string> parts;
     std::string cur;
@@ -931,20 +829,17 @@ std::string colorize_dn(const std::string& dn) {
     return out;
 }
 
-// One "TLSv1.2 ✓" / "TLSv1.0 ✗" chip, colored green/red, with the
-// currently-negotiated version additionally bolded so it stands out
-// from the rest of the support matrix.
 std::string version_chip(const std::string& name, bool supported, bool is_negotiated) {
     std::string chip = (supported ? color::green : color::red)
                       + name + (supported ? " \u2713" : " \u2717") + color::reset;
-    if (is_negotiated) chip = color::bold + chip + color::bold; // re-bold after the reset above
+    if (is_negotiated) chip = color::bold + chip + color::bold;
     return chip;
 }
 
-} // namespace
+}
 
 void print_ssl_enum_result(const SslEnumResult& r, const SslEnumOptions& opts) {
-    const std::string header = r.target_ip + (r.hostname.empty() ? "" : "  (" + r.hostname + ")");
+    const std::string header = r.target_ip + (r.hostname.empty() ? "" : "  (" + sanitize_echo(r.hostname) + ")");
     std::cout << "\n" << rule('=', static_cast<int>(header.size()) + 4, color::cyan) << "\n"
                << color::bold << color::cyan << "  " << header << color::reset << "\n"
                << rule('=', static_cast<int>(header.size()) + 4, color::cyan) << "\n";
@@ -961,7 +856,6 @@ void print_ssl_enum_result(const SslEnumResult& r, const SslEnumOptions& opts) {
             continue;
         }
 
-        // --- Protocol / cipher, plus the full version-support matrix ---
         std::cout << label("Negotiated") << color::bold << h.tls_version << color::reset
                    << color::dim << "  cipher " << color::reset << h.cipher_name << "\n";
 
@@ -977,7 +871,6 @@ void print_ssl_enum_result(const SslEnumResult& r, const SslEnumOptions& opts) {
                            << "server still accepts a deprecated TLS version" << color::reset << "\n";
         }
 
-        // --- Certificate identity ---
         std::cout << label("Subject") << colorize_dn(h.leaf.subject) << "\n";
         std::cout << label("Issuer") << colorize_dn(h.leaf.issuer) << "\n";
         std::cout << label("Validity") << h.leaf.not_before << color::dim << "  ->  " << color::reset
@@ -1003,7 +896,6 @@ void print_ssl_enum_result(const SslEnumResult& r, const SslEnumOptions& opts) {
         for (auto& w : h.signature_algorithm_warnings)
             std::cout << label("") << color::yellow << "weak signature algorithm: " << w << color::reset << "\n";
 
-        // --- Revocation / transparency ---
         std::cout << label("OCSP") << (h.ocsp_stapled
                        ? (color::green + std::string("stapled") + color::reset + color::dim + ", " +
                           std::to_string(h.ocsp_response_size) + " bytes" + color::reset)
@@ -1133,8 +1025,14 @@ bool save_ssl_enum_result(const std::vector<SslEnumResult>& results, const std::
         j.push_back(std::move(tj));
     }
 
+    std::string text;
+    try {
+        text = j.dump(2, ' ', false, json::error_handler_t::replace);
+    } catch (const std::exception&) {
+        return false;
+    }
     std::ofstream out(path);
     if (!out) return false;
-    out << j.dump(2);
+    out << text;
     return static_cast<bool>(out);
 }

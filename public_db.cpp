@@ -20,7 +20,6 @@
 #include "utils.hpp"
 using json = nlohmann::json;
 
-
 bool resolve_domain_to_ip(const std::string& domain, std::string& out_ip);
 
 namespace color {
@@ -121,7 +120,6 @@ void display_shodan_info(const std::string& json_data, const std::string& ip_add
                    << (value_color.empty() ? "" : color::reset) << "\n";
     };
 
-    // Prints a list of items in clean, aligned columns (no tree glyphs)
     auto print_list = [&](const std::vector<std::string>& items, const std::string& item_color = "") {
         if (items.empty()) return;
 
@@ -159,7 +157,6 @@ void display_shodan_info(const std::string& json_data, const std::string& ip_add
 
         print_heading("SHODAN INTELLIGENCE REPORT : " + ip_address);
 
-        // Network Information
         print_subheading("Network Information");
         print_kv("IP Address", ip_address, color::cyan);
 
@@ -191,7 +188,6 @@ void display_shodan_info(const std::string& json_data, const std::string& ip_add
             print_kv("Info", "No additional network info", color::dim);
         }
 
-        // CPEs Section
         if (data.find("cpes") != data.end() && data["cpes"].size() > 0) {
             std::vector<std::string> cpes;
             for (const auto& cpe : data["cpes"]) {
@@ -203,7 +199,6 @@ void display_shodan_info(const std::string& json_data, const std::string& ip_add
             print_list(cpes);
         }
 
-        // Hostnames Section
         if (data.find("hostnames") != data.end() && data["hostnames"].size() > 0) {
             std::vector<std::string> hostnames;
             for (const auto& hostname : data["hostnames"]) {
@@ -215,7 +210,6 @@ void display_shodan_info(const std::string& json_data, const std::string& ip_add
             print_list(hostnames);
         }
 
-        // Ports Section
         if (data.find("ports") != data.end() && data["ports"].size() > 0) {
             std::vector<std::string> ports;
             for (const auto& port : data["ports"]) {
@@ -225,7 +219,6 @@ void display_shodan_info(const std::string& json_data, const std::string& ip_add
             print_list(ports);
         }
 
-        // Tags Section
         if (data.find("tags") != data.end() && data["tags"].size() > 0) {
             std::vector<std::string> tags;
             for (const auto& tag : data["tags"]) {
@@ -235,7 +228,6 @@ void display_shodan_info(const std::string& json_data, const std::string& ip_add
             print_list(tags);
         }
 
-        // Vulnerabilities Section
         if (data.find("vulns") != data.end() && data["vulns"].size() > 0) {
             std::vector<std::string> vulns;
             for (const auto& vuln : data["vulns"]) {
@@ -427,5 +419,3 @@ std::vector<std::string> fetch_subdomains_from_api_no_jq(const std::string& doma
     std::cout << "Found " << subdomains.size() << " subdomains" << std::endl;
     return subdomains;
 }
-
-

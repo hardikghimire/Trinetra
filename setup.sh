@@ -207,8 +207,10 @@ setup_data_files() {
     local root_files=(
         mac-vendors.txt
         ports.txt
+        udp_1001_ports.txt
         signatures.conf
         shiv_split.conf
+        iana_services.txt
     )
     local range_files=(
         akamai.txt

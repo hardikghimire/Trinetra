@@ -81,7 +81,7 @@ std::vector<uint8_t> build_query(uint16_t txn_id, const std::string& host, DnsRR
     pkt.reserve(host.size() + 43);
     DnsHdr hdr{};
     hdr.id = htons(txn_id);
-    hdr.flags = htons(0x0100); // recursion desired; AXFR caller clears this
+    hdr.flags = htons(0x0100);
     hdr.qdcount = htons(1);
     hdr.arcount = htons(edns0 ? 1 : 0);
     const auto* hp = reinterpret_cast<const uint8_t*>(&hdr);
@@ -166,7 +166,7 @@ std::string sha256_hex28(const std::string& input) {
     EVP_DigestUpdate(ctx, input.data(), input.size());
     EVP_DigestFinal_ex(ctx, digest, &digest_len);
     EVP_MD_CTX_free(ctx);
-    return to_hex(digest, 28); // leftmost 28 octets per RFC 7929 / RFC 8162
+    return to_hex(digest, 28);
 }
 
 const std::vector<std::string>& builtin_email_locals() {
@@ -179,31 +179,31 @@ const std::vector<std::string>& builtin_email_locals() {
 
 std::string render_rdata(const uint8_t* buf, size_t len, size_t rpos, uint16_t rtype, uint16_t rdlen) {
     switch (rtype) {
-        case 1: { // A
+        case 1: {
             if (rdlen != 4) return "";
             char out[INET_ADDRSTRLEN];
             inet_ntop(AF_INET, buf + rpos, out, sizeof(out));
             return out;
         }
-        case 28: { // AAAA
+        case 28: {
             if (rdlen != 16) return "";
             char out[INET6_ADDRSTRLEN];
             inet_ntop(AF_INET6, buf + rpos, out, sizeof(out));
             return out;
         }
-        case 2: case 5: case 12: { // NS, CNAME, PTR
+        case 2: case 5: case 12: {
             std::string name;
             decode_name(buf, len, rpos, name);
             return name;
         }
-        case 15: { // MX: preference(2) + exchange name
+        case 15: {
             if (rdlen < 3) return "";
             uint16_t pref; memcpy(&pref, buf + rpos, 2); pref = ntohs(pref);
             std::string name;
             decode_name(buf, len, rpos + 2, name);
             return std::to_string(pref) + " " + name;
         }
-        case 16: { // TXT: one or more length-prefixed strings, concatenated
+        case 16: {
             std::string out;
             size_t p = rpos, end = rpos + rdlen;
             while (p < end && p < len) {
@@ -214,7 +214,7 @@ std::string render_rdata(const uint8_t* buf, size_t len, size_t rpos, uint16_t r
             }
             return out;
         }
-        case 6: { // SOA: mname, rname, serial, refresh, retry, expire, minimum
+        case 6: {
             std::string mname, rname;
             size_t p = decode_name(buf, len, rpos, mname);
             p = decode_name(buf, len, p, rname);
@@ -230,7 +230,7 @@ std::string render_rdata(const uint8_t* buf, size_t len, size_t rpos, uint16_t r
                << " " << retry << " " << expire << " " << minimum;
             return ss.str();
         }
-        case 33: { // SRV: priority(2) weight(2) port(2) target
+        case 33: {
             if (rdlen < 7) return "";
             uint16_t prio, weight, port;
             memcpy(&prio, buf + rpos, 2);   prio = ntohs(prio);
@@ -242,7 +242,7 @@ std::string render_rdata(const uint8_t* buf, size_t len, size_t rpos, uint16_t r
             ss << prio << " " << weight << " " << port << " " << target;
             return ss.str();
         }
-        case 257: { // CAA: flags(1) tag_len(1) tag value
+        case 257: {
             if (rdlen < 2) return "";
             uint8_t flags = buf[rpos];
             uint8_t tag_len = buf[rpos + 1];
@@ -255,7 +255,7 @@ std::string render_rdata(const uint8_t* buf, size_t len, size_t rpos, uint16_t r
             ss << (int)flags << " " << tag << " \"" << value << "\"";
             return ss.str();
         }
-        case 52: { // TLSA: cert_usage(1) selector(1) matching_type(1) data
+        case 52: {
             if (rdlen < 3) return "";
             uint8_t usage = buf[rpos], sel = buf[rpos + 1], mtype = buf[rpos + 2];
             std::string data_hex = to_hex(buf + rpos + 3, rdlen - 3);
@@ -263,32 +263,32 @@ std::string render_rdata(const uint8_t* buf, size_t len, size_t rpos, uint16_t r
             ss << (int)usage << " " << (int)sel << " " << (int)mtype << " " << data_hex;
             return ss.str();
         }
-        case 47: { // NSEC: next-domain-name + type bitmap (bitmap shown as raw size only)
+        case 47: {
             std::string next;
             size_t p = decode_name(buf, len, rpos, next);
             size_t bitmap_len = (p < rpos + rdlen) ? (rpos + rdlen - p) : 0;
             return next + "  <bitmap " + std::to_string(bitmap_len) + "B>";
         }
-        case 48: // DNSKEY
+        case 48:
             return "<dnskey present, " + std::to_string(rdlen) + "B>";
-        case 43: // DS
+        case 43:
             return "<ds present, " + std::to_string(rdlen) + "B>";
-        case 46: // RRSIG
+        case 46:
             return "<rrsig present>";
             
-        case 13: { // HINFO: cpu, os (both length-prefixed strings)
+        case 13: {
             size_t p = rpos, end = rpos + rdlen;
             std::string cpu, os;
             if (p < end) { uint8_t l = buf[p++]; if (p + l <= len) { cpu.assign((const char*)buf + p, l); p += l; } }
             if (p < end) { uint8_t l = buf[p++]; if (p + l <= len) { os.assign((const char*)buf + p, l); p += l; } }
             return "\"" + cpu + "\" \"" + os + "\"";
         }
-        case 39: { // DNAME: single compressed name
+        case 39: {
             std::string name;
             decode_name(buf, len, rpos, name);
             return name;
         }
-        case 44: { // SSHFP: algorithm(1) fptype(1) fingerprint
+        case 44: {
             if (rdlen < 2) return "";
             uint8_t algo = buf[rpos], fptype = buf[rpos + 1];
             std::string fp_hex = to_hex(buf + rpos + 2, rdlen - 2);
@@ -296,18 +296,18 @@ std::string render_rdata(const uint8_t* buf, size_t len, size_t rpos, uint16_t r
             ss << (int)algo << " " << (int)fptype << " " << fp_hex;
             return ss.str();
         }
-        case 51: // NSEC3PARAM: hash_algo(1) flags(1) iterations(2) salt_len(1) salt
+        case 51:
             return "<nsec3param present, " + std::to_string(rdlen) + "B>";
-        case 59: // CDS
+        case 59:
             return "<cds present, " + std::to_string(rdlen) + "B>";
-        case 60: // CDNSKEY
+        case 60:
             return "<cdnskey present, " + std::to_string(rdlen) + "B>";
-        case 61: // OPENPGPKEY
+        case 61:
             return "<openpgpkey present, " + std::to_string(rdlen) + "B>";
-        case 53: // SMIMEA
+        case 53:
             return "<smimea present, " + std::to_string(rdlen) + "B>";
-        case 64: // SVCB: priority(2) target + params (params shown as raw size only)
-        case 65: { // HTTPS: same wire format as SVCB
+        case 64:
+        case 65: {
             if (rdlen < 2) return "";
             uint16_t prio; memcpy(&prio, buf + rpos, 2); prio = ntohs(prio);
             std::string target;
@@ -400,8 +400,6 @@ int family_of(const std::string& ip) {
     return -1;
 }
 
-// System resolvers, read once, used when the user hasn't set
-// --dns-servers/--dns-servers-tls.
 std::vector<std::string> system_resolvers() {
     std::vector<std::string> out;
     std::ifstream f("/etc/resolv.conf");
@@ -421,6 +419,111 @@ std::vector<std::string> system_resolvers() {
 std::vector<std::string> active_server_list() {
     if (!g_dns_servers.empty()) return g_dns_servers;
     return system_resolvers();
+}
+
+bool fill_sockaddr(int fam, const std::string& ip, uint16_t port,
+                    sockaddr_storage& ss, socklen_t& slen) {
+    std::memset(&ss, 0, sizeof(ss));
+    if (fam == AF_INET) {
+        auto* a = reinterpret_cast<sockaddr_in*>(&ss);
+        a->sin_family = AF_INET;
+        a->sin_port = htons(port);
+        if (inet_pton(AF_INET, ip.c_str(), &a->sin_addr) != 1) return false;
+        slen = sizeof(*a);
+    } else if (fam == AF_INET6) {
+        auto* a = reinterpret_cast<sockaddr_in6*>(&ss);
+        a->sin6_family = AF_INET6;
+        a->sin6_port = htons(port);
+        if (inet_pton(AF_INET6, ip.c_str(), &a->sin6_addr) != 1) return false;
+        slen = sizeof(*a);
+    } else {
+        return false;
+    }
+    return true;
+}
+
+bool wait_fd(int fd, short events, std::chrono::steady_clock::time_point deadline) {
+    for (;;) {
+        if (dns_enum_interrupted()) return false;
+        auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) return false;
+        long long left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count() + 1;
+        pollfd p{fd, events, 0};
+        int pr = poll(&p, 1, static_cast<int>(std::min<long long>(left, 250)));
+        if (pr < 0) { if (errno == EINTR) continue; return false; }
+        if (pr > 0) return true;
+    }
+}
+
+bool tcp_read_full(int fd, uint8_t* dst, size_t n, std::chrono::steady_clock::time_point deadline) {
+    size_t got = 0;
+    while (got < n) {
+        if (!wait_fd(fd, POLLIN, deadline)) return false;
+        ssize_t r = recv(fd, dst + got, n - got, 0);
+        if (r > 0) { got += static_cast<size_t>(r); continue; }
+        if (r == 0) return false;
+        if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) continue;
+        return false;
+    }
+    return true;
+}
+
+int tcp_connect_timeout(int fam, const std::string& ip, uint16_t port, int timeout_ms) {
+    sockaddr_storage ss{};
+    socklen_t slen = 0;
+    if (!fill_sockaddr(fam, ip, port, ss, slen)) return -1;
+    int fd = socket(fam, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    if (fd < 0) return -1;
+    int rc = connect(fd, reinterpret_cast<sockaddr*>(&ss), slen);
+    if (rc < 0) {
+        if (errno != EINPROGRESS) { close(fd); return -1; }
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+        if (!wait_fd(fd, POLLOUT, deadline)) { close(fd); return -1; }
+        int soerr = 0; socklen_t soerrlen = sizeof(soerr);
+        if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &soerr, &soerrlen) != 0 || soerr != 0) { close(fd); return -1; }
+    }
+    return fd;
+}
+
+bool tcp_dns_exchange(int fam, const std::string& server, const std::vector<uint8_t>& query,
+                       int timeout_ms, std::vector<uint8_t>& reply) {
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    int fd = tcp_connect_timeout(fam, server, 53, timeout_ms);
+    if (fd < 0) return false;
+
+    bool ok = false;
+    do {
+        std::vector<uint8_t> framed;
+        framed.reserve(query.size() + 2);
+        framed.push_back(static_cast<uint8_t>((query.size() >> 8) & 0xFF));
+        framed.push_back(static_cast<uint8_t>(query.size() & 0xFF));
+        framed.insert(framed.end(), query.begin(), query.end());
+
+        size_t sent = 0;
+        bool send_ok = true;
+        while (sent < framed.size()) {
+            ssize_t w = send(fd, framed.data() + sent, framed.size() - sent, MSG_NOSIGNAL);
+            if (w > 0) { sent += static_cast<size_t>(w); continue; }
+            if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
+                if (!wait_fd(fd, POLLOUT, deadline)) { send_ok = false; break; }
+                continue;
+            }
+            send_ok = false;
+            break;
+        }
+        if (!send_ok) break;
+
+        uint8_t lenbuf[2];
+        if (!tcp_read_full(fd, lenbuf, 2, deadline)) break;
+        size_t rlen = (static_cast<size_t>(lenbuf[0]) << 8) | lenbuf[1];
+        if (rlen == 0) break;
+        reply.assign(rlen, 0);
+        if (!tcp_read_full(fd, reply.data(), rlen, deadline)) break;
+        ok = true;
+    } while (false);
+
+    close(fd);
+    return ok;
 }
 
 } 
@@ -443,7 +546,7 @@ bool dns_query_generic(const std::string& qname, DnsRRType qtype,
             if (fd < 0) continue;
 
             uint16_t txn = static_cast<uint16_t>(rng());
-            auto pkt = build_query(txn, qname, qtype, /*edns0=*/true);
+            auto pkt = build_query(txn, qname, qtype, true);
             if (!send_to_server(fd, fam, srv, pkt)) { close(fd); continue; }
 
             pollfd pfd{fd, POLLIN, 0};
@@ -457,51 +560,22 @@ bool dns_query_generic(const std::string& qname, DnsRRType qtype,
 
             DnsHdr hdr{};
             memcpy(&hdr, buf, sizeof(hdr));
-            if (ntohs(hdr.id) != txn) continue; // stray/spoofed reply
+            if (ntohs(hdr.id) != txn) continue;
             bool truncated = (ntohs(hdr.flags) & 0x0200) != 0;
 
             std::vector<DnsRecord> recs;
             parse_message(buf, static_cast<size_t>(n), recs, "active:" + srv);
 
             if (truncated) {
-                // Retry same query over TCP for the full answer.
-                int tfd = socket(fam, SOCK_STREAM, 0);
-                if (tfd >= 0) {
-                    sockaddr_storage ss{}; socklen_t slen;
-                    if (fam == AF_INET) {
-                        auto* a = reinterpret_cast<sockaddr_in*>(&ss);
-                        a->sin_family = AF_INET; a->sin_port = htons(53);
-                        inet_pton(AF_INET, srv.c_str(), &a->sin_addr);
-                        slen = sizeof(*a);
-                    } else {
-                        auto* a = reinterpret_cast<sockaddr_in6*>(&ss);
-                        a->sin6_family = AF_INET6; a->sin6_port = htons(53);
-                        inet_pton(AF_INET6, srv.c_str(), &a->sin6_addr);
-                        slen = sizeof(*a);
-                    }
-                    if (connect(tfd, reinterpret_cast<sockaddr*>(&ss), slen) == 0) {
-                        uint16_t plen = htons(static_cast<uint16_t>(pkt.size()));
-                        std::vector<uint8_t> framed;
-                        framed.insert(framed.end(), reinterpret_cast<uint8_t*>(&plen),
-                                      reinterpret_cast<uint8_t*>(&plen) + 2);
-                        framed.insert(framed.end(), pkt.begin(), pkt.end());
-                        if (send(tfd, framed.data(), framed.size(), 0) > 0) {
-                            uint8_t lenbuf[2];
-                            if (recv(tfd, lenbuf, 2, MSG_WAITALL) == 2) {
-                                uint16_t rlen = (lenbuf[0] << 8) | lenbuf[1];
-                                std::vector<uint8_t> rbuf(rlen);
-                                if (recv(tfd, rbuf.data(), rlen, MSG_WAITALL) == rlen) {
-                                    recs.clear();
-                                    parse_message(rbuf.data(), rbuf.size(), recs, "active-tcp:" + srv);
-                                }
-                            }
-                        }
-                    }
-                    close(tfd);
+                std::vector<uint8_t> tcp_reply;
+                if (tcp_dns_exchange(fam, srv, pkt, timeout_ms, tcp_reply)) {
+                    std::vector<DnsRecord> full;
+                    parse_message(tcp_reply.data(), tcp_reply.size(), full, "active-tcp:" + srv);
+                    recs = std::move(full);
                 }
             }
 
-            if (!recs.empty() || (ntohs(hdr.flags) & 0x000F) == 3 /* NXDOMAIN, definitive */) {
+            if (!recs.empty() || (ntohs(hdr.flags) & 0x000F) == 3) {
                 out_records = std::move(recs);
                 if (used_server) *used_server = srv;
                 return true;
@@ -515,9 +589,13 @@ std::vector<AsyncDnsResult> dns_query_batch(const std::vector<AsyncDnsJob>& jobs
                                              const std::vector<std::string>& servers,
                                              int timeout_ms, int concurrency,
                                              bool use_edns0) {
+    using clock = std::chrono::steady_clock;
     std::vector<AsyncDnsResult> out;
     if (servers.empty() || jobs.empty()) return out;
+    if (concurrency < 1) concurrency = 1;
+    if (timeout_ms < 1) timeout_ms = 1;
     out.reserve(jobs.size());
+    const auto per_job_timeout = std::chrono::milliseconds(timeout_ms);
 
     struct InFlight {
         int fd;
@@ -525,15 +603,24 @@ std::vector<AsyncDnsResult> dns_query_batch(const std::vector<AsyncDnsJob>& jobs
         size_t job_idx;
         uint16_t txn;
         std::string server;
-        std::vector<uint8_t> raw_query; // kept for a TCP retry on truncation
+        std::vector<uint8_t> raw_query;
+        clock::time_point deadline;
     };
-    std::unordered_map<int, std::vector<int>> free_sockets; // family -> fds
+    std::unordered_map<int, std::vector<int>> free_sockets;
     int total_open = 0;
+    std::vector<InFlight> inflight;
+    inflight.reserve(static_cast<size_t>(concurrency));
+
+    auto drain_socket = [](int fd) {
+        uint8_t junk[4096];
+        while (recv(fd, junk, sizeof(junk), 0) >= 0) {}
+    };
     auto acquire_socket = [&](int fam) -> int {
         auto it = free_sockets.find(fam);
         if (it != free_sockets.end() && !it->second.empty()) {
             int fd = it->second.back();
             it->second.pop_back();
+            drain_socket(fd);
             return fd;
         }
         if (total_open >= concurrency) return -1;
@@ -541,16 +628,12 @@ std::vector<AsyncDnsResult> dns_query_batch(const std::vector<AsyncDnsJob>& jobs
         if (fd >= 0) ++total_open;
         return fd;
     };
-    auto release_socket = [&](int fam, int fd) {
-        free_sockets[fam].push_back(fd);
-    };
+    auto release_socket = [&](int fam, int fd) { free_sockets[fam].push_back(fd); };
+    auto discard_socket = [&](int fd) { close(fd); --total_open; };
 
     size_t next_job = 0;
-    std::vector<InFlight> inflight;
-    inflight.reserve(concurrency);
     std::mt19937 rng(std::random_device{}());
     size_t server_rr = 0;
-    std::vector<bool> answered(jobs.size(), false);
     out.resize(jobs.size());
     for (size_t i = 0; i < jobs.size(); ++i) {
         out[i].tag = jobs[i].tag;
@@ -562,137 +645,117 @@ std::vector<AsyncDnsResult> dns_query_batch(const std::vector<AsyncDnsJob>& jobs
         while (next_job < jobs.size()) {
             size_t idx = next_job++;
             const auto& job = jobs[idx];
-            const auto& srv = servers[server_rr++ % servers.size()];
-            int fam = family_of(srv);
-            if (fam < 0) continue; // skip, but keep pumping
-            int fd = acquire_socket(fam);
-            if (fd < 0) { --next_job; return false; } // pool exhausted; try later
-            uint16_t txn = static_cast<uint16_t>(rng());
-            auto pkt = build_query(txn, job.qname, job.qtype, use_edns0);
-            if (!send_to_server(fd, fam, srv, pkt)) { release_socket(fam, fd); continue; }
-            inflight.push_back({fd, fam, idx, txn, srv, std::move(pkt)});
-            return true;
+            size_t start = server_rr++;
+            for (size_t attempt = 0; attempt < servers.size(); ++attempt) {
+                const auto& srv = servers[(start + attempt) % servers.size()];
+                int fam = family_of(srv);
+                if (fam < 0) continue;
+                int fd = acquire_socket(fam);
+                if (fd < 0) {
+                    if (inflight.empty()) continue;
+                    --next_job;
+                    return false;
+                }
+                uint16_t txn = static_cast<uint16_t>(rng());
+                auto pkt = build_query(txn, job.qname, job.qtype, use_edns0);
+                if (!send_to_server(fd, fam, srv, pkt)) { release_socket(fam, fd); continue; }
+                inflight.push_back({fd, fam, idx, txn, srv, std::move(pkt), clock::now() + per_job_timeout});
+                return true;
+            }
         }
         return false;
     };
 
     while (static_cast<int>(inflight.size()) < concurrency && !dns_enum_interrupted() && launch_one()) {}
 
-    auto batch_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    enum : uint8_t { Pending = 0, Completed = 1, Failed = 2 };
 
     while (!inflight.empty() && !dns_enum_interrupted()) {
         std::vector<pollfd> pfds;
         pfds.reserve(inflight.size());
-        for (auto& f : inflight) pfds.push_back({f.fd, POLLIN, 0});
+        auto nearest = inflight.front().deadline;
+        for (auto& f : inflight) {
+            pfds.push_back({f.fd, POLLIN, 0});
+            if (f.deadline < nearest) nearest = f.deadline;
+        }
+        long long wait_ms = std::chrono::duration_cast<std::chrono::milliseconds>(nearest - clock::now()).count();
+        if (wait_ms < 0) wait_ms = 0;
+        if (wait_ms > 250) wait_ms = 250;
+        int pr = poll(pfds.data(), pfds.size(), static_cast<int>(wait_ms));
+        if (pr < 0) {
+            if (errno != EINTR) break;
+            pr = 0;
+        }
 
-        int remaining = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(
-            batch_deadline - std::chrono::steady_clock::now()).count());
-        if (remaining < 0) remaining = 0;
-        int pr = poll(pfds.data(), pfds.size(), std::min(remaining, 250));
-
-        std::vector<size_t> done; // indices into inflight
-        std::vector<size_t> needs_tcp; // indices into inflight that were truncated
+        std::vector<uint8_t> state(inflight.size(), Pending);
+        std::vector<size_t> needs_tcp;
 
         if (pr > 0) {
             for (size_t i = 0; i < pfds.size(); ++i) {
-                if (!(pfds[i].revents & POLLIN)) continue;
-                uint8_t buf[4096];
-                ssize_t n = recv(inflight[i].fd, buf, sizeof(buf), 0);
-                if (n >= static_cast<ssize_t>(sizeof(DnsHdr))) {
+                if (!(pfds[i].revents & (POLLIN | POLLERR | POLLHUP | POLLNVAL))) continue;
+                auto& f = inflight[i];
+                for (;;) {
+                    uint8_t buf[4096];
+                    ssize_t n = recv(f.fd, buf, sizeof(buf), 0);
+                    if (n < 0) {
+                        if (errno == EINTR) continue;
+                        if (errno != EAGAIN && errno != EWOULDBLOCK) state[i] = Failed;
+                        break;
+                    }
+                    if (n < static_cast<ssize_t>(sizeof(DnsHdr))) continue;
                     DnsHdr hdr{};
                     memcpy(&hdr, buf, sizeof(hdr));
-                    if (ntohs(hdr.id) == inflight[i].txn) {
-                        bool truncated = (ntohs(hdr.flags) & 0x0200) != 0;
-                        size_t idx = inflight[i].job_idx;
-                        std::vector<DnsRecord> recs;
-                        parse_message(buf, static_cast<size_t>(n), recs,
-                                      "active:" + inflight[i].server);
-                        bool nxdomain = (ntohs(hdr.flags) & 0x000F) == 3;
-                        if (truncated && !recs.empty()) {
-                            // still useful, but flag for a TCP top-up
-                            needs_tcp.push_back(i);
-                        }
-                        if (!recs.empty() || nxdomain) {
-                            out[idx].records = std::move(recs);
-                            out[idx].answered = true;
-                            answered[idx] = true;
-                        }
+                    if (ntohs(hdr.id) != f.txn) continue;
+
+                    bool truncated = (ntohs(hdr.flags) & 0x0200) != 0;
+                    size_t idx = f.job_idx;
+                    std::vector<DnsRecord> recs;
+                    parse_message(buf, static_cast<size_t>(n), recs, "active:" + f.server);
+                    bool nxdomain = (ntohs(hdr.flags) & 0x000F) == 3;
+                    if (truncated && !recs.empty()) {
+                        needs_tcp.push_back(i);
                     }
+                    if (!recs.empty() || nxdomain) {
+                        out[idx].records = std::move(recs);
+                        out[idx].answered = true;
+                    }
+                    state[i] = Completed;
+                    break;
                 }
-                done.push_back(i);
             }
         }
+
         for (size_t i : needs_tcp) {
             auto& f = inflight[i];
-            int tfd = socket(f.family, SOCK_STREAM, 0);
-            if (tfd < 0) continue;
-            sockaddr_storage ss{}; socklen_t slen;
-            if (f.family == AF_INET) {
-                auto* a = reinterpret_cast<sockaddr_in*>(&ss);
-                a->sin_family = AF_INET; a->sin_port = htons(53);
-                inet_pton(AF_INET, f.server.c_str(), &a->sin_addr);
-                slen = sizeof(*a);
-            } else {
-                auto* a = reinterpret_cast<sockaddr_in6*>(&ss);
-                a->sin6_family = AF_INET6; a->sin6_port = htons(53);
-                inet_pton(AF_INET6, f.server.c_str(), &a->sin6_addr);
-                slen = sizeof(*a);
+            auto t_start = clock::now();
+            std::vector<uint8_t> tcp_reply;
+            if (tcp_dns_exchange(f.family, f.server, f.raw_query, timeout_ms, tcp_reply)) {
+                std::vector<DnsRecord> recs;
+                parse_message(tcp_reply.data(), tcp_reply.size(), recs, "active-tcp:" + f.server);
+                if (!recs.empty()) out[f.job_idx].records = std::move(recs);
             }
-            if (connect(tfd, reinterpret_cast<sockaddr*>(&ss), slen) == 0) {
-                uint16_t plen = htons(static_cast<uint16_t>(f.raw_query.size()));
-                std::vector<uint8_t> framed;
-                framed.insert(framed.end(), reinterpret_cast<uint8_t*>(&plen),
-                              reinterpret_cast<uint8_t*>(&plen) + 2);
-                framed.insert(framed.end(), f.raw_query.begin(), f.raw_query.end());
-                if (send(tfd, framed.data(), framed.size(), 0) > 0) {
-                    uint8_t lenbuf[2];
-                    if (recv(tfd, lenbuf, 2, MSG_WAITALL) == 2) {
-                        uint16_t rlen = (lenbuf[0] << 8) | lenbuf[1];
-                        std::vector<uint8_t> rbuf(rlen);
-                        if (recv(tfd, rbuf.data(), rlen, MSG_WAITALL) == rlen) {
-                            std::vector<DnsRecord> recs;
-                            parse_message(rbuf.data(), rbuf.size(), recs, "active-tcp:" + f.server);
-                            if (!recs.empty()) out[f.job_idx].records = std::move(recs);
-                        }
-                    }
-                }
-            }
-            close(tfd);
+            auto stalled = clock::now() - t_start;
+            for (size_t k = 0; k < inflight.size(); ++k)
+                if (state[k] == Pending) inflight[k].deadline += stalled;
         }
 
-        if (std::chrono::steady_clock::now() >= batch_deadline) {
-            // Drop anything still outstanding for this pass; best-effort,
-            // not a guarantee every job gets a full retry.
-            for (size_t i = 0; i < inflight.size(); ++i) done.push_back(i);
-            std::sort(done.begin(), done.end());
-            done.erase(std::unique(done.begin(), done.end()), done.end());
-        }
+        auto now = clock::now();
+        for (size_t i = 0; i < inflight.size(); ++i)
+            if (state[i] == Pending && inflight[i].deadline <= now) state[i] = Failed;
 
-        std::sort(done.rbegin(), done.rend());
-        for (size_t idx : done) {
-            release_socket(inflight[idx].family, inflight[idx].fd);
-            inflight.erase(inflight.begin() + idx);
-            launch_one();
+        for (size_t k = inflight.size(); k-- > 0;) {
+            if (state[k] == Pending) continue;
+            if (state[k] == Completed) release_socket(inflight[k].family, inflight[k].fd);
+            else                       discard_socket(inflight[k].fd);
+            inflight.erase(inflight.begin() + static_cast<std::ptrdiff_t>(k));
         }
-
-         if (pr <= 0 && inflight.size() == pfds.size() && next_job < jobs.size()) {
-            // Only extend while jobs are still waiting on a free socket to even
-            // be sent — once everything has been dispatched at least once,
-            // let the real deadline above finish off any stragglers instead of
-            // sliding forever on a single non-responding query.
-            batch_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
-        }
+        while (static_cast<int>(inflight.size()) < concurrency && !dns_enum_interrupted() && launch_one()) {}
     }
 
-    // On a normal finish, inflight is already empty here — everything
-    // was moved into free_sockets as each job completed. If we broke out
-    // early because of an interrupt, whatever's still in inflight was
-    // never released, so close those fds directly to avoid leaking them.
     for (auto& f : inflight) close(f.fd);
     inflight.clear();
 
     for (auto& [fam, fds] : free_sockets) for (int fd : fds) close(fd);
-    (void)answered;
     return out;
 }
 
@@ -733,7 +796,7 @@ ZoneTransferAttempt try_axfr(const std::string& domain, const std::string& ns_ho
     if (soerr != 0) { close(fd); att.error = "connect refused/error"; return att; }
 
     uint16_t txn = static_cast<uint16_t>(std::random_device{}());
-    auto pkt = build_query(txn, domain, DnsRRType::AXFR, /*edns0=*/false);
+    auto pkt = build_query(txn, domain, DnsRRType::AXFR, false);
     uint16_t plen = htons(static_cast<uint16_t>(pkt.size()));
     std::vector<uint8_t> framed;
     framed.insert(framed.end(), reinterpret_cast<uint8_t*>(&plen), reinterpret_cast<uint8_t*>(&plen) + 2);
@@ -741,6 +804,8 @@ ZoneTransferAttempt try_axfr(const std::string& domain, const std::string& ns_ho
     if (send(fd, framed.data(), framed.size(), 0) < 0) { close(fd); att.error = "send failed"; return att; }
 
     size_t soa_seen = 0;
+    constexpr size_t kAxfrMaxRecords = 200000;
+    bool capped = false;
     auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms * 3);
     while (std::chrono::steady_clock::now() < deadline) {
         if (dns_enum_interrupted()) break;
@@ -752,22 +817,23 @@ ZoneTransferAttempt try_axfr(const std::string& domain, const std::string& ns_ho
         if (pr <= 0) break;
 
         uint8_t lenbuf[2];
-        ssize_t got = recv(fd, lenbuf, 2, MSG_WAITALL);
-        if (got != 2) break;
-        uint16_t rlen = (lenbuf[0] << 8) | lenbuf[1];
+        if (!tcp_read_full(fd, lenbuf, 2, deadline)) break;
+        uint16_t rlen = static_cast<uint16_t>((lenbuf[0] << 8) | lenbuf[1]);
         if (rlen == 0) break;
         std::vector<uint8_t> rbuf(rlen);
-        if (recv(fd, rbuf.data(), rlen, MSG_WAITALL) != rlen) break;
+        if (!tcp_read_full(fd, rbuf.data(), rlen, deadline)) break;
 
         std::vector<DnsRecord> recs;
         parse_message(rbuf.data(), rbuf.size(), recs, "axfr:" + ns_host);
-        if (recs.empty()) break; // REFUSED / NOTAUTH etc. -> empty answer section
+        if (recs.empty()) break;
         for (auto& r : recs) {
             if (r.type == DnsRRType::SOA) ++soa_seen;
-            out_records.push_back(r);
+            if (out_records.size() >= kAxfrMaxRecords) { capped = true; break; }
+            out_records.push_back(std::move(r));
         }
         att.succeeded = true;
-        if (soa_seen >= 2) break; // AXFR framing: starts and ends with SOA
+        if (capped) { att.error = "record cap reached; zone truncated"; break; }
+        if (soa_seen >= 2) break;
     }
     close(fd);
 
@@ -819,55 +885,31 @@ std::vector<std::string> mutate_label(const std::string& label) {
 
 namespace {
 
-
 const std::vector<std::string>& builtin_dkim_selectors() {
     static const std::vector<std::string> list = {
-        // generic / self-hosted
         "default","dkim","mail","smtp","s1","s2","s3","s4",
         "k1","k2","key1","key2","dkim1","dkim2","dkim01","dkim02","google","googleapps",
-        // Microsoft 365 / Exchange Online (default autoprovisioned names)
         "selector1","selector2",
-        // Google Workspace
         "google2","google3",
-        // Mailchimp / Mandrill
         "k1","mandrill","mte1","mte2",
-        // SendGrid
         "sendgrid","s1sendgrid","s2sendgrid","em1","em2","em3","em4","em5","em6","em7","em8","em9","em10",
-        // Amazon SES
         "amazonses",
-        // Mailgun
         "mg","mailo","k1mailgun","krs",
-        // Mailjet
         "mailjet","mailjet1","mailjet2",
-        // Zoho Mail
         "zoho","zmail",
-        // Postmark
         "pm","20161025",
-        // ProtonMail
         "protonmail","protonmail2","protonmail3",
-        // Fastmail
         "fm1","fm2","fm3",
-        // Everlytic
         "everlytickey1","everlytickey2",
-        // HubSpot
         "hs1","hs2",
-        // Klaviyo
         "dkim-klaviyo","kl","kl2","kl3",
-        // SparkPost
         "scph0220","scph0119","scph0221",
-        // Salesforce / Marketing Cloud (ExactTarget)
         "salesforce","et","exacttarget",
-        // Marketo
         "mkto","m1",
-        // Mimecast
         "mimecast","mimecast1","mimecast2",
-        // Constant Contact / iContact / AWeber / ActiveCampaign / GetResponse
         "cm","icontact","aweber","activecampaign","getresponse",
-        // Zendesk / Freshdesk / Intercom (support-tool mail)
         "zendesk1","zendesk2","freshdesk","intercom",
-        // Litmus / campaign QA tooling
         "litmus","cctld",
-        // Braze / Iterable / Customer.io
         "braze","iterable","customerio",
     };
     return list;
@@ -875,24 +917,17 @@ const std::vector<std::string>& builtin_dkim_selectors() {
 
 const std::vector<std::string>& builtin_srv_services() {
     static const std::vector<std::string> list = {
-        // Active Directory / Kerberos
         "_ldap._tcp", "_ldap._tcp.dc._msdcs", "_kerberos._tcp", "_kerberos._udp",
         "_kerberos-master._tcp", "_kpasswd._tcp", "_kpasswd._udp", "_gc._tcp", "_autodiscover._tcp",
-        // Mail submission / retrieval (beyond MX)
         "_submission._tcp", "_submissions._tcp", "_imap._tcp", "_imaps._tcp",
         "_pop3._tcp", "_pop3s._tcp", "_smtps._tcp",
-        // Realtime comms / VoIP / chat
         "_sip._tcp", "_sip._udp", "_sips._tcp", "_stun._udp", "_stuns._tcp",
         "_turn._udp", "_turns._tcp", "_xmpp-client._tcp", "_xmpp-server._tcp",
         "_jabber._tcp", "_matrix._tcp", "_matrix-fed._tcp",
-        // Calendar / contacts
         "_caldav._tcp", "_caldavs._tcp", "_carddav._tcp", "_carddavs._tcp",
-        // File / remote access
         "_ftp._tcp", "_ftps._tcp", "_nfs._tcp", "_rsync._tcp", "_smb._tcp", "_afpovertcp._tcp",
-        // Service discovery / config management / cluster coordination
         "_consul._tcp", "_etcd-client._tcp", "_etcd-server._tcp", "_puppet._tcp",
         "_mongodb._tcp", "_elasticsearch._tcp", "_couchdb._tcp",
-        // Misc self-hosted
         "_minecraft._tcp", "_teamspeak._udp", "_wss._tcp",
     };
     return list;
@@ -905,11 +940,10 @@ std::string first_txt(const std::vector<DnsRecord>& recs) {
 
 } 
 
-
 bool http_get(const std::string& url, std::string& out, long timeout_ms, long* http_code);
+bool http_get_any_status(const std::string& url, std::string& out, long timeout_ms, long* http_code);
 
 namespace {
-
 
 std::vector<AsyncDnsResult> batch_with_retry(const std::vector<AsyncDnsJob>& jobs,
                                               const std::vector<std::string>& servers,
@@ -1099,7 +1133,7 @@ void collect_email_crypto_batched(const std::string& domain, const std::vector<s
         for (auto& rec : r.records) {
             if (rec.type != DnsRRType::OPENPGPKEY && rec.type != DnsRRType::SMIMEA) continue;
             DnsRecord tagged = rec;
-            tagged.source = "active:" + r.tag; // e.g. "active:openpgpkey:postmaster"
+            tagged.source = "active:" + r.tag;
             out_records.push_back(std::move(tagged));
         }
     }
@@ -1126,7 +1160,7 @@ NsecWalkResult run_nsec_walk(const std::string& domain, const std::vector<std::s
         if (!found || next_name.empty()) break;
         res.zone_signed = true;
         if (next_name == domain && step > 0) { res.wrapped = true; break; }
-        if (seen.count(next_name)) break; // guard against loops on odd data
+        if (seen.count(next_name)) break;
         seen.insert(next_name);
         res.names_from_bitmap_gaps.push_back(next_name);
         current = next_name;
@@ -1191,8 +1225,15 @@ void check_takeovers(const std::unordered_map<std::string, DiscoveredHost>& host
         std::string lower = final_target;
         std::transform(lower.begin(), lower.end(), lower.begin(), ::tolower);
         for (auto& [suffix, info] : takeover_fingerprints()) {
-            if (lower.size() < suffix.size()) continue;
-            if (lower.compare(lower.size() - suffix.size(), suffix.size(), suffix) != 0) continue;
+            bool matched = lower.size() >= suffix.size() &&
+                           lower.compare(lower.size() - suffix.size(), suffix.size(), suffix) == 0;
+            if (!matched && suffix == ".s3-website") {
+                static const std::string aws = ".amazonaws.com";
+                matched = lower.size() > aws.size() &&
+                          lower.compare(lower.size() - aws.size(), aws.size(), aws) == 0 &&
+                          lower.find(".s3-website") != std::string::npos;
+            }
+            if (!matched) continue;
 
             TakeoverFinding f;
             f.hostname = name;
@@ -1201,8 +1242,8 @@ void check_takeovers(const std::unordered_map<std::string, DiscoveredHost>& host
 
             std::string body;
             long code = 0;
-            bool got = http_get("https://" + name + "/", body, 4000, &code);
-            if (!got) got = http_get("http://" + name + "/", body, 4000, &code);
+            bool got = http_get_any_status("https://" + name + "/", body, 4000, &code);
+            if (!got) got = http_get_any_status("http://" + name + "/", body, 4000, &code);
             if (got && body.find(info.second) != std::string::npos) {
                 f.http_confirmed = true;
                 f.fingerprint_snippet = info.second;
@@ -1251,10 +1292,10 @@ void run_ptr_sweep(const std::unordered_set<std::string>& ips, bool sweep_prefix
     if (sweep_prefix) {
         std::unordered_set<std::string> bases_done;
         for (auto& ip : ips) {
-            if (family_of(ip) != AF_INET) continue; // /64 v6 walking isn't feasible to brute force
+            if (family_of(ip) != AF_INET) continue;
             size_t last_dot = ip.rfind('.');
             if (last_dot == std::string::npos) continue;
-            std::string base = ip.substr(0, last_dot + 1); // "203.0.113."
+            std::string base = ip.substr(0, last_dot + 1);
             if (bases_done.count(base)) continue;
             bases_done.insert(base);
             out.prefix_swept += (out.prefix_swept.empty() ? "" : ", ") + (base + "0/24");
@@ -1292,13 +1333,6 @@ size_t curl_write_cb(void* contents, size_t size, size_t nmemb, std::string* s) 
     return n;
 }
 
-// Wired up via CURLOPT_XFERINFOFUNCTION (with CURLOPT_NOPROGRESS off) on
-// every curl handle in this file. libcurl calls this periodically during
-// DNS resolution, connect, and transfer — returning non-zero tells it to
-// abort immediately (curl_easy_perform() then returns
-// CURLE_ABORTED_BY_CALLBACK). Without this, a Ctrl+C mid-request would sit
-// until CURLOPT_TIMEOUT_MS elapsed on its own, which for the passive/stage2
-// sources can be tens of seconds.
 int curl_abort_cb(void*, curl_off_t, curl_off_t, curl_off_t, curl_off_t) {
     return dns_enum_interrupted() ? 1 : 0;
 }
@@ -1308,9 +1342,19 @@ void curl_apply_abort_on_interrupt(CURL* eh) {
     curl_easy_setopt(eh, CURLOPT_XFERINFOFUNCTION, curl_abort_cb);
 }
 
+void curl_restrict_protocols(CURL* h) {
+#if LIBCURL_VERSION_NUM >= 0x075500
+    curl_easy_setopt(h, CURLOPT_PROTOCOLS_STR, "http,https");
+    curl_easy_setopt(h, CURLOPT_REDIR_PROTOCOLS_STR, "http,https");
+#else
+    curl_easy_setopt(h, CURLOPT_PROTOCOLS, static_cast<long>(CURLPROTO_HTTP | CURLPROTO_HTTPS));
+    curl_easy_setopt(h, CURLOPT_REDIR_PROTOCOLS, static_cast<long>(CURLPROTO_HTTP | CURLPROTO_HTTPS));
+#endif
+}
+
 } 
 
-bool http_get(const std::string& url, std::string& out, long timeout_ms, long* http_code) {
+static bool http_get_impl(const std::string& url, std::string& out, long timeout_ms, long* http_code, bool any_status) {
     if (dns_enum_interrupted()) return false;
     CURL* curl = curl_easy_init();
     if (!curl) return false;
@@ -1324,12 +1368,21 @@ bool http_get(const std::string& url, std::string& out, long timeout_ms, long* h
     curl_easy_setopt(curl, CURLOPT_USERAGENT, "shiv-dns-enum/1.0");
     curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);
     curl_apply_abort_on_interrupt(curl);
+    curl_restrict_protocols(curl);
     CURLcode rc = curl_easy_perform(curl);
     long code = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
     curl_easy_cleanup(curl);
     if (http_code) *http_code = code;
-    return rc == CURLE_OK && code >= 200 && code < 400;
+    return rc == CURLE_OK && (any_status || (code >= 200 && code < 400));
+}
+
+bool http_get(const std::string& url, std::string& out, long timeout_ms, long* http_code) {
+    return http_get_impl(url, out, timeout_ms, http_code, false);
+}
+
+bool http_get_any_status(const std::string& url, std::string& out, long timeout_ms, long* http_code) {
+    return http_get_impl(url, out, timeout_ms, http_code, true);
 }
 
 namespace {
@@ -1378,6 +1431,7 @@ std::vector<ParallelFetchResult> parallel_http_get(const std::vector<ParallelFet
         curl_easy_setopt(eh, CURLOPT_USERAGENT, "shiv-dns-enum/1.0");
         curl_easy_setopt(eh, CURLOPT_SSL_VERIFYPEER, 1L);
         curl_apply_abort_on_interrupt(eh);
+        curl_restrict_protocols(eh);
         curl_easy_setopt(eh, CURLOPT_PRIVATE, reinterpret_cast<void*>(idx));
         handles[idx] = eh;
         curl_multi_add_handle(multi, eh);
@@ -1427,21 +1481,40 @@ std::string url_encode(const std::string& s) {
     return r;
 }
 
+bool host_in_scope(const std::string& h, const std::string& domain_in) {
+    if (domain_in.empty() || h.size() < domain_in.size()) return false;
+    std::string domain = domain_in;
+    std::transform(domain.begin(), domain.end(), domain.begin(), ::tolower);
+    if (h.compare(h.size() - domain.size(), domain.size(), domain) != 0) return false;
+    return h.size() == domain.size() || h[h.size() - domain.size() - 1] == '.';
+}
+
+bool valid_domain_name(const std::string& d) {
+    if (d.empty() || d.size() > 253) return false;
+    for (unsigned char c : d)
+        if (!(std::isalnum(c) || c == '.' || c == '-' || c == '_')) return false;
+    return d.front() != '.' && d.front() != '-';
+}
+
+std::string json_get_string(const json& obj, const char* key) {
+    if (!obj.is_object()) return "";
+    auto it = obj.find(key);
+    if (it == obj.end() || !it->is_string()) return "";
+    return it->get<std::string>();
+}
+
 std::string add_host_if_domain_suffix(const std::string& raw, const std::string& domain,
                                        std::unordered_map<std::string, DiscoveredHost>& hosts,
                                        DiscoverySource src) {
     std::string h = raw;
     if (!h.empty() && h.back() == '.') h.pop_back();
     std::transform(h.begin(), h.end(), h.begin(), ::tolower);
-    if (h.size() < domain.size()) return "";
-    if (h.compare(h.size() - domain.size(), domain.size(), domain) != 0) return "";
+    if (!host_in_scope(h, domain)) return "";
     auto& rec = hosts[h];
     rec.hostname = h;
     rec.sources.insert(src);
     return h;
 }
-
-// ---- individual response parsers (body/code already fetched) ----------
 
 void parse_crtsh(const std::string& domain, const std::string& body,
                   std::unordered_map<std::string, DiscoveredHost>& hosts, size_t& found) {
@@ -1453,7 +1526,7 @@ void parse_crtsh(const std::string& domain, const std::string& body,
         std::string line;
         while (std::getline(ss, line)) {
             if (line.empty()) continue;
-            if (line[0] == '*') line = line.substr(2); // strip "*."
+            if (line[0] == '*') line = line.substr(2);
             if (!add_host_if_domain_suffix(line, domain, hosts, DiscoverySource::PassiveCertLog).empty()) ++found;
         }
     }
@@ -1547,12 +1620,11 @@ void parse_hackertarget(const std::string& domain, const std::string& body,
 
 void parse_rapiddns(const std::string& domain, const std::string& body,
                      std::unordered_map<std::string, DiscoveredHost>& hosts, size_t& found) {
-    // CSV export: subdomain,address,type,cname ...
     std::istringstream ss(body);
     std::string line;
     bool first = true;
     while (std::getline(ss, line)) {
-        if (first) { first = false; continue; } // header row
+        if (first) { first = false; continue; }
         size_t comma = line.find(',');
         std::string host = (comma == std::string::npos) ? line : line.substr(0, comma);
         if (!add_host_if_domain_suffix(host, domain, hosts, DiscoverySource::PassiveRapidDns).empty()) ++found;
@@ -1599,16 +1671,13 @@ std::vector<std::string> build_dork_queries(const std::string& domain,
     std::vector<std::string> templates = {
         "site:*.{domain} -site:www.{domain}",
         "site:*.{domain} -inurl:www",
-        // --- general site footprint / indexable surface
         "site:{domain}",
         "site:{domain} -www",
         "site:{domain} intitle:\"index of\"",
-        // --- auth / admin surfaces worth knowing about
         "site:{domain} inurl:login",
         "site:{domain} inurl:admin",
         "site:{domain} inurl:portal",
         "site:{domain} inurl:dashboard",
-        // --- exposed config/data/API surfaces
         "site:{domain} ext:sql | ext:env | ext:log | ext:bak | ext:swp | ext:old",
         "site:{domain} inurl:wp-config | inurl:.htpasswd | inurl:.git",
         "site:{domain} inurl:api | inurl:swagger | inurl:graphql",
@@ -1616,18 +1685,15 @@ std::vector<std::string> build_dork_queries(const std::string& domain,
         "site:{domain} filetype:xls | filetype:xlsx | filetype:csv",
         "site:{domain} filetype:doc | filetype:docx",
         "site:{domain} intext:\"internal use only\" | intext:\"confidential\"",
-        // --- cloud storage buckets referencing the domain
         "site:s3.amazonaws.com {domain}",
         "site:blob.core.windows.net {domain}",
         "site:storage.googleapis.com {domain}",
-        // --- third-party leak / code / doc-sharing surfaces
         "site:pastebin.com {domain}",
         "site:github.com {domain}",
         "site:gitlab.com {domain}",
         "site:trello.com {domain}",
         "site:docs.google.com {domain}",
         "site:stackoverflow.com {domain}",
-        // --- tech-stack / org intel
         "site:{domain} inurl:careers | inurl:jobs",
     };
     templates.insert(templates.end(), extra_templates.begin(), extra_templates.end());
@@ -1705,10 +1771,16 @@ std::vector<AsnInfo> passive_asn_lookup_bulk(const std::vector<std::string>& ips
     query += "end\n";
     if (send(fd, query.data(), query.size(), 0) < 0) { close(fd); return out; }
 
+    constexpr size_t kMaxWhoisResponse = 8u * 1024 * 1024;
+    const auto whois_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
     std::string resp;
     char buf[4096];
     ssize_t n;
-    while ((n = recv(fd, buf, sizeof(buf), 0)) > 0) resp.append(buf, n);
+    while ((n = recv(fd, buf, sizeof(buf), 0)) > 0) {
+        resp.append(buf, static_cast<size_t>(n));
+        if (resp.size() > kMaxWhoisResponse || std::chrono::steady_clock::now() > whois_deadline ||
+            dns_enum_interrupted()) break;
+    }
     close(fd);
 
     std::istringstream ss(resp);
@@ -1717,7 +1789,7 @@ std::vector<AsnInfo> passive_asn_lookup_bulk(const std::vector<std::string>& ips
     while (std::getline(ss, line)) {
         if (line.rfind("Bulk mode", 0) == 0) continue;
         if (line.find('|') == std::string::npos) continue;
-        if (!header_skipped) { header_skipped = true; continue; } // "AS | IP | ..." header row
+        if (!header_skipped) { header_skipped = true; continue; }
         std::vector<std::string> fields;
         std::stringstream fs(line);
         std::string field;
@@ -1748,14 +1820,18 @@ std::vector<AsnInfo> passive_asn_ripestat(const std::vector<std::string>& ips, i
         if (!r.ok) continue;
         json j = json::parse(r.body, nullptr, false);
         if (j.is_discarded() || !j.contains("data")) continue;
-        auto& data = j["data"];
+        const json& data = j["data"];
+        if (!data.is_object()) continue;
         AsnInfo info;
         info.ip = r.tag;
         info.source = "ripestat";
-        info.prefix = data.value("prefix", "");
-        if (data.contains("asns") && data["asns"].is_array() && !data["asns"].empty())
-            info.asn = data["asns"][0].get<std::string>();
-        if (info.asn.empty() && info.prefix.empty()) continue; // nothing useful came back
+        info.prefix = json_get_string(data, "prefix");
+        if (data.contains("asns") && data["asns"].is_array() && !data["asns"].empty()) {
+            const json& a0 = data["asns"][0];
+            if (a0.is_string()) info.asn = a0.get<std::string>();
+            else if (a0.is_number_integer()) info.asn = std::to_string(a0.get<long long>());
+        }
+        if (info.asn.empty() && info.prefix.empty()) continue;
         out.push_back(std::move(info));
     }
     return out;
@@ -1780,7 +1856,7 @@ std::unordered_map<std::string, std::string> ripestat_as_holders(const std::vect
         if (!r.ok) continue;
         json j = json::parse(r.body, nullptr, false);
         if (j.is_discarded() || !j.contains("data")) continue;
-        std::string holder = j["data"].value("holder", "");
+        std::string holder = json_get_string(j["data"], "holder");
         if (!holder.empty()) out[r.tag] = holder;
     }
     return out;
@@ -1808,10 +1884,11 @@ std::vector<BgpSiblingPrefix> passive_bgp_siblings(const std::vector<std::string
         for (const char* key : {"ipv4_prefixes", "ipv6_prefixes"}) {
             if (!data.contains(key) || !data[key].is_array()) continue;
             for (auto& p : data[key]) {
+                if (!p.is_object()) continue;
                 BgpSiblingPrefix bp;
                 bp.asn = r.tag;
-                bp.prefix = p.value("prefix", "");
-                bp.description = p.value("description", "");
+                bp.prefix = json_get_string(p, "prefix");
+                bp.description = json_get_string(p, "description");
                 if (!bp.prefix.empty()) out.push_back(std::move(bp));
             }
         }
@@ -1907,9 +1984,12 @@ void brute_force_batched(const std::string& domain, const std::vector<std::strin
     auto results = dns_query_batch(jobs, servers, timeout_ms, concurrency, use_edns0);
     for (auto& r : results) {
         if (!r.answered || r.records.empty()) continue;
-        bool has_addr = false;
-        for (auto& rec : r.records) if (rec.type == DnsRRType::A || rec.type == DnsRRType::AAAA) has_addr = true;
-        if (!has_addr) continue;
+        bool has_addr = false, has_cname = false;
+        for (auto& rec : r.records) {
+            if (rec.type == DnsRRType::A || rec.type == DnsRRType::AAAA) has_addr = true;
+            else if (rec.type == DnsRRType::CNAME) has_cname = true;
+        }
+        if (!has_addr && !has_cname) continue;
         auto& host = hosts[r.tag];
         host.hostname = r.tag;
         host.sources.insert(tag_as);
@@ -1925,7 +2005,7 @@ void run_mutation_pass(const std::string& domain, std::unordered_map<std::string
     for (auto& [name, h] : hosts) {
         if (name.size() <= domain.size() + 1) continue;
         std::string label = name.substr(0, name.size() - domain.size() - 1);
-        if (label.find('.') != std::string::npos) continue; // only first-level labels
+        if (label.find('.') != std::string::npos) continue;
         seed_labels.insert(label);
     }
     if (seed_labels.empty()) return;
@@ -1950,9 +2030,12 @@ void run_mutation_pass(const std::string& domain, std::unordered_map<std::string
     auto results = dns_query_batch(jobs, servers, timeout_ms, concurrency, use_edns0);
     for (auto& r : results) {
         if (!r.answered || r.records.empty()) continue;
-        bool has_addr = false;
-        for (auto& rec : r.records) if (rec.type == DnsRRType::A || rec.type == DnsRRType::AAAA) has_addr = true;
-        if (!has_addr) continue;
+        bool has_addr = false, has_cname = false;
+        for (auto& rec : r.records) {
+            if (rec.type == DnsRRType::A || rec.type == DnsRRType::AAAA) has_addr = true;
+            else if (rec.type == DnsRRType::CNAME) has_cname = true;
+        }
+        if (!has_addr && !has_cname) continue;
         auto& host = hosts[r.tag];
         host.hostname = r.tag;
         host.sources.insert(DiscoverySource::ActiveMutatedBruteForce);
@@ -1963,10 +2046,13 @@ void run_mutation_pass(const std::string& domain, std::unordered_map<std::string
 
 }
 
-
 DnsEnumResult run_dns_enum(const std::string& domain, const DnsEnumOptions& opts) {
     DnsEnumResult result;
     result.domain = domain;
+    if (!valid_domain_name(domain)) {
+        std::cerr << "[dns_enum] refusing to run: invalid domain name\n";
+        return result;
+    }
     auto servers = active_server_list();
     bool dork_usable = opts.google_dork && !opts.google_api_key.empty() && !opts.google_cx.empty();
     bool skip_active_subdomain_enum = opts.prefer_dork_for_subdomains && dork_usable;
@@ -1988,7 +2074,6 @@ DnsEnumResult run_dns_enum(const std::string& domain, const DnsEnumOptions& opts
                     result.records.insert(result.records.end(), r.records.begin(), r.records.end());
         }
 
-        // 2. Wildcard probe — random label that (almost certainly) doesn't exist.
         {
             std::mt19937 rng(std::random_device{}());
             std::string probe = "shiv-wc-" + std::to_string(rng()) + "." + domain;
@@ -2001,6 +2086,13 @@ DnsEnumResult run_dns_enum(const std::string& domain, const DnsEnumOptions& opts
                         break;
                     }
                 }
+                if (!result.wildcard_dns)
+                    for (auto& r : recs)
+                        if (r.type == DnsRRType::CNAME) {
+                            result.wildcard_dns = true;
+                            result.wildcard_ip_sample = "CNAME " + r.value;
+                            break;
+                        }
             }
         }
 
@@ -2034,6 +2126,7 @@ DnsEnumResult run_dns_enum(const std::string& domain, const DnsEnumOptions& opts
                         std::string h = r.name;
                         if (!h.empty() && h.back() == '.') h.pop_back();
                         std::transform(h.begin(), h.end(), h.begin(), ::tolower);
+                        if (!host_in_scope(h, domain)) continue;
                         auto& dh = result.hosts[h];
                         dh.hostname = h;
                         dh.sources.insert(DiscoverySource::ActiveZoneTransfer);
@@ -2063,11 +2156,6 @@ DnsEnumResult run_dns_enum(const std::string& domain, const DnsEnumOptions& opts
             }
         }
 
-        // 5. Email security + DNSSEC + SRV + TLSA — each its own batched wave.
-        //    Skipped wholesale on interrupt: individually each collector's
-        //    own dns_query_batch()/batch_with_retry() call would already bail
-        //    out fast, but there's no reason to even build+launch six more
-        //    waves of queries once a Ctrl+C has already been seen.
         if (!dns_enum_interrupted()) {
             collect_email_security_batched(domain, servers, opts.timeout_ms, opts.retries,
                                             opts.active_concurrency, opts.extra_dkim_selectors,
@@ -2102,7 +2190,6 @@ DnsEnumResult run_dns_enum(const std::string& domain, const DnsEnumOptions& opts
     if (opts.do_passive && !dns_enum_interrupted()) {
         auto t0 = std::chrono::steady_clock::now();
 
-        // Fire every HTTP-based passive source concurrently in one wave.
         std::vector<ParallelFetchRequest> reqs;
         if (opts.query_crtsh)
             reqs.push_back({"crtsh", "https://crt.sh/?q=%25." + domain + "&output=json"});
@@ -2151,7 +2238,7 @@ DnsEnumResult run_dns_enum(const std::string& domain, const DnsEnumOptions& opts
                 else if (r.tag == "rapiddns") parse_rapiddns(domain, r.body, result.hosts, found);
                 else if (r.tag == "otx") parse_otx(domain, r.body, result.hosts, found);
                 else if (r.tag == "urlscan") parse_urlscan(domain, r.body, result.hosts, found);
-            } catch (...) { /* best-effort per source */ }
+            } catch (...) {  }
 
             st.ok = true;
             st.items_found = found;
@@ -2225,14 +2312,6 @@ DnsEnumResult run_dns_enum(const std::string& domain, const DnsEnumOptions& opts
             std::chrono::steady_clock::now() - t0);
     }
     if (opts.do_active && !dns_enum_interrupted()) {
-        // Resolve every host discovered passively (crt.sh, certspotter, wayback,
-        // rapiddns, dork, ...) that came back with no address at all. Sources
-        // like hackertarget/OTX embed an IP straight from their own cached
-        // answer, which is only ever as fresh/accurate as their last crawl —
-        // we don't touch those. For anything with an empty `ips` set we do a
-        // real, current lookup ourselves through the same concurrent/vectorized
-        // batch resolver used everywhere else in this file, rather than
-        // reporting a subdomain the report can't back up with a live address.
         {
             std::vector<AsyncDnsJob> resolve_jobs;
             resolve_jobs.reserve(result.hosts.size() * 2);
@@ -2245,33 +2324,23 @@ DnsEnumResult run_dns_enum(const std::string& domain, const DnsEnumOptions& opts
                 auto resolved = dns_query_batch(resolve_jobs, servers, opts.timeout_ms,
                                                  opts.active_concurrency, opts.use_edns0);
 
-                // Track, per hostname, whether the resolver gave a real, positive
-                // answer for it (this covers a definitive NXDOMAIN too — see the
-                // `answered` semantics on AsyncDnsResult) versus never getting a
-                // usable reply at all (timeout / unreachable server).
                 std::unordered_set<std::string> got_authoritative_reply;
+                std::unordered_set<std::string> has_cname;
                 for (auto& res : resolved) {
                     auto it = result.hosts.find(res.tag);
                     if (it == result.hosts.end()) continue;
-                    for (auto& rec : res.records)
+                    for (auto& rec : res.records) {
                         if (rec.type == DnsRRType::A || rec.type == DnsRRType::AAAA)
                             it->second.ips.insert(rec.value);
+                        else if (rec.type == DnsRRType::CNAME)
+                            has_cname.insert(res.tag);
+                    }
                     if (res.answered) got_authoritative_reply.insert(res.tag);
                 }
 
-                // A name a nameserver positively answered for — even with a bare
-                // NXDOMAIN — but that never produced an address record does not
-                // currently exist. Passive sources (crt.sh SANs, urlscan, dork
-                // hits, wayback URLs, altdns-style guesses baked into a wordlist)
-                // can surface names that were never actually provisioned, so drop
-                // those confirmed-dead entries instead of listing them as
-                // "unresolved", which would wrongly suggest we just haven't
-                // checked yet or hit a transient failure. Anything that never got
-                // an authoritative reply at all (real timeout / unreachable
-                // resolver) is left in place — we genuinely don't know its state.
                 for (auto& tag : got_authoritative_reply) {
                     auto it = result.hosts.find(tag);
-                    if (it != result.hosts.end() && it->second.ips.empty())
+                    if (it != result.hosts.end() && it->second.ips.empty() && !has_cname.count(tag))
                         result.hosts.erase(it);
                 }
             }
@@ -2338,8 +2407,14 @@ namespace {
 std::string sanitize_echo(const std::string& s) {
     std::string out;
     out.reserve(s.size());
-    for (unsigned char c : s) {
-        out += (c < 0x20 || c == 0x7F) ? '?' : static_cast<char>(c);
+    for (size_t i = 0; i < s.size(); ++i) {
+        unsigned char c = static_cast<unsigned char>(s[i]);
+        if (c < 0x20 || c == 0x7F) { out += '?'; continue; }
+        if (c == 0xC2 && i + 1 < s.size()) {
+            unsigned char d = static_cast<unsigned char>(s[i + 1]);
+            if (d >= 0x80 && d <= 0x9F) { out += '?'; ++i; continue; }
+        }
+        out += static_cast<char>(c);
     }
     return out;
 }
@@ -2347,9 +2422,6 @@ std::string sanitize_echo(const std::string& s) {
 }
 
 namespace {
-
-// ---- small local helpers for the compact report (kept file-local so they
-// can't collide with anything else in the binary) -----------------------
 
 std::string report_date_only(const std::string& iso) {
     auto pos = iso.find('T');
@@ -2376,9 +2448,12 @@ void report_section(const std::string& title) {
                << std::string(72, '-') << "\n";
 }
 
-void report_columns(const std::vector<std::string>& names, const std::string& fg = "",
+void report_columns(const std::vector<std::string>& names_in, const std::string& fg = "",
                      size_t max_cols = 4, size_t gap = 2, size_t width_cap = 30) {
-    if (names.empty()) return;
+    if (names_in.empty()) return;
+    std::vector<std::string> names;
+    names.reserve(names_in.size());
+    for (auto& n : names_in) names.push_back(sanitize_echo(n));
     size_t cols = std::max<size_t>(1, std::min(max_cols, names.size()));
 
     std::vector<size_t> col_width(cols, 0);
@@ -2400,33 +2475,61 @@ void report_columns(const std::vector<std::string>& names, const std::string& fg
 }
 
 int report_mx_priority(const std::string& value) {
-    // value is rendered as "<priority> <target>"
     try { return std::stoi(value); } catch (...) { return 0; }
 }
 
-} // namespace
+}
+
+namespace {
+
+void run_stage2_followups(DnsEnumResult& r, const DnsEnumOptions& opts,
+                           const std::unordered_set<std::string>& hosts_before) {
+    if (!opts.do_active || dns_enum_interrupted()) return;
+
+    std::unordered_map<std::string, DiscoveredHost> fresh;
+    for (auto& [name, h] : r.hosts)
+        if (!hosts_before.count(name)) fresh.emplace(name, h);
+    if (fresh.empty()) return;
+
+    auto servers = active_server_list();
+    if (opts.check_takeovers)
+        check_takeovers(fresh, servers, opts.timeout_ms, r.takeover_findings);
+
+    if ((opts.ptr_sweep_self || opts.ptr_sweep_prefix) && !dns_enum_interrupted()) {
+        std::unordered_set<std::string> known_ips;
+        for (auto& [name, h] : r.hosts)
+            if (hosts_before.count(name)) for (auto& ip : h.ips) known_ips.insert(ip);
+        for (auto& rec : r.records)
+            if (rec.type == DnsRRType::A || rec.type == DnsRRType::AAAA) known_ips.insert(rec.value);
+
+        std::unordered_set<std::string> new_ips;
+        for (auto& [name, h] : fresh)
+            for (auto& ip : h.ips) if (!known_ips.count(ip)) new_ips.insert(ip);
+
+        if (!new_ips.empty()) {
+            PtrSweepResult extra;
+            run_ptr_sweep(new_ips, opts.ptr_sweep_prefix, opts.ptr_sweep_max_hosts, servers,
+                          opts.timeout_ms, opts.active_concurrency, opts.use_edns0, extra);
+            r.ptr_sweep.attempted = true;
+            r.ptr_sweep.hosts_checked += extra.hosts_checked;
+            if (!extra.prefix_swept.empty())
+                r.ptr_sweep.prefix_swept += (r.ptr_sweep.prefix_swept.empty() ? "" : ", ") + extra.prefix_swept;
+            r.ptr_sweep.ptrs.insert(r.ptr_sweep.ptrs.end(), extra.ptrs.begin(), extra.ptrs.end());
+        }
+    }
+}
+
+}
 
 void print_dns_enum_result(const DnsEnumResult& r_in, const DnsEnumOptions& opts) {
-    // Work on a local mutable copy. Previously stage 2 was fetched and
-    // merged at the very END of this function (see the trailing block
-    // below) — but the CLI's normal call path is run_dns_enum() followed
-    // directly by print_dns_enum_result(), not run_dns_enum_two_stage().
-    // That meant every real run printed APEX/EMAIL/.../SUBDOMAINS/STATISTICS
-    // using stage-1-only data first, THEN made the slow stage 2 HTTP calls,
-    // THEN printed a second "STAGE 2" section — a visible two-part report
-    // instead of one combined pass, and the SUBDOMAINS count/grid never
-    // included stage 2's finds at all (only the later, separate section did).
-    //
-    // Fetching + merging stage 2 here, before any section is printed, means
-    // SUBDOMAINS below reflects the true combined unique count/grid, and
-    // both call sites (direct CLI use and run_dns_enum_two_stage(), which
-    // already merges stage 2 into r_in before calling this function) behave
-    // identically: if stage 2 was already attempted, this is a no-op.
     DnsEnumResult r = r_in;
     if (opts.run_stage2 && !r.stage2.attempted && !dns_enum_interrupted()) {
+        std::unordered_set<std::string> hosts_before;
+        for (auto& [name, h] : r.hosts) hosts_before.insert(name);
         r.stage2 = run_stage2_subdomain_enum(r.domain, opts.stage2_timeout_ms, &r.hosts,
                                               opts.active_concurrency, opts.use_edns0,
                                               opts.retries);
+        run_stage2_followups(r, opts, hosts_before);
     }
 
     auto flag = [](bool b) { return b ? (color::green + "Yes" + color::reset)
@@ -2435,12 +2538,11 @@ void print_dns_enum_result(const DnsEnumResult& r_in, const DnsEnumOptions& opts
     std::cout << "\n" << color::bold << color::cyan << "DNS ENUMERATION: " << color::reset
                << color::white << r.domain << color::reset << "\n";
 
-    // ---- Apex records -----------------------------------------------
     report_section("APEX RECORDS");
     std::vector<std::string> ns_names;
     std::vector<std::string> mx_values;
     for (auto& rec : r.records) {
-        if (rec.source.rfind("axfr", 0) == 0) continue; // shown separately
+        if (rec.source.rfind("axfr", 0) == 0) continue;
         if (rec.type == DnsRRType::NS) { ns_names.push_back(rec.value); continue; }
         if (rec.type == DnsRRType::MX) { mx_values.push_back(rec.value); continue; }
     }
@@ -2462,21 +2564,20 @@ void print_dns_enum_result(const DnsEnumResult& r_in, const DnsEnumOptions& opts
     }
     if (!ns_names.empty()) {
         std::cout << color::yellow << std::left << std::setw(8) << "NS" << color::reset << ": ";
-        for (size_t i = 0; i < ns_names.size(); ++i) std::cout << (i ? ", " : "") << ns_names[i];
+        for (size_t i = 0; i < ns_names.size(); ++i) std::cout << (i ? ", " : "") << sanitize_echo(ns_names[i]);
         std::cout << "\n";
     }
     if (!mx_values.empty()) {
         std::cout << color::yellow << std::left << std::setw(8) << "MX" << color::reset << ": ";
-        for (size_t i = 0; i < mx_values.size(); ++i) std::cout << (i ? ", " : "") << mx_values[i];
+        for (size_t i = 0; i < mx_values.size(); ++i) std::cout << (i ? ", " : "") << sanitize_echo(mx_values[i]);
         std::cout << "\n";
     }
 
     if (r.wildcard_dns) {
         std::cout << "\n" << color::bold << color::yellow << "WILDCARD DETECTED: " << color::reset
-                   << "*." << r.domain << " -> " << r.wildcard_ip_sample << "\n";
+                   << "*." << r.domain << " -> " << sanitize_echo(r.wildcard_ip_sample) << "\n";
     }
 
-    // ---- Email security -----------------------------------------------
     report_section("EMAIL SECURITY");
     std::cout << "SPF      : " << flag(r.mail_security.has_spf);
     if (r.mail_security.has_spf) {
@@ -2496,7 +2597,6 @@ void print_dns_enum_result(const DnsEnumResult& r_in, const DnsEnumOptions& opts
                << "\nMTA-STS  : " << flag(r.mail_security.has_mta_sts_dns)
                << "\nTLS-RPT  : " << flag(r.mail_security.has_tls_rpt) << "\n";
 
-    // ---- DNSSEC ---------------------------------------------------------
     report_section("DNSSEC");
     std::cout << "DNSKEY   : " << flag(r.dnssec.dnskey_present)
                << "\nRRSIG    : " << flag(r.dnssec.rrsig_seen)
@@ -2508,30 +2608,28 @@ void print_dns_enum_result(const DnsEnumResult& r_in, const DnsEnumOptions& opts
         std::cout << "NSEC walk: " << r.nsec_walk.names_from_bitmap_gaps.size() << " name(s) discovered"
                    << (r.nsec_walk.wrapped ? " (full loop)" : "") << "\n";
 
-    // ---- WHOIS ------------------------------------------------------------
     if (r.domain_whois.found) {
         report_section("WHOIS");
-        std::cout << "Registrar   " << r.domain_whois.registrar << "\n"
-                   << "Created     " << report_date_only(r.domain_whois.created) << "\n"
-                   << "Updated     " << report_date_only(r.domain_whois.updated) << "\n"
-                   << "Expires     " << report_date_only(r.domain_whois.expires) << "\n";
+        std::cout << "Registrar   " << sanitize_echo(r.domain_whois.registrar) << "\n"
+                   << "Created     " << sanitize_echo(report_date_only(r.domain_whois.created)) << "\n"
+                   << "Updated     " << sanitize_echo(report_date_only(r.domain_whois.updated)) << "\n"
+                   << "Expires     " << sanitize_echo(report_date_only(r.domain_whois.expires)) << "\n";
     }
 
-    // ---- Infrastructure (grouped by ASN) -----------------------------------
     if (!r.asn_lookups.empty()) {
-        std::map<std::string, std::string> asn_name;   // asn -> as_name (first seen)
+        std::map<std::string, std::string> asn_name;
         std::map<std::string, std::vector<const AsnInfo*>> by_asn;
         for (auto& a : r.asn_lookups) {
             by_asn[a.asn].push_back(&a);
             if (!asn_name.count(a.asn)) asn_name[a.asn] = a.as_name;
         }
         for (auto& [asn, items] : by_asn) {
-            report_section("INFRASTRUCTURE (AS" + asn + (asn_name[asn].empty() ? "" : (" - " + asn_name[asn])) + ")");
+            report_section("INFRASTRUCTURE (AS" + sanitize_echo(asn) + (asn_name[asn].empty() ? "" : (" - " + sanitize_echo(asn_name[asn]))) + ")");
             for (auto* a : items) {
-                std::cout << a->ip << std::string(a->ip.size() < 16 ? 16 - a->ip.size() : 2, ' ');
+                std::cout << sanitize_echo(a->ip) << std::string(a->ip.size() < 16 ? 16 - a->ip.size() : 2, ' ');
                 if (!a->prefix.empty()) {
-                    std::cout << "(" << a->prefix;
-                    if (!a->country.empty()) std::cout << ", " << a->country;
+                    std::cout << "(" << sanitize_echo(a->prefix);
+                    if (!a->country.empty()) std::cout << ", " << sanitize_echo(a->country);
                     std::cout << ")";
                 }
                 std::cout << "\n";
@@ -2540,15 +2638,14 @@ void print_dns_enum_result(const DnsEnumResult& r_in, const DnsEnumOptions& opts
         if (!r.sibling_prefixes.empty()) {
             std::cout << color::dim << "Sibling prefixes: ";
             for (size_t i = 0; i < r.sibling_prefixes.size(); ++i)
-                std::cout << (i ? ", " : "") << "AS" << r.sibling_prefixes[i].asn << " " << r.sibling_prefixes[i].prefix;
+                std::cout << (i ? ", " : "") << "AS" << sanitize_echo(r.sibling_prefixes[i].asn) << " " << sanitize_echo(r.sibling_prefixes[i].prefix);
             std::cout << color::reset << "\n";
         }
     }
 
-    // ---- Subdomains, grouped by resolved IP --------------------------------
     report_section("SUBDOMAINS (" + std::to_string(r.hosts.size()) + " unique)");
     {
-        std::map<std::string, std::vector<std::string>> by_ip;   // ip -> hostnames
+        std::map<std::string, std::vector<std::string>> by_ip;
         std::vector<std::string> unresolved;
         for (auto& [name, h] : r.hosts) {
             if (h.ips.empty()) { unresolved.push_back(name); continue; }
@@ -2560,7 +2657,7 @@ void print_dns_enum_result(const DnsEnumResult& r_in, const DnsEnumOptions& opts
         });
         for (auto& [ip, names] : groups) {
             std::sort(names.begin(), names.end());
-            std::cout << color::bold << "IP: " << color::reset << color::cyan << ip << color::reset
+            std::cout << color::bold << "IP: " << color::reset << color::cyan << sanitize_echo(ip) << color::reset
                        << " (" << names.size() << (names.size() == 1 ? " host)" : " hosts)") << "\n";
             report_columns(names, color::yellow);
             std::cout << "\n";
@@ -2573,39 +2670,35 @@ void print_dns_enum_result(const DnsEnumResult& r_in, const DnsEnumOptions& opts
         }
     }
 
-    // ---- Takeovers (always shown in full — this is the highest-severity
-    // finding this scan can produce, never summarize it away) --------------
     if (!r.takeover_findings.empty()) {
         report_section("POSSIBLE SUBDOMAIN TAKEOVERS");
         for (auto& f : r.takeover_findings) {
-            std::cout << color::red << color::bold << f.hostname << color::reset
-                       << " -> " << f.matched_service
+            std::cout << color::red << color::bold << sanitize_echo(f.hostname) << color::reset
+                       << " -> " << sanitize_echo(f.matched_service)
                        << (f.http_confirmed ? (color::red + "  [HTTP-CONFIRMED]" + color::reset)
                                              : (color::dim + "  [unconfirmed]" + color::reset)) << "\n";
             std::cout << "  chain: ";
-            for (size_t i = 0; i < f.cname_chain.size(); ++i) std::cout << (i ? " -> " : "") << f.cname_chain[i];
+            for (size_t i = 0; i < f.cname_chain.size(); ++i) std::cout << (i ? " -> " : "") << sanitize_echo(f.cname_chain[i]);
             std::cout << "\n";
         }
     }
 
-    // ---- Compact one-liners for the less commonly relevant findings -------
     if (!r.srv_findings.empty() || !r.tlsa_findings.empty() || !r.sshfp_findings.empty()) {
         report_section("SERVICE RECORDS");
         for (auto& s : r.srv_findings)
-            std::cout << "SRV   " << s.service << " -> " << s.target << ":" << s.port
+            std::cout << "SRV   " << sanitize_echo(s.service) << " -> " << sanitize_echo(s.target) << ":" << s.port
                        << color::dim << " (prio=" << s.priority << ")" << color::reset << "\n";
         for (auto& t : r.tlsa_findings)
-            std::cout << "TLSA  " << t.service << " usage=" << (int)t.cert_usage << "\n";
+            std::cout << "TLSA  " << sanitize_echo(t.service) << " usage=" << (int)t.cert_usage << "\n";
         for (auto& f : r.sshfp_findings)
             std::cout << "SSHFP algo=" << (int)f.algorithm << " " << f.fingerprint_hex << "\n";
     }
 
     if (!r.dork_hits.empty()) {
         report_section("GOOGLE DORK HITS");
-        for (auto& h : r.dork_hits) std::cout << "[" << h.query << "] " << h.title << " - " << h.url << "\n";
+        for (auto& h : r.dork_hits) std::cout << "[" << sanitize_echo(h.query) << "] " << sanitize_echo(h.title) << " - " << sanitize_echo(h.url) << "\n";
     }
 
-    // ---- Zone transfer ------------------------------------------------------
     if (!r.axfr_attempts.empty()) {
         report_section("ZONE TRANSFER (AXFR)");
         size_t succeeded = 0;
@@ -2616,21 +2709,20 @@ void print_dns_enum_result(const DnsEnumResult& r_in, const DnsEnumOptions& opts
             for (auto& a : r.axfr_attempts) {
                 if (a.succeeded)
                     std::cout << color::red << color::bold << "SUCCEEDED" << color::reset << " against "
-                               << a.ns_host << " (" << a.ns_ip << ") - " << a.records_pulled
+                               << sanitize_echo(a.ns_host) << " (" << sanitize_echo(a.ns_ip) << ") - " << a.records_pulled
                                << " records pulled. Full zone contents exposed.\n";
                 else
-                    std::cout << color::green << "refused" << color::reset << "  " << a.ns_host
-                               << " (" << a.ns_ip << ")\n";
+                    std::cout << color::green << "refused" << color::reset << "  " << sanitize_echo(a.ns_host)
+                               << " (" << sanitize_echo(a.ns_ip) << ")\n";
             }
         }
     }
 
     if (!r.ptr_sweep.ptrs.empty() && opts.verbose) {
         report_section("REVERSE PTR SWEEP");
-        for (auto& [ip, name] : r.ptr_sweep.ptrs) std::cout << ip << " -> " << name << "\n";
+        for (auto& [ip, name] : r.ptr_sweep.ptrs) std::cout << sanitize_echo(ip) << " -> " << sanitize_echo(name) << "\n";
     }
 
-    // ---- Statistics -----------------------------------------------------
     report_section("STATISTICS");
     std::unordered_set<std::string> unique_ips;
     for (auto& [name, h] : r.hosts) for (auto& ip : h.ips) unique_ips.insert(ip);
@@ -2656,16 +2748,8 @@ void print_dns_enum_result(const DnsEnumResult& r_in, const DnsEnumOptions& opts
     std::cout << std::left << std::setw(18) << "Active Phase" << ": " << r.active_duration.count() << "ms\n"
                << std::left << std::setw(18) << "Passive Phase" << ": " << report_thousands(r.passive_duration.count()) << "ms\n";
 
-    // ---- Stage 2: passive subdomain sources (ip.thc.org / subdomain.center
-    // / domainee.dev) --------------------------------------------------
-    // By this point r.stage2 is always populated and already merged into
-    // r.hosts (either by the block at the top of this function, or by the
-    // caller via run_dns_enum_two_stage() before it called us) — so
-    // SUBDOMAINS above already reflects the combined finds. Only the source
-    // status + timing need printing here; the subdomain grid itself would
-    // just repeat what SUBDOMAINS already showed.
     if (opts.run_stage2)
-        print_stage2_subdomain_result(r.stage2, /*show_subdomain_list=*/false);
+        print_stage2_subdomain_result(r.stage2, false);
 }
 
 bool save_dns_enum_result(const DnsEnumResult& r, const std::string& path) {
@@ -2813,26 +2897,20 @@ bool save_dns_enum_result(const DnsEnumResult& r, const std::string& path) {
                                   {"detail", s.detail}, {"items_found", s.items_found}});
     j["stage2"]["source_status"] = stage2_status;
 
+    std::string text;
+    try {
+        text = j.dump(2, ' ', false, json::error_handler_t::replace);
+    } catch (const std::exception&) {
+        return false;
+    }
     std::ofstream out(path);
     if (!out) return false;
-    out << j.dump(2);
+    out << text;
     return true;
 }
 
-// =======================================================================
-// Stage 2 — passive subdomain sources reproduced from sub.cpp
-// (ip.thc.org, api.subdomain.center, api.domainee.dev). Uses the same
-// libcurl plumbing as the rest of this file (curl_write_cb, the
-// shiv-dns-enum/1.0 UA, TLS verification) instead of sub.cpp's raw-socket
-// reproducer — this is the "real" integration, sub.cpp was just the
-// standalone repro used to nail down each source's request shape.
-// =======================================================================
-
 namespace {
 
-// Same as http_get() above but with optional extra request headers
-// (subdomain.center wants a Referer/Origin or it can 403). Kept local to
-// this stage since it's the only caller that needs custom headers.
 struct Stage2FetchResult {
     bool ok = false;
     long http_code = 0;
@@ -2863,6 +2941,7 @@ Stage2FetchResult stage2_http_get(const std::string& url,
     curl_easy_setopt(curl, CURLOPT_USERAGENT, "shiv-dns-enum/1.0");
     curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);
     curl_apply_abort_on_interrupt(curl);
+    curl_restrict_protocols(curl);
     if (hdr_list) curl_easy_setopt(curl, CURLOPT_HTTPHEADER, hdr_list);
 
     CURLcode rc = curl_easy_perform(curl);
@@ -2878,9 +2957,6 @@ Stage2FetchResult stage2_http_get(const std::string& url,
     return out;
 }
 
-// ---- per-source parsers (mirrors parse_thcip/parse_subdomain_center/
-// parse_domainee in sub.cpp exactly) ------------------------------------
-
 std::vector<std::string> stage2_parse_thcip(const std::string& body) {
     std::vector<std::string> out;
     std::istringstream ss(body);
@@ -2889,7 +2965,7 @@ std::vector<std::string> stage2_parse_thcip(const std::string& body) {
         while (!line.empty() && (line.back() == '\r' || line.back() == ' ' || line.back() == '\t'))
             line.pop_back();
         if (line.empty()) continue;
-        if (line.rfind(";;", 0) == 0) continue; // metadata/comment lines
+        if (line.rfind(";;", 0) == 0) continue;
         out.push_back(line);
     }
     return out;
@@ -2906,10 +2982,17 @@ std::vector<std::string> stage2_parse_subdomain_center(const std::string& body) 
 std::vector<std::string> stage2_parse_domainee(const std::string& body) {
     std::vector<std::string> out;
     json j = json::parse(body, nullptr, false);
-    if (j.is_discarded() || j.value("ok", false) != true) return out;
-    if (!j.contains("data") || !j["data"].contains("subdomains")) return out;
-    for (auto& e : j["data"]["subdomains"])
-        if (e.contains("host")) out.push_back(e["host"].get<std::string>());
+    if (j.is_discarded() || !j.is_object()) return out;
+    auto ok = j.find("ok");
+    if (ok == j.end() || !ok->is_boolean() || !ok->get<bool>()) return out;
+    auto data = j.find("data");
+    if (data == j.end() || !data->is_object()) return out;
+    auto subs = data->find("subdomains");
+    if (subs == data->end() || !subs->is_array()) return out;
+    for (const auto& e : *subs) {
+        std::string host = json_get_string(e, "host");
+        if (!host.empty()) out.push_back(std::move(host));
+    }
     return out;
 }
 
@@ -2920,17 +3003,17 @@ std::string stage2_normalize(std::string h) {
 }
 
 bool stage2_in_scope(const std::string& normalized, const std::string& domain) {
-    if (normalized.size() < domain.size()) return false;
-    return normalized.compare(normalized.size() - domain.size(), domain.size(), domain) == 0;
+    return host_in_scope(normalized, domain);
 }
 
-} // namespace
+}
 
 Stage2SubdomainResult run_stage2_subdomain_enum(const std::string& domain, int timeout_ms,
                                                  std::unordered_map<std::string, DiscoveredHost>* merge_into,
                                                  int resolve_concurrency, bool use_edns0, int retries) {
     Stage2SubdomainResult result;
     result.attempted = true;
+    if (!valid_domain_name(domain)) return result;
     auto t0 = std::chrono::steady_clock::now();
 
     struct SourceDef {
@@ -2962,7 +3045,14 @@ Stage2SubdomainResult run_stage2_subdomain_enum(const std::string& domain, int t
             continue;
         }
 
-        auto found = src.parser(r.body);
+        std::vector<std::string> found;
+        try {
+            found = src.parser(r.body);
+        } catch (const std::exception&) {
+            st.detail = "unexpected response format";
+            result.source_status.push_back(std::move(st));
+            continue;
+        }
         size_t added = 0;
         for (auto& raw : found) {
             std::string norm = stage2_normalize(raw);
@@ -2989,17 +3079,6 @@ Stage2SubdomainResult run_stage2_subdomain_enum(const std::string& domain, int t
     result.duration = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now() - t0);
 
-    // ---- Resolve every unique hostname to its A/AAAA address(es) ----------
-    // Same vectorized/batched async engine stage 1 uses for brute force +
-    // mutation (dns_query_batch), wrapped in the same batch_with_retry()
-    // stage 1's apex/DNSSEC/DKIM/SRV/TLSA sweeps use — one concurrent wave of
-    // queries instead of a blocking round trip per hostname, PLUS a re-issue
-    // pass for anything that didn't answer the first time. At 300-500+ names
-    // fired at once, some UDP loss against public resolvers is normal; a
-    // single unretried pass was misreporting plenty of genuinely-live hosts
-    // (confirmed via manual nslookup) as unresolved. Stage 1's own passive
-    // resolve step has this same single-shot gap, it just runs against much
-    // smaller sets where the loss rarely shows up.
     if (!result.hostnames.empty() && !dns_enum_interrupted()) {
         auto t1 = std::chrono::steady_clock::now();
         auto servers = active_server_list();
@@ -3014,24 +3093,18 @@ Stage2SubdomainResult run_stage2_subdomain_enum(const std::string& domain, int t
         auto resolved = batch_with_retry(resolve_jobs, servers, timeout_ms,
                                           retries, resolve_concurrency, use_edns0);
 
-        // Track which names got a real, positive/definitive answer (covers a
-        // bare NXDOMAIN too — see AsyncDnsResult::answered) versus never
-        // getting a usable reply at all (timeout / unreachable resolver).
         std::unordered_set<std::string> got_authoritative_reply;
+        std::unordered_set<std::string> has_cname;
         for (auto& r : resolved) {
             if (r.answered) got_authoritative_reply.insert(r.tag);
-            for (auto& rec : r.records)
+            for (auto& rec : r.records) {
                 if (rec.type == DnsRRType::A || rec.type == DnsRRType::AAAA)
                     result.host_ips[r.tag].insert(rec.value);
+                else if (rec.type == DnsRRType::CNAME)
+                    has_cname.insert(r.tag);
+            }
         }
 
-        // A name a nameserver positively answered for but that never produced
-        // an address record does not currently exist — these passive sources
-        // (subdomain.center, domainee.dev, thc.org) routinely surface names
-        // that were never actually provisioned. Drop those confirmed-dead
-        // entries instead of listing them as unresolved, mirroring stage 1's
-        // post-passive resolve step. Anything that never got an authoritative
-        // reply at all is genuinely unknown and kept in result.unresolved.
         std::vector<std::string> survivors;
         std::unordered_set<std::string> confirmed_dead;
         survivors.reserve(result.hostnames.size());
@@ -3039,11 +3112,13 @@ Stage2SubdomainResult run_stage2_subdomain_enum(const std::string& domain, int t
             bool has_addr = result.host_ips.count(name) && !result.host_ips[name].empty();
             if (has_addr) {
                 survivors.push_back(name);
+            } else if (has_cname.count(name)) {
+                survivors.push_back(name);
             } else if (!got_authoritative_reply.count(name)) {
                 result.unresolved.push_back(name);
                 survivors.push_back(name);
             } else {
-                confirmed_dead.insert(name); // authoritative reply, no address -> dropped
+                confirmed_dead.insert(name);
             }
         }
         result.hostnames = std::move(survivors);
@@ -3057,10 +3132,6 @@ Stage2SubdomainResult run_stage2_subdomain_enum(const std::string& domain, int t
                 if (ips_it != result.host_ips.end())
                     it->second.ips.insert(ips_it->second.begin(), ips_it->second.end());
             }
-            // Drop confirmed-dead names from the shared map too, same as
-            // stage 1's post-passive resolve step — but only when nothing
-            // else (AXFR, brute force, another passive source) already gave
-            // this hostname a real address; ips.empty() guards that.
             for (auto& name : confirmed_dead) {
                 auto it = merge_into->find(name);
                 if (it != merge_into->end() && it->second.ips.empty())
@@ -3085,17 +3156,7 @@ void print_stage2_subdomain_result(const Stage2SubdomainResult& r, bool show_sub
         else      std::cout << color::dim << s.detail << color::reset << "\n";
     }
 
-    // show_subdomain_list is false when the caller already merged these
-    // hosts into the combined SUBDOMAINS section above (run_dns_enum_two_stage
-    // does this before calling print_dns_enum_result) — printing the grid
-    // again here would just repeat the same hostnames a second time under a
-    // separate "STAGE 2" heading. Only the standalone fallback path (stage 2
-    // run without a hosts map to merge into) needs this grid to make the
-    // finds visible at all.
     if (show_subdomain_list) {
-        // ---- Subdomains, grouped by resolved IP — same layout as stage 1's
-        // SUBDOMAINS section (report_columns), just fed from host_ips instead
-        // of DiscoveredHost::ips. -----------------------------------------------
         std::cout << "\n" << color::bold << r.hostnames.size() << color::reset
                    << " unique in-scope subdomain(s) from stage 2";
         if (!r.host_ips.empty()) {
@@ -3105,7 +3166,7 @@ void print_stage2_subdomain_result(const Stage2SubdomainResult& r, bool show_sub
         }
         std::cout << ":\n";
 
-        std::map<std::string, std::vector<std::string>> by_ip;   // ip -> hostnames
+        std::map<std::string, std::vector<std::string>> by_ip;
         for (auto& name : r.hostnames) {
             auto it = r.host_ips.find(name);
             if (it == r.host_ips.end()) continue;
@@ -3117,7 +3178,7 @@ void print_stage2_subdomain_result(const Stage2SubdomainResult& r, bool show_sub
         });
         for (auto& [ip, names] : groups) {
             std::sort(names.begin(), names.end());
-            std::cout << color::bold << "IP: " << color::reset << color::cyan << ip << color::reset
+            std::cout << color::bold << "IP: " << color::reset << color::cyan << sanitize_echo(ip) << color::reset
                        << " (" << names.size() << (names.size() == 1 ? " host)" : " hosts)") << "\n";
             report_columns(names, color::yellow);
             std::cout << "\n";
@@ -3137,13 +3198,16 @@ void print_stage2_subdomain_result(const Stage2SubdomainResult& r, bool show_sub
 }
 
 DnsEnumResult run_dns_enum_two_stage(const std::string& domain, const DnsEnumOptions& opts) {
-    // ---- Stage 1: the existing full active+passive dns enum pass ----
     DnsEnumResult result = run_dns_enum(domain, opts);
 
-    if (opts.run_stage2 && !dns_enum_interrupted())
+    if (opts.run_stage2 && !dns_enum_interrupted()) {
+        std::unordered_set<std::string> hosts_before;
+        for (auto& [name, h] : result.hosts) hosts_before.insert(name);
         result.stage2 = run_stage2_subdomain_enum(domain, opts.stage2_timeout_ms, &result.hosts,
                                                    opts.active_concurrency, opts.use_edns0,
                                                    opts.retries);
+        run_stage2_followups(result, opts, hosts_before);
+    }
 
     if (opts.verbose)
         print_dns_enum_result(result, opts);

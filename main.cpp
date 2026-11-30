@@ -8,6 +8,7 @@
 #include "icmp_ping.hpp"
 #include "traceroute.hpp"
 #include "probe.hpp"
+#include "ndp.hpp"
 #include "async_io.hpp"
 #include "netns_split.hpp"
 #include "net_capture.hpp"
@@ -45,7 +46,7 @@
 #include "dns_enum.hpp"
 #include "ssl_enum.hpp"
 #include "discover.hpp"
-
+#include "lan.hpp"
 
 namespace color {
     const std::string reset   = "\033[0m";
@@ -133,10 +134,20 @@ int main(int argc, char *argv[]) {
     mallopt(M_TOP_PAD, 4 << 20);
     std::streambuf* teeOut_orig = std::cout.rdbuf();
     std::streambuf* teeErr_orig = std::cerr.rdbuf();
-    TeeBuf teeOut(teeOut_orig);
-    TeeBuf teeErr(teeErr_orig);
+    bool want_capture = false;
+    for (int i = 1; i < argc; ++i)
+        if (std::string(argv[i]) == "-o") { want_capture = true; break; }
+    TeeBuf teeOut(teeOut_orig, want_capture);
+    TeeBuf teeErr(teeErr_orig, want_capture);
     std::cout.rdbuf(&teeOut);
     std::cerr.rdbuf(&teeErr);
+    std::cout.rdbuf(&teeOut);
+    std::cerr.rdbuf(&teeErr);
+
+    struct StreamRestore {
+        std::streambuf* o; std::streambuf* e;
+        ~StreamRestore() { std::cout.rdbuf(o); std::cerr.rdbuf(e); }
+    } stream_restore{teeOut_orig, teeErr_orig};
 
     load_mac_vendors("/usr/share/shiv/mac-vendors.txt");
     load_ip_range_databases(
@@ -192,11 +203,17 @@ int main(int argc, char *argv[]) {
     if (!SignalRegistrar::register_signals(&sa)) {
         return 1;
     }
+    {
+        struct sigaction old_hup;
+        if (sigaction(SIGHUP, nullptr, &old_hup) == 0 && old_hup.sa_handler != SIG_IGN) {
+            sigaction(SIGHUP, &sa, nullptr);
+        }
+    }
 
     {
         struct rlimit memlock_limit{};
         if (getrlimit(RLIMIT_MEMLOCK, &memlock_limit) == 0) {
-            constexpr rlim_t DESIRED_MEMLOCK = 64ULL * 1024 * 1024; // 64 MiB
+            constexpr rlim_t DESIRED_MEMLOCK = 64ULL * 1024 * 1024; 
             if (memlock_limit.rlim_cur != RLIM_INFINITY &&
                 memlock_limit.rlim_cur < DESIRED_MEMLOCK) {
                 rlim_t new_soft = (memlock_limit.rlim_max == RLIM_INFINITY)
@@ -213,1558 +230,64 @@ int main(int argc, char *argv[]) {
         }
     }
 
-    struct Config {
-       bool use_badsum = false,badsum_value_set = false,use_partial_badsum = false, fast_scan = true,use_file = true, print_individual_closed_filtered = false,
-            print_filtered_if_few = false, graceful_scan = false,use_manual_tcp_checksum = false,
-            sack_permitted = true, use_custom_data = false, generate_random_data = false,debug_packet = false,use_trial_api = false,expect_domain_for_trial = false,use_shodan_enum = false,
-            force_sqpoll = false;
-       uint16_t custom_badsum_value = 0, manual_tcp_checksum = 0,base_source_port = 0, retry_source_port = 8443, win_size = 0, custom_ip_flags = 0x4000,
-                fixed_ip_id = 0, data_length = 0, nops_count = 0, mss_value = 1460,frag_offset_size  = 8,mtu_size = 0;
-       int user_rcvbuf_size = -1,port_timeout_min_ms = 5,port_timeout_max_ms = 700;
-       uint8_t custom_ttl = 64, window_scale = 7,custom_dscp = 0,custom_ip_tos = 0;SportRangeConfig sport_range_cfg;GsportConfig gsport_cfg;
-       uint32_t seq_num = 0, timestamp_val = generate_tcp_tsval(), timestamp_ecr_custom = 0;
-       bool use_custom_tsval = false;
-       size_t send_uring_depth = 2048, rcv_uring_depth = 0, main_batch_size = 500;
-       bool batch_specified = false;
-       bool debug_rtt = false;
-       int initial_rtt_ms = 290;
-       uint64_t rate_dyn_window_us = 200'000;
-       uint32_t rate_dyn_min = 20, rate_dyn_max = 150;
-       uint64_t batch_delay_dyn_min_us = 0;
-       uint64_t batch_delay_dyn_max_us = 800'000;
-       bool rate_explicit = false, rate_dyn_explicit = false;
-       bool batch_delay_explicit = false, batch_delay_dyn_explicit = false;
-       bool debug_wsn = false;
-       bool debug_ttl = false;
-       bool debug_demux = false;
-       bool debug_strack = false;
-       bool debug_send = false;
-       bool use_ip_tos = false;
-       bool use_fragmentation = false;
-       bool frag_out_of_order = false;
-       uint16_t frag_overlap_bytes = 8;
-       bool frag_overlap = false;
-       bool frag_zof = false; 
-       ScanType scan_type = ScanType::SYN;
-       bool scan_type_specified = false;
-       std::string partial_badsum_type, source_ip, ip_file, port_spec, interface,
-                   output_file, exclude_ports_spec, custom_data, tfo_cookie_str,trial_api_key,
-                   target_spec_display;
-       bool use_split = false;
-       std::string split_iface, split_mac, split_ip, split_gw, split_ip6, split_gw6;
-       bool split_iface_set = false, split_mac_set = false,
-            split_ip_set = false, split_gw_set = false,
-            split_ip6_set = false, split_gw6_set = false;std::string split_conf_path;
-       bool split_conf_set = false;
-       std::vector<int> excluded_ports,parsed_ports;
-       bool use_tfo_cookie = false, tfo_cookie_as_hex = false, tfo_cookie_random = false;
-       uint64_t tfo_cookie_num = 0;
-       size_t tfo_cookie_length = 0;
-       bool    use_tcp_mptcp = false;
-       bool    use_tcp_ao = false;
-       uint8_t tcp_ao_keyid = 1, tcp_ao_rnextkeyid = 1, tcp_ao_mac_len = 12;
-       bool    use_ip_router_alert = false;
-       bool    use_ip_security = false;
-       uint8_t ip_security_classification = 0x01;
-       Ipv6ExtHeaderOptions ipv6_ext_opts;
-       RateConfig rate_config;
-       JitterConfig  jitter_config;
-       BatchDelayConfig batch_delay_config;
-       BandwidthConfig   bandwidth_config;
-       PacketLengthConfig packet_length_config;
-       IpIdMode ip_id_mode  = IpIdMode::RANDOM;
-       bool skip_ping       = false;
-       bool sn_scan         = false;
-       bool sn6_scan        = false;
-       bool traceroute           = false;
-       int  traceroute_max_hops  = 30;
-       int  traceroute_probes    = 3;
-       int  traceroute_timeout_ms = 1000;
-       bool traceroute_no_dns    = false;
-       bool traceroute_no_geo    = false;
-       int  traceroute_ip_version = 4;
-       bool print_grepable  = false;
-       bool enable_version_detection = false;
-       int  sv_timeout_sec         = 3;
-       int  sv_connect_timeout_sec = 0;
-       int  sv_intensity           = 7;
-       bool sv_udp                 = false;
-       bool sv_force_raw           = false;
-       bool sv_force_http          = false;
-       bool sv_force_https         = false;
-       bool sv_tls_verify          = false;
-       bool sv_verbose             = false;
-       std::string sv_save_file, sv_tls_ca_file, sv_tls_ca_path,
-                   sv_tls_cert, sv_tls_key, sv_tls_sni, sv_host_override;
-       EthArpOptions eth_opts;
-       bool dns_enum_enabled = false;
-       bool ssl_enum_enabled = false;
-       bool netradar_enabled = false;
-       int  netradar_duration_ms = 0;     
-       bool netradar_time_specified = false;
-       std::string discover_country;
-       std::string discover_cn;
-       std::string discover_org;
-       bool        discover_owner = false;
-       std::string discover_owner_name;
-       std::string discover_ip;
-       std::string discover_range;
-       std::string discover_asn;
-       bool     deadline_enabled = false;   
-       uint64_t deadline_us      = 0;
-       bool     deadline_retry_aware = false;  
-       bool     debug_timing     = false;  
-   } config;
+    ShivConfig config;
    
     std::vector<std::string> ips;
-    int arg_idx = 1;
-    auto parse_duration_allow_zero = [](const std::string& s, uint64_t& out, const char* opt) -> bool {
-        if (s == "0" || s == "0ms" || s == "0s" || s == "0m") { out = 0; return true; }
-        return parse_duration_to_us(s, out, opt);
-    };
-    auto parse_long_in = [](const std::string& s, const char* opt, long lo, long hi, long& out) -> bool {
-        char* end = nullptr; errno = 0;
-        long v = s.empty() ? 0 : std::strtol(s.c_str(), &end, 10);
-        if (s.empty() || errno != 0 || end == s.c_str() || *end != '\0' || v < lo || v > hi) {
-            std::cerr << opt << ": must be an integer between " << lo << " and " << hi << "\n";
-            return false;
-        }
-        out = v; return true;
-    };
-    auto parse_dbl_in = [](const std::string& s, const char* opt, double lo, double hi, bool lo_excl, double& out) -> bool {
-        char* end = nullptr; errno = 0;
-        double v = s.empty() ? 0.0 : std::strtod(s.c_str(), &end);
-        if (s.empty() || errno != 0 || end == s.c_str() || *end != '\0' || !std::isfinite(v)
-            || v > hi || (lo_excl ? v <= lo : v < lo)) {
-            std::cerr << opt << ": must be a number " << (lo_excl ? "> " : ">= ") << lo << " and <= " << hi << "\n";
-            return false;
-        }
-        out = v; return true;
-    };
+    if (!parse_dns_server_overrides(argc, argv)) return 1;
 
-    auto get_next_arg = [&](int& idx, const std::string& option_name) -> std::string {
-        if (idx + 1 >= argc) {
-            std::cerr << "Option " << option_name << " requires an argument\n";
-            exit(1);
-        }
-        return argv[++idx];
-    };
-    auto sanitize_echo = [](const std::string& s) -> std::string {
-        std::string out;
-        out.reserve(s.size());
-        for (unsigned char c : s) {
-            out += (c < 0x20 || c == 0x7F) ? '?' : static_cast<char>(c);
-        }
-        return out;
-    };
-    
-    for (int i = 1; i < argc; ++i) {
-        if (std::string(argv[i]) != "--dns-servers") continue;
-        if (i + 1 >= argc) {
-            std::cerr << "Option --dns-servers requires an argument\n";
-            return 1;
-        }
-        std::string val = argv[i + 1];
-        std::vector<std::string> parts;
-        std::stringstream ss(val);
-        std::string tok;
-        while (std::getline(ss, tok, ',')) {
-            trim_in_place(tok);
-            if (!tok.empty()) parts.push_back(tok);
-        }
-        if (parts.empty() || parts.size() > 10) {
-            std::cerr << "--dns-servers requires 1 to 10 comma-separated server IPs (got "
-                      << parts.size() << ")\n";
-            return 1;
-        }
-        for (const auto& p : parts) {
-            if (get_ip_version(p.c_str()) == 0) {
-                std::cerr << "--dns-servers: '" << p << "' is not a valid IPv4 or IPv6 address\n";
-                return 1;
-            }
-        }
-        g_dns_servers = std::move(parts);
-        break;
-    }
-    
-    for (int i = 1; i < argc; ++i) {
-        if (std::string(argv[i]) != "--dns-servers-tls") continue;
-        if (i + 1 >= argc) {
-            std::cerr << "Option --dns-servers-tls requires an argument\n";
-            return 1;
-        }
-        std::string val = argv[i + 1];
-        std::vector<std::string> parts;
-        std::stringstream ss(val);
-        std::string tok;
-        while (std::getline(ss, tok, ',')) {
-            trim_in_place(tok);
-            if (!tok.empty()) parts.push_back(tok);
-        }
-        if (parts.empty() || parts.size() > 10) {
-            std::cerr << "--dns-servers-tls requires 1 to 10 comma-separated server IPs (got "
-                      << parts.size() << ")\n";
-            return 1;
-        }
-        for (const auto& p : parts) {
-            if (get_ip_version(p.c_str()) == 0) {
-                std::cerr << "--dns-servers-tls: '" << p << "' is not a valid IPv4 or IPv6 address\n";
-                return 1;
-            }
-        }
-        g_dns_tls_servers = std::move(parts);
-        break;
-    }
+    bool wants_l2_watch = false;     
+    for (int i = 1; i < argc; ++i)
+        if (std::string(argv[i]) == "--l2-watch") { wants_l2_watch = true; break; }
 
-    auto parse_uint16 = [](const std::string& str, const std::string& option_name) -> uint16_t {
-        try {
-            unsigned long value = std::stoul(str);
-            if (value > std::numeric_limits<uint16_t>::max()) {
-                throw std::out_of_range("value exceeds uint16_t maximum");
-            }
-            return static_cast<uint16_t>(value);
-        } catch (const std::exception& e) {
-            std::cerr << "Invalid value for " << option_name << ": " << str
-                      << " (" << e.what() << ")\n";
-            exit(1);
-        }
-    };
-
-    auto parse_uint32 = [](const std::string& str, const std::string& option_name) -> uint32_t {
-        try {
-            return static_cast<uint32_t>(std::stoul(str));
-        } catch (const std::exception& e) {
-            std::cerr << "Invalid value for " << option_name << ": " << str << " (" << e.what() << ")\n";
-            exit(1);
-        }
-    };
-    auto parse_size_t = [](const std::string& str, const std::string& option_name) -> size_t {
-        try {
-            return std::stoul(str);
-        } catch (const std::exception& e) {
-            std::cerr << "Invalid value for " << option_name << ": " << str << " (" << e.what() << ")\n";
-            exit(1);
-        }
-    };
-    auto validate_uring_depth = [](size_t depth) -> bool {
-        const std::vector<size_t> allowed_depths = {2, 4, 6, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096};
-        return std::find(allowed_depths.begin(), allowed_depths.end(), depth) != allowed_depths.end();
-    };
-    bool saw_dash4 = false, saw_dash6 = false;
-    auto read_words = [&](int& idx, const char* flag) {
-        std::string v = get_next_arg(idx, flag);
-        while (idx + 1 < argc && argv[idx + 1][0] != '-') { v += ' '; v += argv[++idx]; }
-        for (unsigned char ch : v) {
-            if (ch < 0x20 || ch == 0x7F) { std::cerr << flag << ": disallowed control character\n"; exit(1); }
-        }
-        return v;
-    };
-    std::unordered_map<std::string, std::function<void(int&)>> option_handlers = {
-        {"-iL", [&](int& idx) {
-            config.ip_file = get_next_arg(idx, "-iL");
-        }},
-        
-        {"--dns-servers", [&](int& idx) {
-            get_next_arg(idx, "--dns-servers");
-        }},
-        
-        {"--dns-servers-tls", [&](int& idx) {
-            get_next_arg(idx, "--dns-servers-tls"); 
-        }},
-        
-        {"--enum", [&](int& idx) {
-            std::string arg_val = get_next_arg(idx, "--enum");
-            std::vector<std::string> modules;
-            std::stringstream ss(arg_val);
-            std::string tok;
-            while (std::getline(ss, tok, ',')) {
-                trim_in_place(tok);
-                if (!tok.empty()) modules.push_back(tok);
-            }
-            if (modules.empty()) {
-                std::cerr << "--enum requires at least one of: shodan, dns, trail:<key> (e.g. --enum shodan,ssl,dns,trail:mykey)\n";
-                exit(1);
-            }
-            for (const auto& mod : modules) {
-                for (unsigned char c : mod) {
-                    if (c < 0x20 || c == 0x7F) {
-                        std::cerr << "--enum: module/key contains a disallowed control character\n";
-                        exit(1);
-                    }
-                }
-                if (mod == "shodan") {
-                    config.use_shodan_enum = true;
-                } else if (mod == "dns") {
-		    config.dns_enum_enabled = true;
-		} else if (mod == "ssl") {
-		    config.ssl_enum_enabled = true;
-		} else if (mod.rfind("trail:", 0) == 0) {
-                    std::string key = mod.substr(6);
-                    if (key.empty()) {
-                        std::cerr << "--enum trail requires a key, e.g. --enum trail:<api-key>\n";
-                        exit(1);
-                    }
-                    config.use_trial_api = true;
-                    config.expect_domain_for_trial = true;
-                    config.trial_api_key = key;
-                } else if (mod == "trail") {
-                    std::cerr << "--enum trail requires a key, e.g. --enum trail:<api-key>\n";
-                    exit(1);
-                } else {
-                    std::cerr << "--enum: unknown module '" << sanitize_echo(mod)
-                               << "' (expected shodan, dns, or trail:<key>)\n";
-                    exit(1);
-                }
-            }
-        }},
-        
-        {"--netradar", [&](int& idx) {
-            config.netradar_enabled = true;
-        }},
-        
-        {"--time", [&](int& idx) {
-            std::string val = get_next_arg(idx, "--time");
-            int ms = 0;
-            if (!net_capture::parse_duration_ms(val, ms)) {
-                std::cerr << "--time: invalid duration '" << sanitize_echo(val)
-                           << "' (expected a positive integer with an optional s/m/h suffix, "
-                              "e.g. 30s, 5m, 2h -- a bare number is treated as seconds)\n";
-                exit(1);
-            }
-            config.netradar_duration_ms = ms;
-            config.netradar_time_specified = true;
-        }},
-        
-        {"--country", [&](int& idx) { config.discover_country = read_words(idx, "--country"); }},
-        {"--cn", [&](int& idx) { config.discover_cn = read_words(idx, "--cn"); }},
-        {"--org", [&](int& idx) { config.discover_org = read_words(idx, "--org"); }},
-        {"--owner", [&](int& idx) {
-            config.discover_owner = true;
-            if (idx + 1 < argc && argv[idx + 1][0] != '-') config.discover_owner_name = read_words(idx, "--owner");
-        }},
-        {"--ip", [&](int& idx) { config.discover_ip = get_next_arg(idx, "--ip"); }},
-        {"--range", [&](int& idx) { config.discover_range = get_next_arg(idx, "--range"); }},
-        {"--asn", [&](int& idx) { config.discover_asn = get_next_arg(idx, "--asn"); }},
-        {"--ipv4", [&](int&) { saw_dash4 = true; }},
-        {"--ipv6", [&](int&) { saw_dash6 = true; }},
-        
-        {"--sport-range", [&](int& idx) {
-	    std::string range_str = get_next_arg(idx, "--sport-range");
-	    if (!parse_sport_range_config(range_str, config.sport_range_cfg)) {
-		exit(1);
-	    }
-	}},
-	
-	{"-T", [&](int& idx) {
-            std::string val = get_next_arg(idx, "-T");
-            std::string err;
-            uint64_t us = 0;
-            if (!parse_deadline_duration(val, us, err)) {
-                std::cerr << "-T: " << err << "\n";
-                exit(1);
-            }
-            config.deadline_enabled = true;
-            config.deadline_us      = us;
-        }},
-        {"--deadline-retry", [&](int& idx) {
-            config.deadline_retry_aware = true;
-        }},
-        
-        {"--send-uring", [&](int& idx) {
-            size_t depth = parse_size_t(get_next_arg(idx, "--send-uring"), "--send-uring");
-            if (!validate_uring_depth(depth)) {
-                std::cerr << "Invalid send uring depth. Allowed values: 2, 4, 6, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096\n";
-                exit(1);
-            }
-            config.send_uring_depth = depth;
-        }},
-        
-        {"--rate", [&](int& idx) {
-	    std::string rate_str = get_next_arg(idx, "--rate");
-	    if (!parse_rate_config(rate_str, config.rate_config)) {
-		exit(1);
-	    }
-	    config.rate_explicit = true;
-	}},
-	
-	{"--rate-dyn-window", [&](int& idx) {
-            std::string val = get_next_arg(idx, "--rate-dyn-window");
-            if (!parse_duration_to_us(val, config.rate_dyn_window_us, "--rate-dyn-window")) exit(1);
-            config.rate_dyn_explicit = true;
-        }},
-        {"--rate-dyn-min", [&](int& idx) {
-            std::string val = get_next_arg(idx, "--rate-dyn-min");
-            if (val.find('-') != std::string::npos) {
-                std::cerr << "--rate-dyn-min: must be a non-negative number\n"; exit(1);
-            }
-            try {
-                unsigned long v = std::stoul(val);
-                if (v == 0 || v > UINT32_MAX) { std::cerr << "--rate-dyn-min: must be between 1 and " << UINT32_MAX << "\n"; exit(1); }
-                config.rate_dyn_min = static_cast<uint32_t>(v);
-            } catch (...) { std::cerr << "--rate-dyn-min: invalid number\n"; exit(1); }
-            config.rate_dyn_explicit = true;
-        }},
-        
-        {"--rate-dyn-max", [&](int& idx) {
-            std::string val = get_next_arg(idx, "--rate-dyn-max");
-            if (val.find('-') != std::string::npos) {
-                std::cerr << "--rate-dyn-max: must be a non-negative number\n"; exit(1);
-            }
-            try {
-                unsigned long v = std::stoul(val);
-                if (v == 0 || v > UINT32_MAX) { std::cerr << "--rate-dyn-max: must be between 1 and " << UINT32_MAX << "\n"; exit(1); }
-                config.rate_dyn_max = static_cast<uint32_t>(v);
-            } catch (...) { std::cerr << "--rate-dyn-max: invalid number\n"; exit(1); }
-            config.rate_dyn_explicit = true;
-        }},
-        
-        {"--batch-delay-dyn-min", [&](int& idx) {
-            std::string val = get_next_arg(idx, "--batch-delay-dyn-min");
-            if (!parse_duration_allow_zero(val, config.batch_delay_dyn_min_us, "--batch-delay-dyn-min")) exit(1);
-            config.batch_delay_dyn_explicit = true;
-        }},
-        {"--batch-delay-dyn-max", [&](int& idx) {
-            std::string val = get_next_arg(idx, "--batch-delay-dyn-max");
-            if (!parse_duration_allow_zero(val, config.batch_delay_dyn_max_us, "--batch-delay-dyn-max")) exit(1);
-            config.batch_delay_dyn_explicit = true;
-        }},
-
-	{"--batch-delay", [&](int& idx) {
-	    std::string delay_arg;
-	    if (idx + 1 < argc && argv[idx + 1][0] != '-') {
-		delay_arg = argv[++idx];
-	    }
-	    if (!parse_batch_delay_config(delay_arg, config.batch_delay_config)) {
-		exit(1);
-	    }
-	    config.batch_delay_explicit = true;
-	}},
-	
-	{"--retry-delay-min", [&](int& idx) {
-            std::string val = get_next_arg(idx, "--retry-delay-min");
-            if (!parse_duration_allow_zero(val, g_cong_tune.retry_delay_min_us, "--retry-delay-min")) exit(1);
-        }},
-        {"--retry-delay-max", [&](int& idx) {
-            std::string val = get_next_arg(idx, "--retry-delay-max");
-            if (!parse_duration_to_us(val, g_cong_tune.retry_delay_max_us, "--retry-delay-max")) exit(1);
-        }},
-        {"--retry-delay-floor-div", [&](int& idx) {
-            long v;
-            if (!parse_long_in(get_next_arg(idx, "--retry-delay-floor-div"), "--retry-delay-floor-div", 1, 1000000, v)) exit(1);
-            g_cong_tune.rtt_floor_div = static_cast<uint32_t>(v);
-        }},
-        {"--cong-curve", [&](int& idx) {
-            double v;
-            if (!parse_dbl_in(get_next_arg(idx, "--cong-curve"), "--cong-curve", 0.0, 1000.0, true, v)) exit(1);
-            g_cong_tune.curve_exp = v;
-        }},
-        {"--cong-alpha-up", [&](int& idx) {
-            double v;
-            if (!parse_dbl_in(get_next_arg(idx, "--cong-alpha-up"), "--cong-alpha-up", 0.01, 1.0, false, v)) exit(1);
-            g_cong_tune.alpha_up = v;
-        }},
-        {"--cong-alpha-down", [&](int& idx) {
-            double v;
-            if (!parse_dbl_in(get_next_arg(idx, "--cong-alpha-down"), "--cong-alpha-down", 0.01, 1.0, false, v)) exit(1);
-            g_cong_tune.alpha_down = v;
-        }},
-        {"--retries-min", [&](int& idx) {
-            long v;
-            if (!parse_long_in(get_next_arg(idx, "--retries-min"), "--retries-min", 1, 5, v)) exit(1);
-            g_cong_tune.min_retries = static_cast<int>(v);
-        }},
-        {"--retries-max", [&](int& idx) {
-            long v;
-            if (!parse_long_in(get_next_arg(idx, "--retries-max"), "--retries-max", 1, 5, v)) exit(1);
-            g_cong_tune.max_retries = static_cast<int>(v);
-        }},
-        {"--rto-mult", [&](int& idx) {
-            long v;
-            if (!parse_long_in(get_next_arg(idx, "--rto-mult"), "--rto-mult", 1, 64, v)) exit(1);
-            g_cong_tune.rto_mult = static_cast<int>(v);
-        }},
-        {"--rto-pad1", [&](int& idx) {
-            long v;
-            if (!parse_long_in(get_next_arg(idx, "--rto-pad1"), "--rto-pad1", 0, 10000, v)) exit(1);
-            g_cong_tune.rto_pad1_ms = static_cast<int>(v);
-        }},
-        {"--rto-pad2", [&](int& idx) {
-            long v;
-            if (!parse_long_in(get_next_arg(idx, "--rto-pad2"), "--rto-pad2", 0, 10000, v)) exit(1);
-            g_cong_tune.rto_pad2_ms = static_cast<int>(v);
-        }},
-        {"--buf-peak", [&](int& idx) {
-            double v;
-            if (!parse_dbl_in(get_next_arg(idx, "--buf-peak"), "--buf-peak", 1.0, 20.0, false, v)) exit(1);
-            g_cong_tune.buf_peak_factor = v;
-        }},
-        {"--batch-settle", [&](int& idx) {
-            long v;
-            if (!parse_long_in(get_next_arg(idx, "--batch-settle"), "--batch-settle", 0, 5000000, v)) exit(1);
-            g_cong_tune.batch_settle_us = static_cast<unsigned>(v);
-        }},
-        {"--sqpoll-threshold", [&](int& idx) {
-            long v;
-            if (!parse_long_in(get_next_arg(idx, "--sqpoll-threshold"), "--sqpoll-threshold", 0, 1L << 40, v)) exit(1);
-            g_cong_tune.sqpoll_threshold = static_cast<size_t>(v);
-        }},
-        
-	{"--bandwidth", [&](int& idx) {
-            std::string bw_str = get_next_arg(idx, "--bandwidth");
-            if (!parse_bandwidth_config(bw_str, config.bandwidth_config)) {
-                exit(1);
-            }
-        }},
-        
-        {"--rcv-uring", [&](int& idx) {
-            size_t depth = parse_size_t(get_next_arg(idx, "--rcv-uring"), "--rcv-uring");
-            if (!validate_uring_depth(depth)) {
-                std::cerr << "Invalid receive uring depth. Allowed values: 2, 4, 6, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096\n";
-                exit(1);
-            }
-            config.rcv_uring_depth = depth;
-        }},
-        
-        {"--packet-length", [&](int& idx) {
-	    std::string val = get_next_arg(idx, "--packet-length");
-	    if (!parse_packet_length(val, config.packet_length_config)) {
-		exit(1);
-	    }
-	}},
-        
-        {"-p", [&](int& idx) {
-	    config.port_spec = get_next_arg(idx, "-p");
-	    config.use_file = false;
-	    config.parsed_ports = parse_ports(config.port_spec);
-	    if (config.parsed_ports.size() <= 9) {
-		config.print_individual_closed_filtered = true;
-	    }
-	}},
-        
-        {"--jitter", [&](int& idx) {
-	    std::string jitter_arg;
-	    if (idx + 1 < argc && argv[idx + 1][0] != '-') {
-		jitter_arg = argv[++idx];
-	    }
-	    if (!parse_jitter_config(jitter_arg, config.jitter_config)) {
-		exit(1);
-	    }
-	}},
-	
-	{"-h", [&](int& idx) {
-            print_full_help();
-            exit(0);
-        }},
-        
-        {"--help", [&](int& idx) {
-            print_full_help();
-            exit(0);
-        }},
-        
-        {"--port-timeout", [&](int& idx) {
-	    std::string val = get_next_arg(idx, "--port-timeout");
-
-	    auto parse_ms = [](const std::string& s) -> int {
-		try {
-		    if (s.size() >= 2 && s.substr(s.size() - 2) == "ms")
-			return static_cast<int>(std::stod(s.substr(0, s.size() - 2)));
-		    if (!s.empty() && s.back() == 's')
-			return static_cast<int>(std::stod(s.substr(0, s.size() - 1)) * 1000.0);
-		    return static_cast<int>(std::stod(s));  // plain number = ms
-		} catch (const std::exception&) {
-		    std::cerr << "--port-timeout: invalid numeric value '" << s << "'\n";
-		    exit(1);
-		}
-	    };
-
-	    size_t dash = val.find('-');
-	    // Handle negative or ambiguous: only split on dash after first char
-	    for (size_t i = 1; i < val.size(); ++i) {
-		if (val[i] == '-') { dash = i; break; }
-	    }
-
-	    if (dash == std::string::npos || dash == 0 || dash == val.size() - 1) {
-		std::cerr << "--port-timeout: use format min-max e.g. 5ms-700ms or 5-700\n";
-		exit(1);
-	    }
-
-	    int tmin = parse_ms(val.substr(0, dash));
-	    int tmax = parse_ms(val.substr(dash + 1));
-
-	    if (tmin < 1 || tmax < 1 || tmin > tmax) {
-		std::cerr << "--port-timeout: min must be >= 1 and min <= max\n";
-		exit(1);
-	    }
-	    if (tmax > 30000) {
-		std::cerr << "--port-timeout: max cannot exceed 30000ms\n";
-		exit(1);
-	    }
-	    config.port_timeout_min_ms = tmin;
-	    config.port_timeout_max_ms = tmax;
-	}},
-        
-        {"--inj-tfo-cookie", [&](int& idx) {
-            std::string tfo_arg = get_next_arg(idx, "--inj-tfo-cookie");
-            config.use_tfo_cookie = true;
-            
-            if (tfo_arg.find("len:") == 0) {
-                std::string len_str = tfo_arg.substr(4);
-                try {
-                    config.tfo_cookie_length = std::stoul(len_str);
-                    if (config.tfo_cookie_length < 1 || config.tfo_cookie_length > 253) {
-                        std::cerr << "TFO random length must be 1-253 bytes\n";
-                        exit(1);
-                    }
-                    config.tfo_cookie_random = true;
-                    
-                    if (config.tfo_cookie_length % 2 == 0) {
-                        std::cout << "[INFO] TFO cookie length " << config.tfo_cookie_length 
-                                  << " is EVEN. Auto-correcting to " 
-                                  << (config.tfo_cookie_length + 1) << " (ODD)\n";
-                        config.tfo_cookie_length++;
-                    }
-                    if (config.tfo_cookie_length < 5) {
-                        config.tfo_cookie_length = 5;
-                        std::cout << "[INFO] Minimum TFO cookie is 5 bytes\n";
-                    }
-                    std::cout << "TFO: Random cookie length: " << config.tfo_cookie_length << " bytes\n";
-                } catch (const std::exception& e) {
-                    std::cerr << "Invalid TFO length: " << len_str << "\n";
-                    exit(1);
-                }
-            }
-            else if (tfo_arg.find("str:") == 0) {
-                config.tfo_cookie_str = tfo_arg.substr(4);
-                size_t byte_count = config.tfo_cookie_str.length();
-                if (byte_count % 2 == 0) {
-                    std::cout << "[WARNING] String cookie will be " << byte_count 
-                              << " bytes (EVEN). Auto-padding to make ODD.\n";
-                }
-                std::cout << "TFO: String cookie: \"" << config.tfo_cookie_str 
-                          << "\" (" << byte_count << " bytes)\n";
-            }
-            else if (tfo_arg.find("hex:") == 0) {
-                std::string hex_str = tfo_arg.substr(4);
-                config.tfo_cookie_as_hex = true;
-                config.tfo_cookie_str = "0x" + hex_str;
-                size_t byte_count = hex_str.length() / 2;
-                if (hex_str.length() % 2 != 0) byte_count++;
-                if (byte_count % 2 == 0) {
-                    std::cout << "[WARNING] Hex cookie will be " << byte_count 
-                              << " bytes (EVEN). Auto-padding to make ODD.\n";
-                }
-                std::cout << "TFO: Hex cookie: 0x" << hex_str 
-                          << " (" << byte_count << " bytes)\n";
-            }
-            else {
-                std::cout << "[INFO] Auto-detecting TFO cookie type...\n";
-                if ((tfo_arg.find("0x") == 0 || tfo_arg.find("0X") == 0) && tfo_arg.length() > 2) {
-                    config.tfo_cookie_as_hex = true;
-                    config.tfo_cookie_str = tfo_arg;
-                    std::cout << "TFO: Hex cookie (legacy): " << tfo_arg << "\n";
-                }
-                else if (std::all_of(tfo_arg.begin(), tfo_arg.end(), ::isdigit)) {
-                    try {
-                        size_t num_val = std::stoul(tfo_arg);
-                        if (num_val <= 253) {
-                            config.tfo_cookie_random = true;
-                            config.tfo_cookie_length = num_val;
-                            std::cout << "TFO: Random length (legacy): " << num_val << " bytes\n";
-                        } else {
-                            config.tfo_cookie_num = num_val;
-                            std::cout << "TFO: Numeric value (legacy): " << num_val << "\n";
-                        }
-                    } catch (...) {
-                        config.tfo_cookie_str = tfo_arg;
-                        std::cout << "TFO: String cookie (legacy): \"" << tfo_arg << "\"\n";
-                    }
-                }
-                else {
-                    config.tfo_cookie_str = tfo_arg;
-                    std::cout << "TFO: String cookie (legacy): \"" << tfo_arg << "\"\n";
-                }
-            }
-        }},
-
-        {"--debug", [&](int& idx) {
-	    std::string debug_arg = get_next_arg(idx, "--debug");
-	    std::stringstream ss(debug_arg);
-	    std::string token;
-	    while (std::getline(ss, token, ',')) {
-		if (token == "recv") {
-		    config.debug_packet = true;
-		} else if (token == "rtt") {
-		    config.debug_rtt = true;
-		} else if (token == "wsn") {
-		    config.debug_wsn = true;
-		} else if (token == "ttl") {
-		    config.debug_ttl = true;
-		} else if (token == "demux") {
-		    config.debug_demux = true;
-		} else if (token == "strack") {
-		    config.debug_strack = true;
-		} else if (token == "send") {
-		    config.debug_send = true;
-	 	} else if (token == "timing") {
-		    config.debug_timing = true;
-		} else {
-		    std::cerr << "Invalid --debug token '" << token 
-		              << "'. Valid: recv,rtt,wsn,ttl,demux,strack,send,timing\n";
-		    exit(1);
-		}
-	    }
-	}},
-        
-        {"-b", [&](int& idx) {
-            std::string batch_spec = get_next_arg(idx, "-b");
-            try {
-                size_t val = std::stoul(batch_spec);
-                if (val < 1 || val > 65535) {
-                    std::cerr << "Batch size must be between 1 and 65535\n";
-                    exit(1);
-                }
-                config.main_batch_size = val;
-            } catch (const std::exception& e) {
-                std::cerr << "Invalid batch size: " << batch_spec << " (" << e.what() << ")\n";
-                exit(1);
-            }
-            config.batch_specified = true;
-        }},
-        
-         {"-g", [&](int& idx) {
-            std::string gsport_str = get_next_arg(idx, "-g");
-            if (!parse_gsport_config(gsport_str, config.gsport_cfg)) {
-                exit(1);
-            }
-        }},
-        
-        {"--seq-num", [&](int& idx) {
-            long temp_seq = 0;
-            try {
-                temp_seq = std::stol(get_next_arg(idx, "--seq-num"));
-            } catch (const std::exception&) {
-                std::cerr << "--seq-num: invalid numeric value\n";
-                exit(1);
-            }
-            if (temp_seq < 0 || temp_seq > 4294967295U) {
-                std::cerr << "Sequence number must be between 0 and 4294967295\n";
-                exit(1);
-            }
-            config.seq_num = static_cast<uint32_t>(temp_seq);
-        }},
-        
-        {"--win-size", [&](int& idx) {
-           uint16_t value = parse_uint16(get_next_arg(idx, "--win-size"), "--win-size");
-           if (value > 100000) {
-                std::cerr << "Error: --win-size must be between 0 and 100000\n";
-                exit(1);
-           }
-           config.win_size = value;
-        }},
-        
-        {"--interface", [&](int& idx) {
-            config.interface = get_next_arg(idx, "--interface");
-            if (if_nametoindex(config.interface.c_str()) == 0) {
-                std::cerr << "--interface: no such interface '" << config.interface << "'\n";
-                exit(1);
-            }
-            struct ifreq ifr_check;
-            memset(&ifr_check, 0, sizeof(ifr_check));
-            strncpy(ifr_check.ifr_name, config.interface.c_str(), IFNAMSIZ - 1);
-            int check_sock = socket(AF_INET, SOCK_DGRAM, 0);
-            bool up = false;
-            if (check_sock >= 0) {
-                if (ioctl(check_sock, SIOCGIFFLAGS, &ifr_check) == 0 &&
-                    (ifr_check.ifr_flags & IFF_UP))
-                    up = true;
-                close(check_sock);
-            }
-            if (!up) {
-                std::cerr << "--interface: interface '" << config.interface << "' is down\n";
-                exit(1);
-            }
-            g_bind_iface = config.interface;  
-        }},
-        
-        {"--split", [&](int& idx) {
-            config.use_split = true;
-        }},
-        
-        {"--split-ip", [&](int& idx) {
-            config.split_ip = get_next_arg(idx, "--split-ip");
-            config.split_ip_set = true;
-        }},
-        
-        {"--split-gw", [&](int& idx) {
-            config.split_gw = get_next_arg(idx, "--split-gw");
-            config.split_gw_set = true;
-        }},
-        
-        {"--split-ip6", [&](int& idx) {
-            config.split_ip6 = get_next_arg(idx, "--split-ip6");
-            config.split_ip6_set = true;
-        }},
-        
-        {"--split-gw6", [&](int& idx) {
-            config.split_gw6 = get_next_arg(idx, "--split-gw6");
-            config.split_gw6_set = true;
-        }},
-        
-        {"--split-mac", [&](int& idx) {
-            config.split_mac = get_next_arg(idx, "--split-mac");
-            config.split_mac_set = true;
-        }},
-        
-        {"--split-iface", [&](int& idx) {
-            config.split_iface = get_next_arg(idx, "--split-iface");
-            config.split_iface_set = true;
-        }},
-        {"--split-config", [&](int& idx) {
-            config.split_conf_path = get_next_arg(idx, "--split-config");
-            config.split_conf_set = true;
-        }},
-        
-        {"-S", [&](int& idx) {
-            config.source_ip = get_next_arg(idx, "-S");
-        }},
-        
-        {"-G", [&](int& idx) {
-            config.graceful_scan = true;
-            config.fast_scan = false;
-        }},
-        
-        {"--rcvbuf", [&](int& idx) {
-            std::string buf_str = get_next_arg(idx, "--rcvbuf");
-            try {
-                size_t multiplier = 1;
-                if (!buf_str.empty()) {
-                    char last_char = std::tolower(buf_str.back());
-                    if (last_char == 'k') {
-                        multiplier = 1024;
-                        buf_str.pop_back();
-                    } else if (last_char == 'm') {
-                        multiplier = 1024 * 1024;
-                        buf_str.pop_back();
-                    } else if (last_char == 'g') {
-                        multiplier = 1024 * 1024 * 1024;
-                        buf_str.pop_back();
-                    }
-                }
-                long long computed_rcvbuf = static_cast<long long>(std::stoi(buf_str)) * static_cast<long long>(multiplier);
-                if (computed_rcvbuf < 1024 || computed_rcvbuf > 100LL * 1024 * 1024) {
-                    std::cerr << "Receive buffer size must be between 1KB and 100MB\n";
-                    exit(1);
-                }
-                config.user_rcvbuf_size = static_cast<int>(computed_rcvbuf);
-            } catch (const std::exception& e) {
-                std::cerr << "Invalid receive buffer size: " << buf_str 
-                          << " (use format: 128k, 2m, 1g, or plain bytes)\n";
-                exit(1);
-            }
-        }},
-        
-        {"-o", [&](int& idx) {
-            config.output_file = get_next_arg(idx, "-o");
-        }},
-        
-        {"--exclude-ports", [&](int& idx) {
-            config.exclude_ports_spec = get_next_arg(idx, "--exclude-ports");
-            config.excluded_ports = parse_ports(config.exclude_ports_spec);
-        }},
-        
-        {"-f", [&](int& idx) {
-	    config.use_fragmentation = true;
-	    std::string size_str = get_next_arg(idx, "-f");
-
-	    if (size_str.empty()) {
-		std::cerr << "-f: no size specified.\n"
-		          << "    Usage: -f <size>  (default: 8)\n"
-		          << "    Standard range : 8-65528, multiple of 8 (RFC 791)\n"
-		          << "    Experimental   : 2, 4, 6 (intentionally malformed, for evasion testing)\n";
-		exit(1);
-	    }
-
-	    // reject clearly non-numeric input early with a clean message
-	    bool has_only_digits = !size_str.empty() &&
-		                   std::all_of(size_str.begin(), size_str.end(), ::isdigit);
-	    if (!has_only_digits) {
-		std::cerr << "-f: invalid fragment size '" << size_str << "' (must be a number)\n";
-		exit(1);
-	    }
-
-	    try {
-		int val = std::stoi(size_str);
-		if (val < 2 || val > 65528) {
-		    std::cerr << "-f: size " << val << " is out of range.\n"
-		              << "    Standard range : 8-65528, multiple of 8 (RFC 791)\n"
-		              << "    Experimental   : 2, 4, 6 (intentionally malformed, for evasion testing)\n";
-		    exit(1);
-		}
-		if (val % 2 != 0) {
-		    std::cerr << "-f: size " << val << " is not a multiple of 2.\n"
-		              << "    Standard range : 8-65528, multiple of 8 (RFC 791)\n"
-		              << "    Experimental   : 2, 4, 6 (intentionally malformed, for evasion testing)\n";
-		    exit(1);
-		}
-		// warn (don't exit) when using experimental sub-8 sizes
-		if (val < 8) {
-		    std::cerr << "[WARN] -f " << val << ": experimental fragment size — produces intentionally\n"
-		              << "       malformed fragments that violate RFC 791. Use only for evasion testing.\n";
-		}
-		config.frag_offset_size = static_cast<uint16_t>(val);
-	    } catch (const std::exception&) {
-		std::cerr << "-f: invalid fragment size '" << size_str << "' (value out of integer range)\n";
-		exit(1);
-	    }
-	}},
-	
-	{"--frag", [&](int& idx) {
-	    config.use_fragmentation = true;
-	    std::string frag_arg = get_next_arg(idx, "--frag");
-
-	    if (frag_arg.empty()) {
-		std::cerr << "--frag: no option specified. Available: ofo, lap, zof\n"
-		          << "        Example: --frag ofo  or  --frag lap  or  --frag zof\n";
-		exit(1);
-	    }
-
-	    std::string lap_peek_num = "";
-	    bool has_lap = (frag_arg.find("lap") != std::string::npos);
-	    if (has_lap && idx + 1 < argc) {
-		std::string peek = argv[idx + 1];
-		bool looks_like_number = !peek.empty() && peek[0] != '-' &&
-		                         std::all_of(peek.begin(), peek.end(), ::isdigit);
-		if (looks_like_number) {
-		    lap_peek_num = peek;
-		    ++idx;
-		}
-	    }
-
-	    bool seen_ofo = false;
-	    bool seen_zof = false;
-	    bool seen_lap = false;
-
-	    std::stringstream ss(frag_arg);
-	    std::string token;
-	    while (std::getline(ss, token, ',')) {
-		if (token.empty()) continue;
-
-		if (token == "ofo") {
-		    if (seen_ofo) {
-		        std::cerr << "--frag: duplicate token 'ofo'\n";
-		        exit(1);
-		    }
-		    seen_ofo = true;
-		    config.frag_out_of_order = true;
-
-		} else if (token == "lap") {
-		    if (seen_lap) {
-		        std::cerr << "--frag: duplicate token 'lap'\n";
-		        exit(1);
-		    }
-		    seen_lap = true;
-		    config.frag_overlap_bytes = 8;
-		    config.frag_overlap = true;
-		    if (!lap_peek_num.empty()) {
-		        try {
-		            int oval = std::stoi(lap_peek_num);
-		            if (oval < 8 || oval > 65520 || (oval % 8 != 0)) {
-		                std::cerr << "--frag lap: overlap size must be a multiple of 8 "
-		                          << "between 8 and 65520 (got " << oval << ").\n"
-		                          << "        Note: sizes 2 and 6 are only for -f experimental mode, "
-		                          << "not for --frag lap.\n";
-		                exit(1);
-		            }
-		            config.frag_overlap_bytes = static_cast<uint16_t>(oval);
-		        } catch (...) {
-		            std::cerr << "--frag lap: invalid overlap size '" << lap_peek_num << "'\n";
-		            exit(1);
-		        }
-		    }
-		    std::cout << "[INFO] --frag lap: overlapping fragmentation enabled, "
-		              << "overlap=" << config.frag_overlap_bytes << " bytes\n";
-
-		} else if (token == "zof") {
-		    if (seen_zof) {
-		        std::cerr << "--frag: duplicate token 'zof'\n";
-		        exit(1);
-		    }
-		    seen_zof = true;
-		    config.frag_zof = true;
-		    std::cout << "[INFO] --frag zof: zero-offset fragment will be sent last\n";
-
-		} else {
-		    std::cerr << "--frag: unknown token '" << token
-		              << "'. Available: ofo, lap, zof\n";
-		    exit(1);
-		}
-	    }
-
-	    // zof and ofo are mutually exclusive
-	    if (seen_zof && seen_ofo) {
-		std::cerr << "--frag: 'zof' and 'ofo' cannot be used together.\n"
-		          << "        zof sends the zero-offset fragment last;\n"
-		          << "        ofo shuffles all fragments randomly, which destroys that guarantee.\n"
-		          << "        Use one or the other.\n";
-		exit(1);
-	    }
-	}},
-
-	{"--mtu", [&](int& idx) {
-	    std::string mtu_str = get_next_arg(idx, "--mtu");
-	    int val = 0;
-	    try {
-		val = std::stoi(mtu_str);
-	    } catch (...) {
-		std::cerr << "--mtu: invalid value '" << mtu_str << "'\n";
-		exit(1);
-	    }
-	    if (val < 22 || val > 65535) {
-		std::cerr << "--mtu: value must be between 22 and 65535\n";
-		exit(1);
-	    }
-	    int payload = val - 20;
-	    if (payload % 2 != 0) {
-		int adjusted = (payload / 2) * 2;
-		if (adjusted < 2) adjusted = 2;
-		std::cout << "[INFO] --mtu " << val << ": payload " << payload
-		          << " bytes is not even "
-		          << "Adjusting to MTU " << (adjusted + 20) << " (payload " << adjusted << " bytes)\n";
-		val = adjusted + 20;
-	    }
-	    config.mtu_size          = static_cast<uint16_t>(val);
-	    config.use_fragmentation = true;  // --mtu implies fragmentation
-	}},
-        
-        {"--ws", [&](int& idx) {
-            float ws_val = 0.0f;
-            try {
-                ws_val = std::stof(get_next_arg(idx, "--ws"));
-            } catch (const std::exception&) {
-                std::cerr << "--ws: invalid numeric value\n";
-                exit(1);
-            }
-            if (ws_val < 0.0f || ws_val > 500.0f) {
-                std::cerr << "Window scale must be between 0.5 and 30.0\n";
-                exit(1);
-            }
-            config.window_scale = static_cast<uint8_t>(ws_val);
-        }},
-        
-        {"--mss", [&](int& idx) {
-            uint16_t mss = parse_uint16(get_next_arg(idx, "--mss"), "--mss");
-            if (mss > 66666) {
-                std::cerr << "Invalid value\n";
-            }
-            config.mss_value = mss;
-        }},
-        
-        {"--t", [&](int& idx) {
-            config.timestamp_val = parse_uint32(get_next_arg(idx, "--t"), "--t");
-            config.use_custom_tsval = true;
-        }},
-        
-        {"--tsecr", [&](int& idx) {
-            std::string tsecr_str = get_next_arg(idx, "--tsecr");
-            try {
-                if (tsecr_str.find("0x") == 0 || tsecr_str.find("0X") == 0) {
-                    config.timestamp_ecr_custom = std::stoul(tsecr_str.substr(2), nullptr, 16);
-                } else {
-                    config.timestamp_ecr_custom = std::stoul(tsecr_str);
-                }
-            } catch (const std::exception& e) {
-                std::cerr << "Invalid TSecr value: " << tsecr_str << " (" << e.what() << ")\n";
-                exit(1);
-            }
-        }},
-        
-        {"--nops", [&](int& idx) {
-            int temp_nops = 0;
-            try {
-                temp_nops = std::stoi(get_next_arg(idx, "--nops"));
-            } catch (const std::exception&) {
-                std::cerr << "--nops: invalid numeric value\n";
-                exit(1);
-            }
-            if (temp_nops < 0 || temp_nops > 300) {
-                std::cerr << "NOPs count must be between 0 and 300\n";
-                exit(1);
-            }
-            config.nops_count = static_cast<uint16_t>(temp_nops);
-        }},
-        
-        {"--set-rtt", [&](int& idx) {
-	    std::string val = get_next_arg(idx, "--set-rtt");
-	    // Accept plain number (ms) or suffix: 290ms, 1s, 500ms
-	    double ms_val = 0.0;
-	    try {
-		if (val.size() >= 2 && val.substr(val.size() - 2) == "ms") {
-		    ms_val = std::stod(val.substr(0, val.size() - 2));
-		} else if (!val.empty() && val.back() == 's') {
-		    ms_val = std::stod(val.substr(0, val.size() - 1)) * 1000.0;
-		} else {
-		    ms_val = std::stod(val);  // plain number = ms
-		}
-	    } catch (const std::exception&) {
-		std::cerr << "--set-rtt: invalid numeric value '" << val << "'\n";
-		exit(1);
-	    }
-	    int rtt = static_cast<int>(ms_val);
-	    if (rtt < 1 || rtt > 10000) {
-		std::cerr << "--set-rtt: value must be between 1ms and 10000ms\n";
-		exit(1);
-	    }
-	    config.initial_rtt_ms = rtt;
-	}},
-        
-        {"--data", [&](int& idx) {
-            config.custom_data = get_next_arg(idx, "--data");
-            config.use_custom_data = true;
-            config.generate_random_data = false;
-        }},
-        
-        {"--data-length", [&](int& idx) {
-            config.data_length = parse_uint16(get_next_arg(idx, "--data-length"), "--data-length");
-            if (config.data_length > 1000) {
-                std::cerr << "Data length too large (max 1000)\n";
-                exit(1);
-            }
-            config.generate_random_data = true;
-            config.use_custom_data = false;
-        }},
-        
-        {"--sack", [&](int& idx) {
-            std::string sack_str = get_next_arg(idx, "--sack");
-            if (sack_str == "on" || sack_str == "1" || sack_str == "yes" || sack_str == "true") {
-                config.sack_permitted = true;
-            } else if (sack_str == "off" || sack_str == "0" || sack_str == "no" || sack_str == "false") {
-                config.sack_permitted = false;
-            } else {
-                std::cerr << "Invalid SACK value. Use 'on' or 'off'\n";
-                exit(1);
-            }
-        }},
-        
-        {"--src-mac", [&](int& idx) {
-            std::string s = get_next_arg(idx, "--src-mac");
-            if (!parse_mac(s, config.eth_opts.custom_src_mac)) {
-                std::cerr << "Invalid --src-mac format, expected aa:bb:cc:dd:ee:ff\n";
-                exit(1);
-            }
-            config.eth_opts.use_custom_src_mac = true;
-        }},
-
-        {"--dst-mac", [&](int& idx) {
-            std::string s = get_next_arg(idx, "--dst-mac");
-            if (!parse_mac(s, config.eth_opts.custom_dst_mac)) {
-                std::cerr << "Invalid --dst-mac format, expected aa:bb:cc:dd:ee:ff\n";
-                exit(1);
-            }
-            config.eth_opts.use_custom_dst_mac = true;
-        }},
-
-        {"--ether-type", [&](int& idx) {
-            std::string s = get_next_arg(idx, "--ether-type");
-            try {
-                config.eth_opts.custom_ethertype = static_cast<uint16_t>(std::stoul(s, nullptr, 0));
-            } catch (const std::exception&) {
-                std::cerr << "--ether-type: invalid numeric value '" << s << "'\n";
-                exit(1);
-            }
-            config.eth_opts.use_custom_ethertype = true;
-        }},
-
-        {"--vlan", [&](int& idx) {
-            uint16_t vid = parse_uint16(get_next_arg(idx, "--vlan"), "--vlan");
-            config.eth_opts.vlan_ids = { vid };
-        }},
-
-        {"--vlan-stack", [&](int& idx) {
-            std::string v = get_next_arg(idx, "--vlan-stack");
-            size_t comma = v.find(',');
-            if (comma == std::string::npos) {
-                std::cerr << "--vlan-stack requires format ID1,ID2\n";
-                exit(1);
-            }
-            uint16_t id1 = parse_uint16(v.substr(0, comma), "--vlan-stack");
-            uint16_t id2 = parse_uint16(v.substr(comma + 1), "--vlan-stack");
-            config.eth_opts.vlan_ids = { id1, id2 };
-        }},
-
-        {"--ether-dst-multicast", [&](int& idx) {
-            static const std::unordered_map<std::string, std::string> multicast_table = {
-                {"ipv4-all", "01:00:5e:00:00:01"},
-                {"stp",      "01:80:c2:00:00:00"},
-                {"lldp",     "01:80:c2:00:00:0e"},
-                {"all-nodes","33:33:00:00:00:01"}
-            };
-            std::string key = get_next_arg(idx, "--ether-dst-multicast");
-            auto it = multicast_table.find(key);
-            if (it == multicast_table.end()) {
-                std::cerr << "Unknown multicast type: " << key << "\n";
-                exit(1);
-            }
-            parse_mac(it->second, config.eth_opts.custom_dst_mac);
-            config.eth_opts.use_custom_dst_mac = true;
-        }},
-
-        {"--ether-padding", [&](int& idx) {
-            std::string v = get_next_arg(idx, "--ether-padding");
-            if (v == "random") {
-                config.eth_opts.random_padding = true;
-                config.eth_opts.padding_size = 16;   // sensible default length for random padding
-            } else {
-                config.eth_opts.padding_size = parse_uint16(v, "--ether-padding");
-            }
-        }},
-        
-        {"--ttl", [&](int& idx) {
-            int ttl_val = 0;
-            try {
-                ttl_val = std::stoi(get_next_arg(idx, "--ttl"));
-            } catch (const std::exception&) {
-                std::cerr << "--ttl: invalid numeric value\n";
-                exit(1);
-            }
-            if (ttl_val < 0 || ttl_val > 259) {
-                std::cerr << "TTL must be between 0 and 259\n";
-                exit(1);
-            }
-            config.custom_ttl = static_cast<uint8_t>(ttl_val);
-        }},
-        
-        {"--tcp-mtcp", [&](int& idx) {
-            config.use_tcp_mptcp = true;
-        }},
-
-        {"--tcp-ao", [&](int& idx) {
-            config.use_tcp_ao = true;
-            // optional "keyid:rnextkeyid:maclen" e.g. --tcp-ao 1:1:16
-            if (idx + 1 < argc && argv[idx + 1][0] != '-') {
-                std::string val = get_next_arg(idx, "--tcp-ao");
-                size_t p1 = val.find(':');
-                size_t p2 = (p1 == std::string::npos) ? std::string::npos
-                                                        : val.find(':', p1 + 1);
-                try {
-                    if (p1 != std::string::npos) {
-                        config.tcp_ao_keyid = static_cast<uint8_t>(std::stoi(val.substr(0, p1)));
-                        if (p2 != std::string::npos) {
-                            config.tcp_ao_rnextkeyid =
-                                static_cast<uint8_t>(std::stoi(val.substr(p1 + 1, p2 - p1 - 1)));
-                            config.tcp_ao_mac_len =
-                                static_cast<uint8_t>(std::stoi(val.substr(p2 + 1)));
-                        } else {
-                            config.tcp_ao_rnextkeyid =
-                                static_cast<uint8_t>(std::stoi(val.substr(p1 + 1)));
-                        }
-                    } else {
-                        config.tcp_ao_keyid = static_cast<uint8_t>(std::stoi(val));
-                    }
-                } catch (...) {
-                    std::cerr << "Invalid --tcp-ao value: " << val << "\n";
-                    exit(1);
-                }
-            }
-        }},
-
-        {"--ip-rsa", [&](int& idx) {
-            config.use_ip_router_alert = true;
-        }},
-        
-        {"--hop", [&](int& idx) {
-            std::string val = get_next_arg(idx, "--hop");
-            if (!parse_hop_option(val, config.ipv6_ext_opts)) exit(1);
-        }},
-
-        {"--dest", [&](int& idx) {
-            std::string val = get_next_arg(idx, "--dest");
-            if (!parse_dest_option(val, config.ipv6_ext_opts)) exit(1);
-        }},
-        
-        {"--route", [&](int& idx) {
-            std::string val = get_next_arg(idx, "--route");
-            if (!parse_route_option(val, config.ipv6_ext_opts)) exit(1);
-        }},
-
-        {"--ah", [&](int& idx) {
-            std::string val = get_next_arg(idx, "--ah");
-            if (!parse_ah_option(val, config.ipv6_ext_opts)) exit(1);
-        }},
-
-        {"--esp", [&](int& idx) {
-            std::string val = get_next_arg(idx, "--esp");
-            if (!parse_esp_option(val, config.ipv6_ext_opts)) exit(1);
-        }},
-
-        {"--flow", [&](int& idx) {
-            std::string val = get_next_arg(idx, "--flow");
-            if (!parse_flow_option(val, config.ipv6_ext_opts)) exit(1);
-        }},
-
-        {"--chain", [&](int& idx) {
-            std::string val = get_next_arg(idx, "--chain");
-            if (!parse_chain_option(val, config.ipv6_ext_opts)) exit(1);
-        }},
-
-        {"--stop", [&](int& idx) {
-            std::string val = get_next_arg(idx, "--stop");
-            if (!parse_stop_option(val, config.ipv6_ext_opts)) exit(1);
-        }},
-
-        {"--ip-security", [&](int& idx) {
-            config.use_ip_security = true;
-            if (idx + 1 < argc && argv[idx + 1][0] != '-') {
-                std::string val = get_next_arg(idx, "--ip-security");
-                try {
-                    config.ip_security_classification =
-                        static_cast<uint8_t>(std::stoul(val, nullptr, 0));
-                } catch (...) {
-                    std::cerr << "Invalid --ip-security classification: " << val << "\n";
-                    exit(1);
-                }
-            }
-        }},
-        
-        {"--dscp", [&](int& idx) {
-            std::string dscp_arg = get_next_arg(idx, "--dscp");
-            if (!parse_dscp_value(dscp_arg, config.custom_dscp)) {
-                exit(1);
-            }
-        }},
-        
-         {"-Pn", [&](int& idx) {
-            config.skip_ping = true;
-        }},
-        {"-sn", [&](int& idx) {
-            config.sn_scan = true;
-        }},
-        
-        {"-sn6", [&](int& idx) {
-            config.sn6_scan = true;
-        }},
-        
-        {"--traceroute", [&](int& idx) {
-            config.traceroute = true;
-        }},
-        {"-6", [&](int& idx) {
-            config.traceroute_ip_version = 6;
-            g_target_ip_pref = 6;
-            saw_dash6 = true;
-        }},
-        {"-4", [&](int& idx) {
-            g_target_ip_pref = 4;
-            saw_dash4 = true;
-        }},
-        
-        {"--grep", [&](int& idx) {
-            config.print_grepable = true;
-        }},
-        
-         {"-sV", [&](int& idx) {
-            config.enable_version_detection = true;
-        }},
-        
-         {"--sv-timeout", [&](int& idx) {
-            try {
-                config.sv_timeout_sec = std::stoi(get_next_arg(idx, "--sv-timeout"));
-            } catch (const std::exception&) {
-                std::cerr << "--sv-timeout: invalid numeric value\n";
-                exit(1);
-            }
-        }},
-        
-         {"--intensity", [&](int& idx) {
-            try {
-                config.sv_intensity = std::stoi(get_next_arg(idx, "--intensity"));
-            } catch (const std::exception&) {
-                std::cerr << "--intensity: invalid numeric value\n";
-                exit(1);
-            }
-        }},
-        
-         {"--udp",         [&](int& idx) { config.sv_udp = true; }},
-         {"--force-raw",   [&](int& idx) { config.sv_force_raw = true; }},
-         {"--force-http",  [&](int& idx) { config.sv_force_http = true;  config.sv_force_https = false; }},
-         {"--force-https", [&](int& idx) { config.sv_force_https = true; config.sv_force_http  = false; }},
-         {"--tls-verify",  [&](int& idx) { config.sv_tls_verify = true; }},
-         {"--verbose",     [&](int& idx) { config.sv_verbose = true; }},
-         {"--save", [&](int& idx) {
-            config.sv_save_file = get_next_arg(idx, "--save");
-        }},
-        
-         {"--tls-ca", [&](int& idx) {
-            config.sv_tls_ca_file = get_next_arg(idx, "--tls-ca");
-        }},
-        
-         {"--tls-ca-path", [&](int& idx) {
-            config.sv_tls_ca_path = get_next_arg(idx, "--tls-ca-path");
-        }},
-        
-         {"--tls-cert", [&](int& idx) {
-            config.sv_tls_cert = get_next_arg(idx, "--tls-cert");
-        }},
-        
-         {"--tls-key", [&](int& idx) {
-            config.sv_tls_key = get_next_arg(idx, "--tls-key");
-        }},
-        
-         {"--tls-sni", [&](int& idx) {
-            config.sv_tls_sni = get_next_arg(idx, "--tls-sni");
-        }},
-        
-         {"--host", [&](int& idx) {
-            config.sv_host_override = get_next_arg(idx, "--host");
-        }},
-       
-        
-        {"--ip-tos", [&](int& idx) {
-            std::string tos_arg = get_next_arg(idx, "--ip-tos");
-            if (!parse_ip_tos_value(tos_arg, config.custom_ip_tos)) {
-                exit(1);
-            }
-            config.use_ip_tos = true;
-            // Report what was set so the user can verify
-            uint8_t dscp_val = (config.custom_ip_tos >> 2) & 0x3F;
-            uint8_t ecn_val  =  config.custom_ip_tos & 0x03;
-            std::cout << "[ip-tos] TOS=0x" << std::hex << std::uppercase
-                      << std::setw(2) << std::setfill('0')
-                      << static_cast<unsigned>(config.custom_ip_tos)
-                      << std::dec << std::setfill(' ')
-                      << "  DSCP=" << static_cast<unsigned>(dscp_val)
-                      << "  ECN="  << static_cast<unsigned>(ecn_val)  << "\n";
-        }},
-        
-        {"--ip-flags", [&](int& idx) {
-            try {
-                config.custom_ip_flags = static_cast<uint16_t>(std::stoi(get_next_arg(idx, "--ip-flags"), nullptr, 0));
-            } catch (const std::exception&) {
-                std::cerr << "--ip-flags: invalid numeric value\n";
-                exit(1);
-            }
-        }},
-        
-        {"--ip-id", [&](int& idx) {
-	    std::string mode_arg = get_next_arg(idx, "--ip-id");
-	    if (!parse_ip_id_mode(mode_arg, config.ip_id_mode, config.fixed_ip_id)) {
-		exit(1);
-	    }
-	}},
-	{"--fixed-ip-id", [&](int& idx) {
-	    std::string val = get_next_arg(idx, "--fixed-ip-id");
-	    std::cerr << "[deprecated] --fixed-ip-id; use --ip-id " << val << " instead\n";
-	    if (!parse_ip_id_mode(val, config.ip_id_mode, config.fixed_ip_id)) {
-		exit(1);
-	    }
-	}},
-        {"--badsum", [&](int& idx) {
-            config.use_badsum = true;
-            if (idx + 1 < argc && argv[idx + 1][0] != '-') {
-                const char* arg = argv[++idx];
-                try {
-                    size_t pos;
-                    long val = std::stol(arg, &pos, 0);
-                    if (pos != std::strlen(arg) || val < 0 || val > 0xFFFF) {
-                        std::cerr << "error: --badsum '" << arg
-                                  << "' is not a valid 16-bit value (0x0000–0xFFFF)\n";
-                        exit(1);
-                    }
-                    config.custom_badsum_value = static_cast<uint16_t>(val);
-                    config.badsum_value_set = true;
-                } catch (const std::exception&) {
-                    std::cerr << "error: --badsum '" << arg
-                              << "' is not a valid hex or decimal number\n";
-                    exit(1);
-                }
-            }
-        }},
-        
-        {"--prsum", [&](int& idx) {
-            config.use_partial_badsum = true;
-            config.partial_badsum_type = get_next_arg(idx, "--prsum");
-        }},
-        
-        
-        {"--inject-tfo-cookie", [&](int& idx) {
-            option_handlers["--inj-tfo-cookie"](idx);
-        }},
-
-        {"--retry-sport", [&](int& idx) {
-            config.retry_source_port = parse_uint16(get_next_arg(idx, "--retry-sport"), "--retry-sport");
-            if (config.retry_source_port == 0) {
-                std::cerr << "--retry-sport: port must be 1-65535\n";
-                exit(1);
-            }
-        }},
-        
-        {"--os-detect", [&](int& idx) {
-            g_os_detect = true;
-        }},
-
-        {"--sqpoll", [&](int& idx) {
-            config.force_sqpoll = true;
-        }}
-    };
-    std::unordered_map<std::string, ScanType> scan_type_map = {
-        {"--syn-scan", ScanType::SYN}, {"-sS", ScanType::SYN},
-        {"--fin-scan", ScanType::FIN}, {"-sF", ScanType::FIN},
-        {"--ack-scan", ScanType::ACK}, {"-sA", ScanType::ACK},
-        {"--null-scan", ScanType::NULL_SCAN}, {"-sN", ScanType::NULL_SCAN},
-        {"--xmas-scan", ScanType::XMAS}, {"-sX", ScanType::XMAS},
-        {"--window-scan", ScanType::WINDOW}, {"-sW", ScanType::WINDOW},
-        {"--maimon-scan", ScanType::MAIMON}, {"-sM", ScanType::MAIMON},
-        {"--cwr-scan", ScanType::CWR}, {"-sCW", ScanType::CWR},
-        {"--ece-scan", ScanType::ECE}, {"-sE", ScanType::ECE},
-        {"--urg-scan", ScanType::URG}, {"-sUG", ScanType::URG},
-        {"--psh-scan", ScanType::PSH}, {"-sPH", ScanType::PSH},
-        {"--hanuman-scan", ScanType::HANUMAN}, {"-sH", ScanType::HANUMAN},
-        {"--kakabhusundi-scan", ScanType::KAKABHUSUNDI}, {"-sK", ScanType::KAKABHUSUNDI},
-        {"--ganesh-scan", ScanType::GANESH}, {"-sG", ScanType::GANESH},
-        {"--ram-scan", ScanType::RAM}, {"-sR", ScanType::RAM},
-        {"--garud-scan", ScanType::GARUD}, {"-sD", ScanType::GARUD},
-        {"--jatayu-scan", ScanType::JATAYU}, {"-sJ", ScanType::JATAYU}
-    };
-
-    if (!network_is_up()) {
+    if (!wants_l2_watch && !network_is_up()) {
         std::cerr << "network seems down, scan terminated\n";
         return 0;
     }
     
-    for (int pre_idx = arg_idx; pre_idx < argc; ++pre_idx) {
-        const std::string pre_arg = argv[pre_idx];
-        if (pre_arg == "-6") g_target_ip_pref = 6;
-        else if (pre_arg == "-4") g_target_ip_pref = 4;
+    if (!parse_command_line(argc, argv, config, ips)) return 1;
+    bool saw_dash4 = config.saw_dash4, saw_dash6 = config.saw_dash6;
+    
+    if (config.netradar_time_specified && !config.netradar_enabled && !config.l2_watch) {
+        std::cerr << "--time is only valid together with --netradar or --l2-watch.\n";
+        return 1;
     }
 
-    while (arg_idx < argc) {
-        std::string arg = argv[arg_idx];
-        auto scan_it = scan_type_map.find(arg);
-        if (scan_it != scan_type_map.end()) {
-            config.scan_type = scan_it->second;
-            config.scan_type_specified = true;
-            arg_idx++;
-            continue;
-        }
-        
-        auto it = option_handlers.find(arg);
-        if (it != option_handlers.end()) {
-            it->second(arg_idx);
-            arg_idx++;
-        } else if (arg[0] == '-') {
-            std::cerr << "Unknown option: " << arg << "\n";
-            return 1;
-        } else {
-	   if (!process_ip_string(arg, ips)) {
-	       return 1;          // parse_targets already printed the error
-	   }
-	   if (!config.target_spec_display.empty()) config.target_spec_display += ", ";
-	   config.target_spec_display += arg;
-	   arg_idx++;
-	}
-    }
-    
-    if (config.netradar_time_specified && !config.netradar_enabled) {
-        std::cerr << "--time is only valid together with --netradar.\n";
+    if (!config.l2_baseline_file.empty() && !config.l2_watch) {
+        std::cerr << "--l2-baseline is only valid together with --l2-watch.\n";
         return 1;
+    }
+    if (config.l2_watch) {
+        const bool other_work =
+            !ips.empty() || !config.ip_file.empty() || config.scan_type_specified ||
+            !config.port_spec.empty() || !config.excluded_ports.empty() ||
+            config.sn_scan || config.sn6_scan || config.netradar_enabled || config.dualstack ||
+            config.traceroute || config.firewalk || config.use_split || config.dns_enum_enabled ||
+            config.ssl_enum_enabled || config.use_shodan_enum || config.use_trial_api ||
+            !config.discover_country.empty() || !config.discover_cn.empty() ||
+            !config.discover_org.empty() || !config.discover_ip.empty() ||
+            !config.discover_range.empty() || !config.discover_asn.empty() ||
+            config.discover_owner || g_ndp_opts.any() || g_ndp_opts.guess_max != NDP_GUESS_DEFAULT;
+        if (other_work) {
+            std::cerr << "--l2-watch runs on its own: use it only with --interface, --l2-baseline, --time and -o.\n";
+            return 1;
+        }
+        std::cout.rdbuf(teeOut_orig);    
+        std::cerr.rdbuf(teeErr_orig);
+        lan::L2WatchOptions wopts;
+        wopts.interface     = config.interface;
+        wopts.baseline_file = config.l2_baseline_file;
+        wopts.log_file      = config.output_file;
+        wopts.duration_ms   = config.netradar_duration_ms;
+        wopts.verbose       = config.sv_verbose;
+        return lan::run_l2_watch(wopts);
+    }
+    if (config.dualstack) {
+        std::string err;
+        if (!lan::dualstack_check_options(config.sn_scan || config.sn6_scan,
+                                          config.scan_type_specified, config.scan_type, err)) {
+            std::cerr << err << "\n";
+            return 1;
+        }
     }
 
     if (config.netradar_enabled) {
@@ -1773,6 +296,50 @@ int main(int argc, char *argv[]) {
         nopts.duration_ms = config.netradar_duration_ms;
         nopts.iface = config.interface;
         return net_capture::run_netradar(nopts);
+    }
+    
+        if (g_ndp_opts.any() || g_ndp_opts.guess_max != NDP_GUESS_DEFAULT) {
+        NdpOptions& no = g_ndp_opts;
+        const bool ndp_sn       = config.sn_scan || config.sn6_scan;
+        const bool have_targets = !ips.empty() || !config.ip_file.empty();
+        const bool other_work   = have_targets || config.scan_type_specified;
+        const bool active_mode  = no.multicast || no.router_solicit || no.guess;
+
+        if (!no.guess && no.guess_max != NDP_GUESS_DEFAULT) {
+            std::cerr << "--ndp-guess-max needs --ndp-guess\n"; return 1;
+        }
+        if (no.src_set && !no.eth) {
+            std::cerr << "--ndp-src needs --ndp-eth\n"; return 1;
+        }
+        if (no.passive && (active_mode || no.rate_set || no.fingerprint || no.unicast ||
+                           no.pin || no.eth || no.src_set)) {
+            std::cerr << "--ndp-passive sends nothing, so it cannot be combined with other --ndp-*/--rs options\n";
+            return 1;
+        }
+        const bool rs_only = no.router_solicit && !no.multicast && !no.passive && !no.guess;
+        if (no.standalone_mode() && other_work && !(rs_only && ndp_sn)) {
+            std::cerr << "--ndp-multicast/--ndp-passive/--ndp-guess run on their own: don't combine them with "
+                         "targets, -iL or scan flags (--rs may be combined with -sn/-sn6)\n";
+            return 1;
+        }
+        if ((no.rate_set || no.unicast || no.src_set) && !(ndp_sn || no.guess)) {
+            std::cerr << "--ndp-rate/--ndp-unicast/--ndp-src apply to -sn/-sn6 IPv6 discovery or to --ndp-guess\n";
+            return 1;
+        }
+        if (no.pin && !(ndp_sn && have_targets)) {
+            std::cerr << "--ndp-pin needs -sn/-sn6 with targets (it pins MACs for the follow-up scan)\n";
+            return 1;
+        }
+        if ((no.fingerprint || no.eth) && !(ndp_sn || no.standalone_mode())) {
+            std::cerr << "--ndp-fingerprint/--ndp-eth need -sn/-sn6 or an NDP mode\n";
+            return 1;
+        }
+        no.eth_opts = config.eth_opts;
+        if (no.eth && (config.eth_opts.use_custom_dst_mac || config.eth_opts.use_custom_ethertype))
+            std::cerr << "NDP: --ndp-eth ignores --dst-mac/--ether-dst-multicast/--ether-type "
+                         "(ND needs its own destination MAC and EtherType 0x86DD)\n";
+        if (no.standalone_mode() && !other_work)
+            return ndp_run_standalone(config.interface, no);
     }
 
     if (saw_dash4 && saw_dash6) {
@@ -1783,6 +350,11 @@ int main(int argc, char *argv[]) {
     if ((saw_dash4 || saw_dash6) && g_saw_literal_target) {
         std::cerr << "Error: -4/-6 only apply to DNS domain-name resolution — "
                       "not to literal IPs or CIDR ranges.\n";
+        return 1;
+    }
+    
+    if (config.graceful_scan && config.scan_type == ScanType::UDP) {
+        std::cerr << "-sU does not support TCP-only options: -G\n";
         return 1;
     }
     
@@ -1982,6 +554,13 @@ int main(int argc, char *argv[]) {
         if (!config.target_spec_display.empty()) config.target_spec_display += ", ";
         config.target_spec_display += config.ip_file;
     }
+    if (config.dualstack) {
+        std::string err;
+        if (!lan::dualstack_check_targets(ips, config.interface, err)) {
+            std::cerr << err << "\n";
+            return 1;
+        }
+    }
     if (custom_dns_configured() && !config.use_trial_api) {
         if (ip_to_domain_map.empty()) {
             std::cerr << color::yellow
@@ -2006,17 +585,15 @@ int main(int argc, char *argv[]) {
     }
 
     if (config.use_trial_api) {
-        std::string target_domain;
-        for (int i = 1; i < argc; i++) {
-            std::string arg = argv[i];
-            if (arg[0] == '-') {
-                if (arg == "--enum") {
-                    i++;  
-                }
-                continue;
+        std::string target_domain = config.first_target_arg;
+        if (size_t comma = target_domain.find(','); comma != std::string::npos)
+            target_domain.erase(comma);
+        trim_in_place(target_domain);
+        for (unsigned char c : target_domain) {
+            if (!(std::isalnum(c) || c == '.' || c == '-' || c == '_')) {
+                std::cerr << "Error: --enum trail: target contains characters not allowed in a domain name\n";
+                return 1;
             }
-            target_domain = arg;
-            break;
         }
     
         if (target_domain.empty()) {
@@ -2139,6 +716,7 @@ int main(int argc, char *argv[]) {
             int ip_count = 1;
             int total_ips = unique_ips.size();
             for (const auto& ip : unique_ips) {
+                if (terminate_flag) break;
                 std::cout << "\n[" << ip_count << "/" << total_ips << "] ";
                 std::cout.flush();
 
@@ -2150,7 +728,7 @@ int main(int argc, char *argv[]) {
                 }
 
                 ip_count++;
-                if (ip_count <= total_ips) {
+                if (ip_count <= total_ips && !terminate_flag) {
                     std::this_thread::sleep_for(std::chrono::milliseconds(500));
                 }
             }
@@ -2207,6 +785,7 @@ int main(int argc, char *argv[]) {
             }
 
         for (const auto& domain : unique_domains) {
+            if (terminate_flag) break;
             print_shiv_enum_banner("DNS");
             auto result = run_dns_enum(domain, opts);
             print_dns_enum_result(result, opts);
@@ -2262,9 +841,101 @@ int main(int argc, char *argv[]) {
         std::cerr << "Maximum 5000000000000 IPs supported\n";
         return 1;
     }
+    if (!config.firewalk && (config.fw_hop != 0 || !config.fw_gateway.empty() ||
+                             config.fw_timeout_ms >= 0 || config.fw_retries >= 0 ||
+                             config.fw_pace_us >= 0 || config.fw_confirm >= 0 ||
+                             config.fw_no_controls || config.fw_no_adaptive ||
+                             !config.fw_sport.empty())) {
+        std::cerr << color::red << "Error: " << color::reset
+                  << "--fw-* options only work together with --firewalk.\n";
+        return 1;
+    }
+    if (config.firewalk) {
+        const bool scan_ok = !config.scan_type_specified ||
+                             config.scan_type == ScanType::SYN || config.scan_type == ScanType::ACK ||
+                             config.scan_type == ScanType::UDP;
+        if (!scan_ok || config.sn_scan || config.sn6_scan || config.traceroute ||
+            config.skip_ping || config.enable_version_detection || config.dns_enum_enabled ||
+            config.ssl_enum_enabled || config.use_shodan_enum || config.use_trial_api ||
+            config.dualstack || config.netradar_enabled) {
+            std::cerr << color::red << "Error: " << color::reset
+                      << "--firewalk runs on its own; use it only with a target, -p, -sS/-sA/-sU, --ttl,"
+                         " --fw-* options, -4/-6 and --interface.\n";
+            return 1;
+        }
+        if (ips.size() > FIREWALK_MAX_TARGETS) {
+            std::cerr << color::red << "Error: " << color::reset
+                      << "--firewalk supports at most " << FIREWALK_MAX_TARGETS << " targets.\n";
+            return 1;
+        }
+        if (config.parsed_ports.size() > FIREWALK_MAX_PORTS) {
+            std::cerr << color::red << "Error: " << color::reset
+                      << "--firewalk supports at most " << FIREWALK_MAX_PORTS << " ports.\n";
+            return 1;
+        }
+        std::vector<std::string> gateways;
+        if (!config.fw_gateway.empty()) {
+            std::string gw_err;
+            if (!firewalk_assign_gateways(config.fw_gateway, ips.size(), gateways, gw_err)) {
+                std::cerr << color::red << "Error: " << color::reset << sanitize_echo(gw_err) << "\n";
+                return 1;
+            }
+        }
+        FirewalkOptions fopts;
+        fopts.scan = (config.scan_type == ScanType::ACK) ? FwScan::Ack
+                   : (config.scan_type == ScanType::UDP) ? FwScan::Udp : FwScan::Syn;
+        if (config.fw_hop > 0) fopts.max_hops = config.fw_hop;
+        if (config.fw_timeout_ms >= 0) fopts.timeout_ms       = config.fw_timeout_ms;
+        if (config.fw_retries    >= 0) fopts.retries          = config.fw_retries;
+        if (config.fw_pace_us    >= 0) fopts.pace_us          = config.fw_pace_us;
+        if (config.fw_confirm    >= 0) fopts.confirm_probes   = config.fw_confirm;
+        if (config.fw_no_controls)     fopts.auto_controls    = false;
+        if (config.fw_no_adaptive)     fopts.adaptive_timeout = false;
+        if (!config.fw_sport.empty()) {
+            std::string sp_err;
+            if (!firewalk_parse_sport(config.fw_sport, fopts.sport_mode, fopts.sport, sp_err)) {
+                std::cerr << color::red << "Error: " << color::reset << sanitize_echo(sp_err) << "\n";
+                return 1;
+            }
+        }
+        if (config.ttl_specified) {
+            fopts.first_ttl = config.custom_ttl;
+            if (fopts.first_ttl > fopts.max_hops) {
+                std::cerr << color::red << "Error: " << color::reset
+                          << "--ttl " << fopts.first_ttl << " is above the highest hop ("
+                          << fopts.max_hops << "); raise --fw-hop.\n";
+                return 1;
+            }
+        }
+        for (int p : config.parsed_ports) {
+            if (p < 1 || p > 65535) {
+                std::cerr << color::red << "Error: " << color::reset
+                          << "--firewalk: invalid port " << p << "\n";
+                return 1;
+            }
+            fopts.ports.push_back(static_cast<uint16_t>(p));
+        }
+        if (ips.size() == 1 && config.first_target_arg.find('/') == std::string::npos &&
+            get_ip_version(config.first_target_arg.c_str()) <= 0)
+            fopts.target_name = config.first_target_arg;
+        for (size_t i = 0; i < ips.size(); ++i) {
+            if (terminate_flag) break;
+            if (!gateways.empty()) fopts.gateway = gateways[i];
+            print_firewalk_results(run_firewalk(ips[i], fopts));
+        }
+        return 0;
+    }
     std::vector<int> ports;
     if (config.use_file) {
-        ports = read_ports_from_file("/usr/share/shiv/ports.txt");
+        const char* default_ports_file = (config.scan_type == ScanType::UDP)
+            ? "/usr/share/shiv/udp_1001_ports.txt"
+            : "/usr/share/shiv/ports.txt";
+        ports = read_ports_from_file(default_ports_file, true);
+        if (ports.empty()) {
+            std::cerr << "Default port list " << default_ports_file
+                      << " is missing, empty or untrusted; use -p to specify ports\n";
+            return 1;
+        }
     } else {
         ports = std::move(config.parsed_ports);
     }
@@ -2293,7 +964,7 @@ int main(int argc, char *argv[]) {
         config.print_filtered_if_few = true;
     }
     
-        if (ports.empty() || terminate_flag) {
+    if (ports.empty() || terminate_flag) {
         std::cerr << "No valid ports to scan.\n";
         return 1;
     }
@@ -2345,7 +1016,7 @@ int main(int argc, char *argv[]) {
         {ScanType::MAIMON, "MAIMON"}, {ScanType::CWR, "CWR"}, {ScanType::ECE, "ECE"},
         {ScanType::URG, "URG"}, {ScanType::PSH, "PSH"}, {ScanType::HANUMAN, "HANUMAN"},
         {ScanType::KAKABHUSUNDI, "KAKABHUSUNDI"}, {ScanType::GANESH, "GANESH"},
-        {ScanType::RAM, "RAM"}, {ScanType::GARUD, "GARUD"}, {ScanType::JATAYU, "JATAYU"}
+        {ScanType::RAM, "RAM"}, {ScanType::GARUD, "GARUD"}, {ScanType::JATAYU, "JATAYU"}, {ScanType::UDP, "UDP"}
     };
 
     std::string scan_name = scan_names.count(config.scan_type) 
@@ -2388,23 +1059,22 @@ int main(int argc, char *argv[]) {
     if (!config.rate_config.enabled) {
         config.rate_config.enabled       = true;
         config.rate_config.dynamic_mode  = true;
-        config.rate_config.window_us     = config.rate_dyn_window_us;   // default 200'000
-        config.rate_config.min_packets   = config.rate_dyn_min;         // default 20
-        config.rate_config.max_packets   = config.rate_dyn_max;         // default 150
+        config.rate_config.window_us     = config.rate_dyn_window_us;
+        config.rate_config.min_packets   = config.rate_dyn_min;
+        config.rate_config.max_packets   = config.rate_dyn_max;
         config.rate_config.gate_by_retry = all_targets_internal;
     }
     if (!config.batch_delay_config.enabled) {
         config.batch_delay_config.enabled      = true;
         config.batch_delay_config.dynamic_mode = true;
-        config.batch_delay_config.min_us       = config.batch_delay_dyn_min_us;   // default 0
-        config.batch_delay_config.max_us       = config.batch_delay_dyn_max_us;   // default 800'000
+        config.batch_delay_config.min_us       = config.batch_delay_dyn_min_us;
+        config.batch_delay_config.max_us       = config.batch_delay_dyn_max_us;
     }
     const size_t pool_batch_cap = (config.send_uring_depth > 0)
         ? std::min(config.main_batch_size, config.send_uring_depth)
         : config.main_batch_size;
     PacketBufferPool pool(ports.size(), 1, pool_batch_cap);
     std::atomic<int> total_down_hosts{0};
-    // ── -sV: load probe database once, up front, not per-batch/per-host ────
     AllProbes vprobes;
     bool version_probes_loaded = false;
     if (config.enable_version_detection) {
@@ -2478,6 +1148,115 @@ int main(int argc, char *argv[]) {
         close(send_sock);
         return 1;
     }
+    if (config.ipv6_ext_opts.force_atomic_fragment && !have_ipv6_target) {
+        std::cerr << "--atomic-frag only applies to IPv6 targets; no IPv6 address is in the target list.\n";
+        close(send_sock);
+        return 1;
+    }
+    if (config.ipv6_ext_opts.force_atomic_fragment && config.use_fragmentation) {
+        std::cerr << "--atomic-frag sends one complete datagram with a Fragment header stamped "
+                     "offset=0/M=0 — it cannot be combined with --fragment/--mtu, which do a real split.\n";
+        close(send_sock);
+        return 1;
+    }
+    if (config.scan_type == ScanType::UDP) {
+        g_udp_mode.store(true, std::memory_order_relaxed);
+        if (g_state_mask.load(std::memory_order_relaxed) & STATE_UNFILTERED) {
+            std::cerr << "--state with -sU supports only: closed,filtered,confused\n";
+            close(send_sock);
+            return 1;
+        }
+        {
+            std::vector<std::string> tcp_only;
+            if (config.debug_wsn)                    tcp_only.push_back("--debug wsn");
+            if (g_os_detect)                         tcp_only.push_back("--os-detect");
+            if (config.use_tfo_cookie)               tcp_only.push_back("--inj-tfo-cookie");
+            if (config.use_tcp_mptcp)                tcp_only.push_back("--tcp-mtcp");
+            if (config.use_tcp_ao)                   tcp_only.push_back("--tcp-ao");
+            if (config.graceful_scan)                tcp_only.push_back("-G");
+            if (!tcp_only.empty()) {
+                std::cerr << "-sU does not support TCP-only options:";
+                for (const auto& o : tcp_only) std::cerr << " " << o;
+                std::cerr << "\n";
+                close(send_sock);
+                return 1;
+            }
+        }
+        if (config.packet_length_config.enabled && have_ipv6_target &&
+            config.packet_length_config.target_len < 48) {
+            std::cerr << "--packet-length: -sU needs at least 48 bytes for IPv6 targets "
+                         "(40-byte IPv6 header + 8-byte UDP header); got "
+                      << config.packet_length_config.target_len << ".\n";
+            close(send_sock);
+            return 1;
+        }
+        {
+            std::vector<std::string> ignored;
+            if (config.win_size != 0)             ignored.push_back("--win-size");
+            if (config.seq_num != 0 &&
+                !(config.use_partial_badsum && config.partial_badsum_type == "seq-tied"))
+                ignored.push_back("--seq-num (only used by --prsum seq-tied on UDP)");
+            if (config.window_scale != 7)         ignored.push_back("--ws");
+            if (config.mss_value != 1460)         ignored.push_back("--mss");
+            if (config.use_custom_tsval)          ignored.push_back("--t");
+            if (config.timestamp_ecr_custom != 0) ignored.push_back("--tsecr");
+            if (config.nops_count != 0)           ignored.push_back("--nops");
+            if (!config.sack_permitted)           ignored.push_back("--sack");
+            if (!ignored.empty()) {
+                std::cerr << color::yellow << "[warning] -sU ignores these options (no TCP header / no flow label in UDP probes):"
+                          << color::reset;
+                for (const auto& o : ignored) std::cerr << " " << o;
+                std::cerr << "\n";
+            }
+        }
+        if (config.ip_id_mode != IpIdMode::RANDOM &&
+            std::any_of(ips.begin(), ips.end(),
+                        [](const std::string& s) { return get_ip_version(s.c_str()) == 4; })) {
+            std::cerr << color::yellow
+                      << "[warning] -sU: --ip-id other than 'random' disables the IP-ID token on IPv4 probes. "
+                         "ICMP errors are then authenticated only by source port, destination IP and quoted UDP length "
+                         "(weaker). Use '--ip-id random' for full authentication. IPv6 is unaffected."
+                      << color::reset << "\n";
+        }
+        {
+            std::vector<std::string> weak;
+            if (config.packet_length_config.enabled) weak.push_back("--packet-length (payload validation and UDP-length matching of ICMP errors are off)");
+            if (config.ipv6_ext_opts.use_flow_label && have_ipv6_target)
+                weak.push_back("--flow (IPv6 flow-label reply token is off)");
+            if (config.ipv6_ext_opts.use_esp || config.ipv6_ext_opts.stop_mode != StopMode::NONE)
+                weak.push_back("--esp/--stop (ICMPv6 errors may not be decodable)");
+            if (config.use_badsum || config.use_partial_badsum)
+                weak.push_back("--badsum/--prsum (targets normally drop these silently)");
+            if (!weak.empty()) {
+                std::cerr << color::yellow << "[warning] -sU reply matching is weaker with:" << color::reset;
+                for (const auto& w : weak) std::cerr << "\n  - " << w;
+                std::cerr << "\n";
+            }
+        }
+        if (config.enable_version_detection) config.sv_udp = true;  
+    }
+    if (config.scan_type != ScanType::UDP && config.packet_length_config.enabled &&
+        config.packet_length_config.target_len < 40) {
+        std::cerr << "--packet-length: TCP scans need at least 40 bytes (20-byte IP + 20-byte TCP header).\n";
+        close(send_sock);
+        return 1;
+    }
+    if (config.scan_type != ScanType::UDP && config.packet_length_config.enabled && have_ipv6_target) {
+        std::cerr << "--packet-length is not supported for IPv6 targets in TCP scans.\n";
+        close(send_sock);
+        return 1;
+    }
+    if (g_os_detect && have_ipv6_target) {
+        std::cerr << "--os-detect needs the received hop limit, which is not captured for IPv6 targets.\n";
+        close(send_sock);
+        return 1;
+    }
+    if (config.scan_type != ScanType::UDP && config.seq_num != 0) {
+        std::cerr << color::yellow
+                  << "[warning] --seq-num fixes the TCP sequence number for every probe, so ICMP errors are "
+                     "only authenticated against that single known value; random per-port tokens are off."
+                  << color::reset << "\n";
+    }
     if (config.ipv6_ext_opts.use_flow_label && !have_ipv6_target) {
         std::cerr << "--flow only applies to IPv6 targets; no IPv6 address is in the target list.\n";
         close(send_sock);
@@ -2491,7 +1270,6 @@ int main(int argc, char *argv[]) {
         return 1;
     }
 
-    // --chain only makes sense with at least one extension header enabled.
     if (config.ipv6_ext_opts.chain_mode != ChainMode::NONE) {
         bool any_hdr = config.ipv6_ext_opts.use_hop_opts  || config.ipv6_ext_opts.use_dest_opts ||
                        config.ipv6_ext_opts.use_route_hdr || config.ipv6_ext_opts.use_ah        ||
@@ -2503,7 +1281,6 @@ int main(int argc, char *argv[]) {
         }
     }
 
-    // --chain dup:<x> requires the matching header to actually be enabled.
     if (config.ipv6_ext_opts.chain_mode == ChainMode::DUP) {
         bool target_active =
             (config.ipv6_ext_opts.chain_dup_target == IPPROTO_HOPOPTS  && config.ipv6_ext_opts.use_hop_opts)  ||
@@ -2590,20 +1367,19 @@ int main(int argc, char *argv[]) {
             send_sock6 = -1;
         }
     };
-    std::unordered_map<uint32_t, std::string> sn_mac_cache; 
+    std::unordered_map<uint32_t, std::string> sn_mac_cache;
+    std::unordered_map<std::string, std::string> sn_mac_cache6;
     if (config.sn_scan || config.sn6_scan) {
         size_t down_hosts = 0;
-        std::vector<std::string> alive = perform_sn_discovery(ips, config.interface, down_hosts, sn_mac_cache);
+        std::vector<std::string> alive = perform_sn_discovery(ips, config.interface, down_hosts, sn_mac_cache, config.eth_opts, &sn_mac_cache6);
 
         if (!config.scan_type_specified) {
-            // -sn/-sn6 used alone: discovery only, no port scan.
             if (config.print_grepable) {
                  print_grepable_output(config.target_spec_display, alive, config.use_trial_api);
             }
             close_send_sockets();
             return 0;
         }
-        // -sn/-sn6 combined with -sS/-sF/etc: scan only the hosts that answered
         ips = std::move(alive);
         if (ips.empty()) {
             close_send_sockets();
@@ -2645,7 +1421,6 @@ int main(int argc, char *argv[]) {
         }
 
         if (!has_scan_flag) {
-            // --traceroute used alone: trace only, nothing else to run.
             run_traceroute_for_targets();
             close_send_sockets();
             return 0;
@@ -2653,7 +1428,6 @@ int main(int argc, char *argv[]) {
     }
 
     if (!config.skip_ping) {
-        // Determine local subnet once for the first IP (representative)
         uint32_t ping_local_ip  = 0;
         uint32_t ping_netmask   = 0;
         bool     ping_subnet_ok = false;
@@ -2674,7 +1448,6 @@ int main(int argc, char *argv[]) {
             }
         }
 
-        // Collect only external IPs for pinging
         std::vector<std::string> external_ips;
         std::vector<size_t>      external_indices;
         for (size_t i = 0; i < ips.size(); ++i) {
@@ -2695,19 +1468,16 @@ int main(int argc, char *argv[]) {
             std::vector<std::string> surviving_ips;
             surviving_ips.reserve(ips.size());
 
-            // Keep all internal IPs unchanged
             std::unordered_set<size_t> external_set(
                 external_indices.begin(), external_indices.end());
 
             std::vector<bool> keep(ips.size(), true);
             
-
             for (size_t pi = 0; pi < ping_results.size(); ++pi) {
                 const auto& pr  = ping_results[pi];
                 size_t      idx = external_indices[pi];
                 switch (pr.state) {
                     case IcmpHostState::Alive:
-                        // fine — keep
                         break;
                     case IcmpHostState::Dead:
 		        std::cout << "[ping] " << pr.ip
@@ -2736,8 +1506,6 @@ int main(int argc, char *argv[]) {
                                      " (ICMP type 3 code 9:"
                                      " ACL/router policy blocks subnet)"
                                      " — scanning anyway\n";
-                        // keep = true: an active policy device replied,
-                        // so the host exists — TCP ports may still be open.
                         break;
                     case IcmpHostState::HostAdminProhibited:
                         std::cout << "[ping] " << pr.ip
@@ -2745,7 +1513,6 @@ int main(int argc, char *argv[]) {
                                      " (ICMP type 3 code 10:"
                                      " host firewall/ACL denies this IP)"
                                      " — scanning anyway\n";
-                        // keep = true: host is reachable at network layer.
                         break;
                     case IcmpHostState::CommAdminProhibited:
                         std::cout << "[ping] " << pr.ip
@@ -2753,12 +1520,10 @@ int main(int argc, char *argv[]) {
                                      " (ICMP type 3 code 13:"
                                      " iptables REJECT / firewall policy)"
                                      " — scanning anyway\n";
-                        // keep = true: active REJECT means host is definitely up.
                         break;
                 }
             }
 
-            // Rebuild ips and single_results in-place, preserving order
             std::vector<std::string> new_ips;
             new_ips.reserve(ips.size());
             for (size_t i = 0; i < ips.size(); ++i) {
@@ -2800,36 +1565,35 @@ int main(int argc, char *argv[]) {
         DeadlineConfig dl;
         dl.enabled       = true;
         dl.duration_us   = config.deadline_us;
-        dl.tail_us       = DeadlinePacer::default_tail_us(config.deadline_us);   // % of T, measured later
-        dl.start         = total_scan_start;                                      // -T counts from the real scan start
+        dl.tail_us       = DeadlinePacer::default_tail_us(config.deadline_us);
+        dl.start         = total_scan_start;
         dl.total_probes  = static_cast<uint64_t>(ips.size()) * ports.size();
         const size_t bsz = std::max<size_t>(1, config.main_batch_size);
         dl.total_batches = static_cast<uint64_t>(ips.size()) * ((ports.size() + bsz - 1) / bsz);
         const uint64_t groups = (ips.size() + TARGETS_PER_QUEUE - 1) / TARGETS_PER_QUEUE;
         dl.group_pauses   = groups > 0 ? groups - 1 : 0;
-        dl.group_pause_us = 5'000'000ULL;          // matches the 5 s sleep between groups
+        dl.group_pause_us = 5'000'000ULL;
 
-        // ---- % method: one pace percentage scales rate, jitter, batch-delay, bandwidth ----
         const double reserve_us = static_cast<double>(DeadlinePacer::safety_us(config.deadline_us))
                                 + static_cast<double>(dl.tail_us)
                                 + static_cast<double>(dl.group_pauses) * static_cast<double>(dl.group_pause_us);
         const double usable_s = std::max(1e-3, (static_cast<double>(config.deadline_us) - reserve_us) / 1e6);
-        const double r_req    = static_cast<double>(dl.total_probes) / usable_s;     // probes/s needed
+        const double r_req    = static_cast<double>(dl.total_probes) / usable_s;
         const RateConfig& rc0 = config.rate_config;
         const double r_ref = (rc0.enabled && rc0.window_us > 0 && rc0.max_packets > 0)
             ? static_cast<double>(rc0.max_packets) * 1e6 / static_cast<double>(rc0.window_us) : 0.0;
-        const double pace = (r_ref > 0.0) ? std::min(1.0, r_req / r_ref) : 1.0;      // 1.0 = no slowdown needed
+        const double pace = (r_ref > 0.0) ? std::min(1.0, r_req / r_ref) : 1.0;
         const double knob = std::min(1.0, pace * (1.0 + DEADLINE_HEADROOM_PCT / 100.0));
         dl.pace_pct = pace * 100.0;
-        dl.target_pps    = r_req;                         // absolute required rate (probes/s)
-        dl.ref_pps       = r_ref;                         // nominal ceiling used for the %
+        dl.target_pps    = r_req;
+        dl.ref_pps       = r_ref;
         dl.retry_aware   = config.deadline_retry_aware;
-        if (knob < 1.0) {                                                            // slow-only: never speeds anything up
+        if (knob < 1.0) {
             RateConfig& rc = config.rate_config;
             if (rc.enabled && rc.window_us > 0 && rc.max_packets > 0) {
                 const double mx = static_cast<double>(rc.max_packets) * knob;
                 const double mn = static_cast<double>(rc.min_packets) * knob;
-                if (mx < 1.0) {                       // less than 1 packet per window: stretch the window instead
+                if (mx < 1.0) {
                     rc.window_us   = static_cast<uint64_t>(static_cast<double>(rc.window_us) / mx);
                     rc.max_packets = 1;
                     rc.min_packets = 1;
@@ -2847,7 +1611,7 @@ int main(int argc, char *argv[]) {
                     static_cast<double>(config.deadline_us) * DEADLINE_BATCHDELAY_CAP_PCT / 100.0);
                 auto grow = [&](uint64_t v) -> uint64_t {
                     const uint64_t g = std::min<uint64_t>(cap, static_cast<uint64_t>(static_cast<double>(v) / knob));
-                    return std::max<uint64_t>(v, g);  // never shorter than the original
+                    return std::max<uint64_t>(v, g);
                 };
                 bd.delay_us = grow(bd.delay_us);
                 bd.min_us   = grow(bd.min_us);
@@ -2905,22 +1669,24 @@ int main(int argc, char *argv[]) {
                     : batch_probe_volume    >= SQPOLL_FALLBACK_VOLUME)
         );
 
-        //if (config.debug_packet) {
-            //std::cerr << "[main] SQPOLL decision: hosts=" << batch_ips.size()
-                      //<< " ports=" << ports.size()
-                      //<< " volume=" << batch_probe_volume
-                      //<< " pacing=" << (pacing_is_predictable ? "predictable" : "adaptive")
-                     // << " est_duration_ms=" << estimated_duration_ms
-                     // << " min_duration_ms=" << SQPOLL_MIN_DURATION_MS
-                     // << " fallback_volume_threshold=" << SQPOLL_FALLBACK_VOLUME
-                     // << " forced=" << (config.force_sqpoll ? "yes" : "no")
-                      //<< " -> requested=" << (enable_sqpoll ? "yes" : "no") << "\n";
-        //}
-
         {
+            uint16_t udp6_lo = 32768, udp6_hi = 60999;
+            auto widen = [&](uint16_t p) {
+                if (p == 0) return;
+                udp6_lo = std::min(udp6_lo, p);
+                udp6_hi = std::max(udp6_hi, p);
+            };
+            widen(config.base_source_port);
+            for (int s = 0; s < 6; ++s) {
+                if (config.sport_range_cfg.stage_is_range[s]) {
+                    widen(config.sport_range_cfg.stage_min[s]);
+                    widen(config.sport_range_cfg.stage_max[s]);
+                }
+                if (config.gsport_cfg.stage_is_set[s]) widen(config.gsport_cfg.stage_port[s]);
+            }
             std::unique_ptr<GlobalRecvCtx> g_recv_ctx = init_global_recv_ctx(
                 batch_ips, config.rcv_uring_depth, config.user_rcvbuf_size,
-                enable_sqpoll);
+                enable_sqpoll, udp6_lo, udp6_hi);
             GlobalRecvCtx* g_recv = g_recv_ctx.get();
             if (!g_recv || !g_recv->valid) {
                 std::cerr << "[main] Failed to init global recv context for batch "
@@ -3022,7 +1788,7 @@ int main(int argc, char *argv[]) {
                  opts,
                  config.user_rcvbuf_size, config.source_ip,
                  config.send_uring_depth, config.rcv_uring_depth,
-                 config.base_source_port, config.retry_source_port, config.debug_packet,
+                 config.base_source_port, config.debug_packet,
                  config.debug_rtt, config.debug_wsn, config.debug_ttl, config.debug_demux, config.debug_strack, config.debug_send,
                  config.frag_out_of_order, config.frag_overlap, config.frag_overlap_bytes, config.frag_zof,
                  config.sport_range_cfg, config.gsport_cfg, config.initial_rtt_ms,
@@ -3030,16 +1796,12 @@ int main(int argc, char *argv[]) {
                  config.rate_config, config.jitter_config, config.batch_delay_config,
                  config.bandwidth_config,
                  false, g_recv, g_send, config.interface, config.eth_opts,sn_mac_cache,config.enable_version_detection && version_probes_loaded, &vprobes,sv_opts_from_config);
-        }  // g_recv_ctx and g_send_ctx destroyed here — reader thread stops cleanly
-
-        // Copy batch results into the correct global slot
+        }  
         for (size_t j = 0; j < batch_results.size(); ++j) {
             all_results[batch_start + j] = std::move(batch_results[j]);
         }
 
         batch_start = batch_end;
-
-        // Sleep 5 seconds between batches (not after the last one)
         if (batch_start < total_targets && !terminate_flag) {
             std::cout << "[batch] Waiting 5 seconds before next batch...\n";
             std::this_thread::sleep_for(std::chrono::seconds(5));
@@ -3047,7 +1809,7 @@ int main(int argc, char *argv[]) {
         }
     }
     emergency_cleanup();
-    // all_results is already populated — no std::move needed here
+    ndp_release_pins();
     auto total_scan_end = std::chrono::steady_clock::now();
     auto total_duration = total_scan_end - total_scan_start;
 
@@ -3152,6 +1914,10 @@ int main(int argc, char *argv[]) {
         else std::cout << bw.total_bytes_min << "-" << bw.total_bytes_max << " bytes per " << fmt_us(bw.window_us) << "\n";
         std::cout << "Total wall time    : " << std::fixed << std::setprecision(2)
                   << total_elapsed_ms / 1000.0 << "s\n";
+    }
+    if (config.dualstack) {          
+        lan::dualstack_report(ips, all_results, sn_mac_cache, sn_mac_cache6, ports,
+                              terminate_flag.load());
     }
     if (!config.output_file.empty()) {
         save_scan_results(all_results, config.output_file, teeOut.str() + teeErr.str());

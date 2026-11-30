@@ -65,7 +65,6 @@ std::string pick_default_iface() {
     return chosen;
 }
 
-
 constexpr int kProtoColW = 7;  
 constexpr int kIpColW    = 43;  
 constexpr int kDomainColW = 30;
@@ -96,12 +95,12 @@ bool color_enabled_for(ColorMode mode) {
     }
 }
 
-const char* kColorHeader = "1;37";  // bold white
-const char* kColorTcp    = "1;36";  // bold cyan
-const char* kColorQuic   = "1;35";  // bold magenta
-const char* kColorDns    = "1;33";  // bold yellow
-const char* kColorOpen   = "1;32";  // bold green
-const char* kColorClosed = "1;31";  // bold red
+const char* kColorHeader = "1;37";
+const char* kColorTcp    = "1;36";
+const char* kColorQuic   = "1;35";
+const char* kColorDns    = "1;33";
+const char* kColorOpen   = "1;32";
+const char* kColorClosed = "1;31";
 
 std::string proto_label(Proto proto, IpVersion ver) {
     std::string base;
@@ -130,7 +129,6 @@ bool looks_like_responder_port(uint16_t candidate, uint16_t other) {
     return candidate < other;
 }
 
-
 struct AggRow {
     Proto                  proto;
     IpVersion              ip_version;
@@ -148,7 +146,7 @@ std::string agg_key(Proto proto, IpVersion ver, const std::string& responder_ip,
     return k;
 }
 
-} // namespace
+}
 
 bool parse_duration_ms(const std::string& text, int& out_ms) {
     if (text.empty()) return false;
@@ -194,7 +192,6 @@ bool parse_duration_ms(const std::string& text, int& out_ms) {
     return true;
 }
 
-
 Capture::Capture(Options opts) : opts_(std::move(opts)) {}
 
 Capture::~Capture() {
@@ -235,7 +232,6 @@ bool Capture::open_socket() {
         return false;
     }
 
-    // ---- promiscuous mode ----
     struct packet_mreq mreq{};
     mreq.mr_ifindex = ifindex;
     mreq.mr_type    = PACKET_MR_PROMISC;
@@ -422,11 +418,10 @@ void Capture::handle_tcp(IpVersion ver, const std::string& src_ip, const std::st
     }
     if (!opts_.detect_established_traffic) return;
 
-    const bool bare_ack  = ack && !psh && !fin;   // pure ACK: keepalive / acking data
-    const bool fin_ack    = fin && ack;            // graceful close of an established session
-    const bool psh_ack    = psh && ack;            // the ordinary "here's some data" segment
-    const bool bare_psh   = psh && !ack;           // unusual (real stacks set ACK once
-                                                    // established) but still mid-session-only
+    const bool bare_ack  = ack && !psh && !fin;
+    const bool fin_ack    = fin && ack;
+    const bool psh_ack    = psh && ack;
+    const bool bare_psh   = psh && !ack;
 
     if (!(bare_ack || fin_ack || psh_ack || bare_psh)) return;
 
@@ -732,14 +727,10 @@ int run_netradar(const Options& opts) {
         std::cerr << "netradar: " << cap.last_error() << "\n";
         return 1;
     }
-    // One vectorized PTR pass over all unique responder IPs (after capture,
-    // so our own PTR queries are never seen as DNS findings).
     std::vector<std::string> ips;
     ips.reserve(rows.size());
     for (const auto& r : rows) ips.push_back(r.responder_ip);
 
-    // Ctrl-C ends the capture by setting the global terminate_flag; clear it
-    // for the resolve phase so the batch resolver isn't aborted, then restore.
     const bool was_interrupted = terminate_flag.load(std::memory_order_relaxed);
     terminate_flag.store(false, std::memory_order_relaxed);
     if (!ips.empty()) {

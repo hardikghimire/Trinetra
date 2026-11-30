@@ -30,12 +30,11 @@
 #include <unordered_set>
 #include <vector>
 
+#include "parser.hpp"
+
 namespace server {
 namespace {
 
-constexpr int    kDefaultTlsPort   = 8443;
-constexpr int    kMinCount         = 2;     // --count 1 is the default, so it is rejected
-constexpr int    kMaxCount         = 15;
 constexpr size_t kMaxHeaderBytes   = 16 * 1024;
 constexpr size_t kMaxBodyBytes     = 4  * 1024;
 constexpr size_t kMaxOutbufBytes   = 8 * 1024 * 1024;
@@ -43,21 +42,16 @@ constexpr int    kMaxEvents        = 64;
 constexpr int    kReadChunk        = 65536;
 constexpr int    kEpollTimeoutMs   = 500;
 
-// --- hardening knobs -------------------------------------------------
-constexpr int    kTokenBytes            = 24;   // 192-bit random token
-constexpr size_t kMinFixedTokenLen      = 16;    // floor for --server-token
-constexpr int    kMaxAuthFailures       = 8;     // per-IP failures allowed...
-constexpr int    kAuthFailureWindowSec  = 60;    // ...within this window
-constexpr int    kCookieMaxAgeSec       = 3600;  // session cookie lifetime
-constexpr int    kConnIdleTimeoutSec    = 20;    // slowloris guard
+constexpr int    kTokenBytes            = 24;
+constexpr int    kMaxAuthFailures       = 8;
+constexpr int    kAuthFailureWindowSec  = 60;
+constexpr int    kCookieMaxAgeSec       = 3600;
+constexpr int    kConnIdleTimeoutSec    = 20;
 constexpr int    kSweepIntervalSec      = 5;
 constexpr const char* kStunnelDir      = "/etc/stunnel";
 constexpr const char* kStunnelCertPath = "/etc/stunnel/shiv.pem";
 constexpr const char* kCertLockPath    = "/etc/stunnel/.shiv_cert.lock";
 
-// Builds <a><b><port><c> with reserve()+append instead of chained operator+.
-// GCC 15 emits a false-positive -Wstringop-overflow on the operator+ chain
-// (inlined std::string SSO copy); this form is equivalent and warning-free.
 std::string join_path_str(const char* a, const char* b, int port, const char* c) {
     std::string s;
     s.reserve(96);
@@ -90,18 +84,14 @@ void on_signal(int) { g_shutdown = 1; }
 std::string g_self_path;
 bool g_secure_cookies = false;
 
-// One "slot" = one link: its own token, its own public TLS port, its own
-// loopback backend listener, its own stunnel, and its own busy flag. With
-// --count N there are N slots, so N devices can each run a scan at the same
-// time; a single slot still runs only one scan at a time.
 struct Slot {
-    int index = 0;                 // 1-based, for display
-    int tls_port = 0;              // public HTTPS port (stunnel accept)
-    int internal_port = 0;         // 127.0.0.1 backend port (stunnel connect)
-    int listen_fd = -1;            // backend listener
-    int lock_fd = -1;              // per-port flock held for the process lifetime
+    int index = 0;
+    int tls_port = 0;
+    int internal_port = 0;
+    int listen_fd = -1;
+    int lock_fd = -1;
     std::string token;
-    std::string cookie_name;       // cookies are host-scoped, not port-scoped, so name by port
+    std::string cookie_name;
     bool scan_busy = false;
     pid_t running_pid = -1;
     pid_t stunnel_pid = -1;
@@ -109,7 +99,7 @@ struct Slot {
 };
 
 std::vector<std::unique_ptr<Slot>> g_slots;
-std::unordered_map<int, Slot*> g_listen_slots;   // listener fd -> slot
+std::unordered_map<int, Slot*> g_listen_slots;
 
 bool set_cloexec(int fd) {
     int flags = fcntl(fd, F_GETFD, 0);
@@ -163,7 +153,6 @@ std::string random_token(size_t bytes = kTokenBytes) {
     return out;
 }
 
-// Constant-time compare -- closes the timing side-channel on token checks.
 bool tokens_match(const std::string& a, const std::string& b) {
     if (a.empty() || b.empty()) return false;
     if (a.size() != b.size()) return false;
@@ -234,7 +223,6 @@ std::unordered_map<std::string, std::string> parse_query(const std::string& q) {
     return out;
 }
 
-// Parses a `Cookie:` header value ("k1=v1; k2=v2") into a map.
 std::unordered_map<std::string, std::string> parse_cookies(const std::string& header) {
     std::unordered_map<std::string, std::string> out;
     size_t pos = 0;
@@ -275,50 +263,6 @@ std::vector<std::string> list_local_ipv4() {
     freeifaddrs(ifap);
     return out;
 }
-
-bool tokenize_command(const std::string& line, std::vector<std::string>& out, std::string& err) {
-    out.clear();
-    std::string cur;
-    bool in_token = false;
-    size_t i = 0, n = line.size();
-    while (i < n) {
-        char c = line[i];
-        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
-            if (in_token) { out.push_back(cur); cur.clear(); in_token = false; }
-            ++i;
-        } else if (c == '\'') {
-            in_token = true;
-            ++i;
-            while (i < n && line[i] != '\'') { cur.push_back(line[i]); ++i; }
-            if (i >= n) { err = "unterminated ' quote"; return false; }
-            ++i;
-        } else if (c == '"') {
-            in_token = true;
-            ++i;
-            while (i < n && line[i] != '"') {
-                if (line[i] == '\\' && i + 1 < n && (line[i + 1] == '"' || line[i + 1] == '\\')) {
-                    cur.push_back(line[i + 1]);
-                    i += 2;
-                } else {
-                    cur.push_back(line[i]);
-                    ++i;
-                }
-            }
-            if (i >= n) { err = "unterminated \" quote"; return false; }
-            ++i;
-        } else if (c == '\0') {
-            err = "embedded NUL byte";
-            return false;
-        } else {
-            in_token = true;
-            cur.push_back(c);
-            ++i;
-        }
-    }
-    if (in_token) out.push_back(cur);
-    return true;
-}
-
 
 std::string render_terminal_page(const std::string& token) {
     std::ostringstream html;
@@ -617,7 +561,7 @@ enum class ConnState { READING_REQUEST, STREAMING_OUTPUT, DONE };
 struct Connection {
     int fd = -1;
     ConnState state = ConnState::READING_REQUEST;
-    Slot* slot = nullptr;          // the link (listener) that accepted this connection
+    Slot* slot = nullptr;
     std::string peer_ip;
     std::time_t created_at = 0;
 
@@ -729,8 +673,6 @@ std::string security_headers() {
     return h.str();
 }
 
-// --- auth / rate limiting (per slot) -----------------------------------
-
 bool auth_rate_limited(Slot& s, const std::string& ip) {
     std::time_t now = std::time(nullptr);
     auto& st = s.auth_fail[ip];
@@ -789,7 +731,7 @@ void start_run(std::shared_ptr<Connection> c, const std::string& command_line) {
 
     std::vector<std::string> tokens;
     std::string tok_err;
-    if (!tokenize_command(command_line, tokens, tok_err)) {
+    if (!tokenize_command_line(command_line, tokens, tok_err)) {
         s.scan_busy = false;
         send_simple_response(c, 400, "Bad Request", "text/plain", "parse error: " + tok_err + "\n");
         return;
@@ -800,13 +742,11 @@ void start_run(std::shared_ptr<Connection> c, const std::string& command_line) {
         return;
     }
     if (tokens.front() == "shiv") tokens.erase(tokens.begin());
-    for (const auto& t : tokens) {
-        if (t == "--server") {
-            s.scan_busy = false;
-            send_simple_response(c, 400, "Bad Request", "text/plain",
-                                  "refusing to start a nested --server from here\n");
-            return;
-        }
+    if (command_requests_nested_server(tokens)) {
+        s.scan_busy = false;
+        send_simple_response(c, 400, "Bad Request", "text/plain",
+                              "refusing to start a nested --server from here\n");
+        return;
     }
     if (g_self_path.empty()) {
         s.scan_busy = false;
@@ -939,7 +879,6 @@ void dispatch(std::shared_ptr<Connection> c, const HttpRequest& req) {
             return;
         }
 
-        // /kill -- only ever touches this link's own scan
         if (s.running_pid > 0) {
             std::cerr << "[shiv-server] link " << s.index << ": kill requested from " << c->peer_ip
                        << " for pid " << s.running_pid << "\n";
@@ -1058,7 +997,7 @@ void sweep_idle_connections() {
 
     std::vector<int> stale;
     for (auto& [fd, c] : g_conns) {
-        if (c->fd != fd) continue;  // skip child-stdout pipe entries
+        if (c->fd != fd) continue;
         if (c->state == ConnState::READING_REQUEST &&
             now - c->created_at > kConnIdleTimeoutSec) {
             stale.push_back(fd);
@@ -1214,10 +1153,6 @@ void print_captured_stunnel_output(const std::string& log_path) {
     if (!any) std::cerr << "(stunnel produced no output -- it may have exited before printing anything)\n";
 }
 
-// --- strict port-collision handling ------------------------------------
-
-// True if something already holds 0.0.0.0:<port>. Pure bind() probe: it never
-// listens, so it leaves no state behind.
 bool port_in_use(int port) {
     int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (fd < 0) return false;
@@ -1262,12 +1197,8 @@ void report_port_collision(int port, int count) {
     print_port_hint(count);
 }
 
-// Reserves a public port for this slot: (1) takes a per-port flock that is held
-// for the whole process lifetime, so two shiv --server instances can never both
-// own the same port even if they start in the same instant; (2) probes the port
-// for any foreign listener. Prints the reason and returns false on failure.
 bool reserve_public_port(Slot& s, int count) {
-    mkdir(kStunnelDir, 0755);   // EEXIST is fine
+    mkdir(kStunnelDir, 0755);
     const std::string path = port_lock_path(s.tls_port);
     int fd = open(path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
     if (fd < 0) {
@@ -1349,8 +1280,6 @@ bool start_stunnel(Slot& s) {
         return false;
     }
 
-    // The port answers -- but make sure the answer is OUR stunnel and not a
-    // foreign listener that grabbed the port while our stunnel died on bind.
     if (waitpid(pid, &status, WNOHANG) == pid) {
         std::cerr << "stunnel for port " << tls_port << " exited right after start-up; "
                      "another process most likely took the port.\n";
@@ -1367,7 +1296,6 @@ bool start_stunnel(Slot& s) {
     return true;
 }
 
-// Kills exactly the stunnel process this slot spawned -- nothing else.
 void stop_stunnel(Slot& s) {
     if (s.stunnel_pid <= 0) return;
     kill(s.stunnel_pid, SIGTERM);
@@ -1384,9 +1312,6 @@ void stop_stunnel(Slot& s) {
     s.stunnel_pid = -1;
 }
 
-// Creates the slot's 127.0.0.1 backend listener on a kernel-chosen port. The
-// port is never allowed to land inside the public-port range [lo, hi], so a
-// backend listener can never block one of our own stunnel accept ports.
 bool create_backend_listener(Slot& s, int lo, int hi) {
     for (int attempt = 0; attempt < 32; ++attempt) {
         int fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
@@ -1424,9 +1349,6 @@ bool create_backend_listener(Slot& s, int lo, int hi) {
     return false;
 }
 
-// Tears down everything: scan children (gracefully first, so scanner cleanup
-// such as RST-block rules runs), every stunnel, every listener, every port lock.
-// Safe to call at any point of start-up, including after a partial start.
 void shutdown_all() {
     std::vector<pid_t> kids;
     for (auto& [fd, c] : g_conns)
@@ -1434,7 +1356,7 @@ void shutdown_all() {
     for (pid_t p : kids) kill(p, SIGINT);
     for (int i = 0; i < 30 && !kids.empty(); ++i) {
         for (auto it = kids.begin(); it != kids.end();) {
-            if (waitpid(*it, nullptr, WNOHANG) != 0) it = kids.erase(it);   // reaped or not ours
+            if (waitpid(*it, nullptr, WNOHANG) != 0) it = kids.erase(it);
             else ++it;
         }
         if (!kids.empty()) usleep(100000);
@@ -1444,7 +1366,7 @@ void shutdown_all() {
     for (auto& sp : g_slots) {
         stop_stunnel(*sp);
         if (sp->listen_fd >= 0) { close(sp->listen_fd); sp->listen_fd = -1; }
-        if (sp->lock_fd >= 0)   { close(sp->lock_fd);   sp->lock_fd = -1; }   // releases the flock
+        if (sp->lock_fd >= 0)   { close(sp->lock_fd);   sp->lock_fd = -1; }
     }
     if (g_epfd >= 0) { close(g_epfd); g_epfd = -1; }
 }
@@ -1454,92 +1376,11 @@ void shutdown_all() {
 int run(int argc, char* argv[]) {
     ensure_root(argc, argv);
 
-    int base_port = kDefaultTlsPort;
-    int count = 1;
-    bool count_given = false;
-    std::string fixed_token;
-    bool token_given = false;
-
-    auto parse_port = [](const std::string& s, int& out) -> bool {
-        if (s.empty() || s.size() > 5) return false;
-        for (unsigned char c : s) if (!std::isdigit(c)) return false;
-        long v = std::strtol(s.c_str(), nullptr, 10);
-        if (v < 1024 || v > 65535) return false;
-        out = static_cast<int>(v);
-        return true;
-    };
-
-    auto parse_count = [](const std::string& s, int& out) -> bool {
-        if (s.empty() || s.size() > 3) return false;
-        for (unsigned char c : s) if (!std::isdigit(c)) return false;
-        long v = std::strtol(s.c_str(), nullptr, 10);
-        if (v < kMinCount || v > kMaxCount) return false;
-        out = static_cast<int>(v);
-        return true;
-    };
-
-    auto valid_token = [](const std::string& t) -> bool {
-        if (t.size() < kMinFixedTokenLen || t.size() > 128) return false;
-        bool seen[256] = {false};
-        int distinct = 0;
-        for (unsigned char c : t) {
-            if (!(std::isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~')) return false;
-            if (!seen[c]) { seen[c] = true; ++distinct; }
-        }
-        return distinct >= 8;
-    };
-
-    for (int i = 2; i < argc; ++i) {
-        std::string arg = argv[i];
-        auto next = [&](const char* name) -> std::string {
-            if (i + 1 >= argc) {
-                std::cerr << name << " requires a value\n";
-                std::exit(1);
-            }
-            return argv[++i];
-        };
-        if (arg == "--server-port") {
-            if (!parse_port(next("--server-port"), base_port)) {
-                std::cerr << "--server-port must be a whole number from 1024 to 65535\n";
-                return 1;
-            }
-        } else if (arg == "--server-token") {
-            fixed_token = next("--server-token");
-            token_given = true;
-        } else if (arg == "--count") {
-            if (!parse_count(next("--count"), count)) {
-                std::cerr << "--count must be a whole number from " << kMinCount << " to " << kMaxCount
-                          << " (leave --count out to run a single link)\n";
-                return 1;
-            }
-            count_given = true;
-        } else {
-            std::cerr << "Unknown --server option: " << arg << "\n";
-            return 1;
-        }
-    }
-    if (count_given && token_given) {
-        std::cerr << "--server-token cannot be used together with --count "
-                     "(every link gets its own random token)\n";
-        return 1;
-    }
-    if (base_port + count - 1 > 65535) {
-        std::cerr << "--server-port " << base_port << " with --count " << count
-                  << " would need ports up to " << (base_port + count - 1)
-                  << ", which is above 65535. Use a lower --server-port.\n";
-        return 1;
-    }
-    if (token_given && !valid_token(fixed_token)) {
-        std::cerr << "--server-token must be 16-128 characters, only letters, digits and - _ . ~, "
-                     "and not repetitive (e.g. not 'aaaaaaaaaaaaaaaa')\n";
-        return 1;
-    }
-    if (token_given) {
-        std::cerr << "warning: --server-token puts the token in argv, which is visible to "
-                     "any local user via `ps` or /proc/<pid>/cmdline, and often ends up in "
-                     "shell history. Prefer leaving this unset and using the randomly "
-                     "generated token shiv prints on startup.\n";
-    }
+    ServerOptions opts;
+    if (!parse_server_options(argc, argv, opts)) return 1;
+    const int base_port = opts.base_port;
+    const int count = opts.count;
+    const std::string& fixed_token = opts.fixed_token;
 
     g_self_path = resolve_self_path();
     if (g_self_path.empty()) {
@@ -1554,7 +1395,6 @@ int run(int argc, char* argv[]) {
     sigaction(SIGTERM, &sa, nullptr);
     signal(SIGCHLD, SIG_DFL);
 
-    // ---- build the slots: consecutive public ports, one unique token each ----
     std::unordered_set<std::string> used_tokens;
     for (int i = 0; i < count; ++i) {
         auto s = std::make_unique<Slot>();
@@ -1583,7 +1423,6 @@ int run(int argc, char* argv[]) {
         std::cerr << "TLS is not available; falling back to plaintext, loopback-only links.\n";
     }
 
-    // ---- strict collision check: every public port must be free, or we exit ----
     if (tls_possible) {
         for (auto& sp : g_slots) {
             if (!reserve_public_port(*sp, count)) {
@@ -1593,7 +1432,6 @@ int run(int argc, char* argv[]) {
         }
     }
 
-    // ---- backend listeners + epoll ----
     g_epfd = epoll_create1(EPOLL_CLOEXEC);
     if (g_epfd < 0) {
         std::cerr << "epoll_create1() failed: " << strerror(errno) << "\n";
@@ -1609,7 +1447,6 @@ int run(int argc, char* argv[]) {
         g_listen_slots[sp->listen_fd] = sp.get();
     }
 
-    // ---- stunnel per slot; any failure is fatal and cleans up everything ----
     if (tls_possible) {
         for (auto& sp : g_slots) {
             if (!write_stunnel_config(sp->tls_port, sp->internal_port)) {
@@ -1627,7 +1464,6 @@ int run(int argc, char* argv[]) {
     }
     g_secure_cookies = tls_possible;
 
-    // ---- startup output ----
     auto ips = list_local_ipv4();
     const std::string host = ips.empty() ? "<this-host-ip>" : ips.front();
 
@@ -1672,7 +1508,6 @@ int run(int argc, char* argv[]) {
     }
     std::cout.flush();
 
-    // ---- event loop ----
     std::vector<struct epoll_event> events(kMaxEvents);
     while (!g_shutdown) {
         int n = epoll_wait(g_epfd, events.data(), kMaxEvents, kEpollTimeoutMs);

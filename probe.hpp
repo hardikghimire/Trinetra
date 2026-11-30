@@ -13,44 +13,37 @@
 #include <mutex>
 #include <atomic>
 
-/* ── PCRE2 ── */
 #define PCRE2_CODE_UNIT_WIDTH 8
 #include <pcre2.h>
 
-/* ── Compat typedefs (mirrors Nmap's nbase types) ── */
 using u8  = uint8_t;
 using u16 = uint16_t;
 using u32 = uint32_t;
 
-/* ── Tuneable limits (every constant here is referenced) ── */
-static constexpr int DEFAULT_SERVICEWAITMS  = 5000;   // default per-probe totalwaitms
-static constexpr int DEFAULT_TCPWRAPPEDMS   = 3000;   // default tcpwrappedms (nmap default)
+static constexpr int DEFAULT_SERVICEWAITMS  = 5000;
+static constexpr int DEFAULT_TCPWRAPPEDMS   = 3000;
 static constexpr int MAXFALLBACKS           = 20;
 static constexpr int MAX_VERSION_INTENSITY  = 9;
 static constexpr int SERVICE_FIELD_LEN      = 80;
 static constexpr int SERVICE_EXTRA_LEN      = 256;
 static constexpr int SERVICE_TYPE_LEN       = 32;
 
-/* ── Tunnel type ── */
 enum class ServiceTunnel : uint8_t {
     NONE = 0,
     SSL  = 1,
 };
 
-/* ── Final state of a match run. matchResponse() is a one-shot matcher, so only
- *    terminal states exist (there is no incremental probe state machine). ── */
 enum class ProbeState : uint8_t {
     FINISHED_HARDMATCHED,
     FINISHED_SOFTMATCHED,
     FINISHED_NOMATCH,
     FINISHED_EXCLUDED,
-    FINISHED_TCPWRAPPED,   // peer closed the connection immediately without sending anything
+    FINISHED_TCPWRAPPED,
 };
 
-/* ── Result of a single regex match attempt ── */
 struct MatchDetails {
     bool        isSoft      = false;
-    const char *serviceName = nullptr;   /* owned by the ServiceProbeMatch */
+    const char *serviceName = nullptr;
     const char *product    = nullptr;
     const char *version    = nullptr;
     const char *info       = nullptr;
@@ -62,22 +55,15 @@ struct MatchDetails {
     const char *cpe_h      = nullptr;
 };
 
-/* ── Excluded port list ── */
 struct ExcludedPorts {
     std::vector<u16> tcp_ports;
     std::vector<u16> udp_ports;
     std::vector<u16> sctp_ports;
 
     bool contains(u16 port, int proto) const;
-    /* Parse "T:9100-9107,U:161,T:80,443" style specs. A T:/U:/S: prefix applies to
-     * every following item until the next prefix; items without any prefix apply
-     * to all protocols. */
     void parse(const std::string &spec);
 };
 
-/* ════════════════════════════════════════════════════════
-   ServiceProbeMatch — one match/softmatch line
-   ════════════════════════════════════════════════════════ */
 class ServiceProbeMatch {
 public:
     ServiceProbeMatch();
@@ -87,45 +73,34 @@ public:
 
     void init(const char *matchtext, int lineno);
 
-    /* Thread-safe. The returned pointer (and every string inside it) lives in
-     * per-thread scratch memory: it is valid only until the next testMatch() call
-     * on the SAME thread, so consume or copy it immediately. */
     const MatchDetails *testMatch(const u8 *buf, int buflen);
 
     const char *getName() const { return servicename_; }
     bool        isSoft()  const { return isSoft_; }
 
 private:
-    /* ── identity ── */
     int         deflineno_   = -1;
     bool        initialized_ = false;
-    char       *servicename_ = nullptr;   /* owned (malloc) */
-    char       *matchstr_    = nullptr;   /* raw regex text, owned */
+    char       *servicename_ = nullptr;
+    char       *matchstr_    = nullptr;
     bool        isSoft_      = false;
     std::string prefix_literal_;
     bool        has_prefix_filter_ = false;
 
-    /* ── PCRE2 objects ── */
-    pcre2_code          *regex_  = nullptr;      /* interpreter copy; never JIT-compiled */
+    pcre2_code          *regex_  = nullptr;
     bool                 flag_i_ = false;
     bool                 flag_s_ = false;
     std::atomic<bool>    compiled_       {false};
     std::atomic<bool>    compile_failed_ {false};
     std::mutex           compile_mu_;
-    bool ensureCompiled();                       /* false => regex is invalid, never matches */
+    bool ensureCompiled();
 
-    /* PCRE2 forbids JIT-compiling a pattern that other threads may be matching
-     * with, so the JIT version is a SEPARATE compiled copy that is published
-     * atomically once ready. Threads use whichever copy they load; the
-     * interpreter copy always stays valid. */
     std::atomic<pcre2_code *> jit_regex_     {nullptr};
     std::atomic<bool>         jit_attempted_ {false};
     std::atomic<int>          hit_count_     {0};
     std::mutex                jit_compile_mu_;
     void maybeJitCompile();
 
-    /* One scratch area PER THREAD (shared by all templates), so memory does not
-     * grow with probe-file size and nothing mutable is shared between threads. */
     struct MatchScratch {
         pcre2_match_data    *mdata     = nullptr;
         pcre2_match_context *mctx      = nullptr;
@@ -144,7 +119,6 @@ private:
     };
     static MatchScratch &getScratch();
 
-    /* ── Version templates (owned strings) ── */
     char *tmpl_product_    = nullptr;
     char *tmpl_version_    = nullptr;
     char *tmpl_info_       = nullptr;
@@ -169,9 +143,6 @@ private:
     static char *transformCPE(const char *s);
 };
 
-/* ════════════════════════════════════════════════════════
-   ServiceProbe — one Probe block in nmap-service-probes
-   ════════════════════════════════════════════════════════ */
 class ServiceProbe {
 public:
     ServiceProbe();
@@ -179,7 +150,6 @@ public:
     ServiceProbe(const ServiceProbe &) = delete;
     ServiceProbe &operator=(const ServiceProbe &) = delete;
 
-    /* Accessors */
     const char *getName()         const { return probename_; }
     int         getProtocol()     const { return probeprotocol_; }
     bool        isNullProbe()     const { return probestringlen_ == 0; }
@@ -194,7 +164,6 @@ public:
         return probestring_;
     }
 
-    /* Parsing (called from file parser) */
     void setProbeDetails(char *pd, int lineno);
     void setProbeString(const u8 *ps, int len);
     void setProbablePorts(ServiceTunnel tunnel, const char *portstr, int lineno);
@@ -203,8 +172,6 @@ public:
     bool portIsProbable(ServiceTunnel tunnel, u16 portno) const;
     bool portIsSSL(u16 portno) const;
     bool serviceIsPossible(const char *sname) const;
-    /* Returns the first matching template, or nullptr. Same lifetime rule as
-     * ServiceProbeMatch::testMatch(). */
     const MatchDetails *testMatch(const u8 *buf, int buflen);
 
     char          *fallbackStr                  = nullptr;
@@ -224,8 +191,8 @@ private:
     int         totalwaitms_     = DEFAULT_SERVICEWAITMS;
     int         tcpwrappedms_    = DEFAULT_TCPWRAPPEDMS;
 
-    std::vector<u16> probableports_;     /* plain TCP/UDP ports */
-    std::vector<u16> probablesslports_;  /* SSL-wrapped ports   */
+    std::vector<u16> probableports_;
+    std::vector<u16> probablesslports_;
 
     std::vector<const char *>        detectedServices_;
     std::vector<ServiceProbeMatch *> matches_;
@@ -233,9 +200,6 @@ private:
     void setPortVector(std::vector<u16> *portv, const char *portstr, int lineno);
 };
 
-/* ════════════════════════════════════════════════════════
-   AllProbes — the global probe database
-   ════════════════════════════════════════════════════════ */
 class AllProbes {
 public:
     AllProbes();
@@ -243,24 +207,20 @@ public:
     AllProbes(const AllProbes &) = delete;
     AllProbes &operator=(const AllProbes &) = delete;
 
-    /* Load and parse nmap-service-probes file (throws std::runtime_error) */
     void loadFromFile(const char *filename);
     void compileFallbacks();
 
     ServiceProbe *getProbeByName(const char *name, int proto) const;
     bool          isExcluded(u16 port, int proto) const;
 
-    /* Probes that list `port` for this proto/tunnel, in probe-file order. Never null. */
     const std::vector<ServiceProbe *> &probesForPort(int proto, ServiceTunnel tunnel, u16 port) const;
 
-    std::vector<ServiceProbe *> probes;   /* all non-null probes */
+    std::vector<ServiceProbe *> probes;
     ServiceProbe               *nullProbe = nullptr;
     ExcludedPorts excludedPorts;
     bool          excluded_seen = false;
 
 private:
-    /* plain-port index and ssl-port index are separate: a probe listed only under
-     * sslports must be found for tunnel==SSL and only then. */
     std::unordered_map<uint32_t, std::vector<ServiceProbe *>> portIndex_;
     void buildPortIndex();
     static uint32_t portIndexKey(int proto, ServiceTunnel tunnel, u16 port) {
@@ -269,9 +229,6 @@ private:
     }
 };
 
-/* ════════════════════════════════════════════════════════
-   ServiceNFO — result accumulator for one port under match
-   ════════════════════════════════════════════════════════ */
 class ServiceNFO {
 public:
     ServiceNFO() = default;
@@ -281,11 +238,11 @@ public:
 
     u16  portno = 0;
     int  proto  = IPPROTO_TCP;
-    int  version_intensity = 7;   /* recorded in the fingerprint header only */
+    int  version_intensity = 7;
 
     ServiceTunnel tunnel = ServiceTunnel::NONE;
 
-    const char *probe_matched  = nullptr;  /* service name, or nullptr */
+    const char *probe_matched  = nullptr;
     bool        softMatchFound = false;
 
     char product_matched   [SERVICE_FIELD_LEN] = {};
@@ -304,7 +261,6 @@ public:
     void clearMatchFields();
     void resetFingerprint();
 
-    /* Service fingerprint (unmatched services) */
     void        addToFingerprint(const char *probeName, const u8 *resp, int resplen);
     const char *getFingerprint(int *flen = nullptr);
 
@@ -317,9 +273,6 @@ private:
     void addFpString(const char *s, int wrapat);
 };
 
-/* ════════════════════════════════════════════════════════
-   ScanResult — what we know after running all probes
-   ════════════════════════════════════════════════════════ */
 struct ScanResult {
     u16           port       = 0;
     int           proto      = IPPROTO_TCP;
@@ -336,14 +289,10 @@ struct ScanResult {
     std::string   fingerprint;
 };
 
-/* ════════════════════════════════════════════════════════
-   ProbeEngine — matches one captured response against the probe database
-   ════════════════════════════════════════════════════════ */
-/* Optional facts about how the response was captured. */
 struct MatchContext {
-    const char *probe_name = nullptr;          /* probe whose payload produced the response (tried first) */
-    bool        closed_without_data = false;   /* peer closed (EOF) and sent nothing */
-    long        elapsed_ms = -1;               /* connect-to-close time of that attempt; -1 = unknown */
+    const char *probe_name = nullptr;
+    bool        closed_without_data = false;
+    long        elapsed_ms = -1;
 };
 
 class ProbeEngine {
@@ -367,9 +316,9 @@ private:
 };
 
 struct VersionDetectOptions {
-    int         timeout_sec         = 3;    // read/response timeout
-    int         connect_timeout_sec = 0;    // 0 = same as timeout_sec
-    int         intensity           = 4;    // 1-9
+    int         timeout_sec         = 3;
+    int         connect_timeout_sec = 0;
+    int         intensity           = 4;
     bool        udp                 = false;
     bool        force_raw           = false;
     bool        force_http          = false;
@@ -382,18 +331,16 @@ struct VersionDetectOptions {
     std::string tls_cert;
     std::string tls_key;
     std::string tls_sni;
-    std::string host_override;      // --sv-host: force the Host:/SNI value
-    std::string request_path = "/"; // path used by --http/--https and the fallback chain
+    std::string host_override;
+    std::string request_path = "/";
 
-    // Reactor tuning (0 / empty = built-in defaults)
-    size_t      max_response_bytes  = 0;    // per-capture cap
+    size_t      max_response_bytes  = 0;
     std::string tls_ciphers_tls12;
     std::string tls_ciphersuites_tls13;
-    int         min_connect_ms      = 0;    // floor of the adaptive connect timeout
-    unsigned    reactor_threads     = 0;    // only effective before the first scan
+    int         min_connect_ms      = 0;
+    unsigned    reactor_threads     = 0;
 };
 
-/* ── Free helpers ── */
 void parse_nmap_service_probe_file(AllProbes *AP, const char *filename);
 
 int run_version_probe(AllProbes &probes, const std::string &target_ip,
