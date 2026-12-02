@@ -24,7 +24,6 @@
 - [Usage](#usage)
 - [Architecture (for contributors)](#architecture-for-contributors)
 - [A note on naming](#a-note-on-naming)
-- [Troubleshooting](#troubleshooting)
 - [Contributing](#contributing)
 - [Acknowledgments](#acknowledgments)
 
@@ -691,18 +690,6 @@ The CLI reference and `setup.sh` currently refer to the binary as
 `/usr/share/shiv/`. The repository is named **Trinetra**. Until the
 two are unified, use whichever name your build actually produces:
 `shiv` in most builds today.
-
----
-
-## Troubleshooting
-
-| Symptom | Cause & Fix |
-|---|---|
-| **"Shiv's minimum requirement kernel version is 6.12"** | Your kernel is too old. Upgrade to 6.12+ and reboot. On Debian/Ubuntu, consider HWE or mainline kernels; on Arch, `linux` or `linux-lts` (current LTS is fine). |
-| **"Missing source files: ..."** | `setup.sh` expects `mac-vendors.txt`, `ports.txt`, `signatures.conf`, `shiv_split.conf`, and the `ranges/*.txt` files in the repo root. Clone the full repository and run the script from the project root. |
-| **"This script requires sudo privileges"** | Run with `sudo ./setup.sh`. For manual runs, either be root or grant the binary `CAP_NET_RAW` / `CAP_NET_ADMIN` / `CAP_SYS_ADMIN`. |
-| **`--handshake` / `--isolate` / `--version` are unknown flags** | Those aren't real flags. Use `-G` for state-machine handshake, `--split` for namespace isolation, and `-sV` for version detection. |
-| **A TLS port shows no version info** | Run with verbose output: the handshake trace names the alert, cipher and certificate seen, which usually explains the failure. |
 
 ---
 
