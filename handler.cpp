@@ -3787,7 +3787,7 @@ void print_full_help(const std::string &arg) {
 		std::cerr << color::yellow << " -S" << color::reset << " <ip> Specify source IP address\n";
 		std::cerr << color::yellow << " -p" << color::reset << " <port> | <port,port> | port-port | <ports.txt> (one port per line, '#' comments allowed; any invalid entry aborts)\n";
 		std::cerr << color::yellow << " --badsum" << color::reset << " | <hex> Send invalid checksum default: auto | --badsum 0xffff\n";
-		std::cerr << color::yellow << " --prsum" << color::reset << " Send partial invalid checksum (lower,upper,bitflip,middle,swap,incremental,pattern,rfc1141,seq-tied,port-tied,carry-break,valid-ish,\n";
+		std::cerr << color::yellow << " --prsum" << color::reset << " Send partial invalid checksum (lower,upper,bitflip,middle,swap,incremental,pattern,port-tied,carry-break,valid-ish,\n";
 		std::cerr << "                                                                               null,msb,lsb3,rfc1141,seq-tied,goodbye,timestamp-lie,ones-complement,walking-bit,entropy)\n\n";
 		help_section("IP Headers");
 		std::cerr << color::green << "IP Headers:\n" << color::reset;
@@ -3870,7 +3870,7 @@ void print_full_help(const std::string &arg) {
 		std::cerr << "     " << color::yellow << "shiv 10.0.0.0/24 -p 1-1000 --dscp AF41" << color::reset << "\n";
 		std::cerr << "     " << color::yellow << "shiv example.com -p 443 --dscp 46" << color::reset << "\n\n";
 
-		std::cerr << color::yellow << " --ip-id <constant int>" << color::reset << " <mode> Set IP ID generation strategy\n\n";
+		std::cerr << color::yellow << " --ip-id <mode|0-65535>" << color::reset << " Set IP ID generation strategy (a number = fixed ID)\n\n";
 
 		std::cerr << color::white << "   Available Modes:\n" << color::reset;
 		std::cerr << "     " << color::yellow << "random" << color::reset << "      # Random ID (default) - Randomized per packet\n";
@@ -3927,6 +3927,8 @@ void print_full_help(const std::string &arg) {
         	std::cerr << color::green << "Version Detection (-sV) Options:\n" << color::reset;
 		std::cerr << color::yellow << " -sV" << color::reset << " enable service/version detection on open ports\n";
 		std::cerr << color::yellow << " --sv-timeout" << color::reset << " <sec> response/read timeout once connected (default 3)\n";
+		std::cerr << color::yellow << " --sv-connect-timeout" << color::reset << " <sec> connect timeout in seconds (default 0 = use --sv-timeout)\n";
+		std::cerr << color::yellow << " --intensity" << color::reset << " <n> probe intensity (default 7)\n";
 		std::cerr << color::yellow << " --udp" << color::reset << " probe UDP instead of TCP\n";
 		std::cerr << color::yellow << " --force-raw" << color::reset << " banner-grab only, skip HTTP/TLS probes\n";
 		std::cerr << color::yellow << " --force-http" << color::reset << " force an HTTP GET probe\n";
@@ -3939,6 +3941,7 @@ void print_full_help(const std::string &arg) {
 		std::cerr << color::yellow << " --tls-sni" << color::reset << " <name> override TLS SNI hostname\n";
 		std::cerr << color::yellow << " --host" << color::reset << " <value> override the HTTP Host: header value\n";
 		std::cerr << color::yellow << " --verbose" << color::reset << " verbose version-detection diagnostics\n";
+		std::cerr << color::yellow << " --save" << color::reset << " <file> save version-detection results to a file\n";
 		std::cerr << color::dim << " (all of the above are ignored unless -sV is also given)\n\n" << color::reset;
                 help_section("TCP Options Control");
 		std::cerr << color::green << "TCP Options Control:\n" << color::reset;
@@ -3946,7 +3949,7 @@ void print_full_help(const std::string &arg) {
 		std::cerr << color::yellow << " --mss" << color::reset << " <value> Set MSS value (0-65535, default: 1460)\n";
 		std::cerr << color::yellow << " --t" << color::reset << " <value> Set fixed TCP timestamp TSval (0-4294967295, default: realistic but masked per-probe clock value)\n";
 		std::cerr << color::yellow << " --tsecr" << color::reset << " <value> Set TCP TSecr value (hex: 0x123 or decimal, default: 0)\n";
-		std::cerr << color::yellow << " --nops" << color::reset << " <count> Add NOPs to TCP options (default: 1)\n";
+		std::cerr << color::yellow << " --nops" << color::reset << " <count> Add NOPs to TCP options (0-300, default: 0)\n";
 		std::cerr << color::yellow << " --sack" << color::reset << " <on|off> Enable/disable SACK option (default: on)\n";
 		std::cerr << color::yellow << " --tcp-mtcp"    << color::reset << "  Add MPTCP MP_CAPABLE option (kind 30)\n";
         	std::cerr << color::yellow << " --tcp-ao"       << color::reset << " <kid:rnext:maclen>  Add TCP-AO option (kind 29), default 1:1:12\n";
@@ -3954,10 +3957,10 @@ void print_full_help(const std::string &arg) {
 		std::cerr << color::yellow << " --seq-num" << color::reset << " <value> Set TCP sequence number (0-4294967295U, default: random)\n\n";
 
 		std::cerr << color::yellow << " --inj-tfo-cookie" << color::reset << " <val> Inject TFO cookie (length, string=direct, 0x=hex)\n";
-		std::cerr << "                                                      Length must be ODD number for valid TFO\n";
-		std::cerr << "                                                      Use EVEN number for TCP stack confusion attack\n";
+		std::cerr << "                                                      Length must be ODD for a valid TFO option (the tool adds a 1-byte marker, so wire cookie = your bytes + 1)\n"; 
+		std::cerr << "                                                      Use EVEN length for a deliberately invalid cookie (TCP stack confusion test); it is sent as-is\n";
 		std::cerr << "                                                      Handler:\n";
-		std::cerr << "                                                      len:N Random cookie of N bytes (N must be ODD, >=5)\n";
+		std::cerr << "                                                      len:N Random cookie of N bytes (1-253; ODD = valid, EVEN = invalid)\n";  
 		std::cerr << "                                                      str:S String cookie S\n";
 		std::cerr << "                                                      hex:H Hex cookie 0xH\n";
 		std::cerr << "                                                      Examples:\n";
@@ -3969,7 +3972,7 @@ void print_full_help(const std::string &arg) {
 		std::cerr << color::green << "---------------------------------\n\n" << color::reset;
 
 		std::cerr << color::green << "IP Fragmentation:\n" << color::reset;
-		std::cerr << "  " << color::yellow << "-f <size>" << color::reset << "                 Fragment size (8-65528, must be multiple of 8)\n";
+		std::cerr << "  " << color::yellow << "-f <size>" << color::reset << "  Fragment size: even number 2-65528 (multiples of 8 are RFC 791 valid; other sizes make malformed fragments for evasion testing; IPv6 rounds down to a multiple of 8)\n";
 		std::cerr << "\n";
 		std::cerr << "  " << color::green << "       Reassembly Variations:\n" << color::reset;
 		std::cerr << "    " << color::yellow << "         --frag ofo" << color::reset << "              Send Out-Of-Order fragments\n";
@@ -4159,9 +4162,7 @@ void print_full_help(const std::string &arg) {
 	        std::cerr << color::yellow << "  --retries-min" << color::reset << " <1-5>            Floor for retries per port; used when replies show little or no packet loss, or when nothing replies (default: 2)\n";
 		std::cerr << color::yellow << "  --retries-max" << color::reset << " <1-5>            Ceiling for retries per port; reached when replies that needed a retry show heavy loss; must be >= --retries-min (default: 5)\n\n";
 		std::cerr << color::yellow << "  --cong-alpha-up" << color::reset << " <0-1>         EMA smoothing weight when congestion is rising (default: 0.5, higher = reacts faster)\n";
-		std::cerr << color::yellow << "  --cong-alpha-down" << color::reset << " <0-1>       EMA smoothing weight when congestion is falling (default: 0.1, lower = recovers slower/more cautiously)\n";
-		std::cerr << color::yellow << "  --retries-min" << color::reset << " <1-5>            Minimum retries per port, used when there is no congestion (default: 2)\n";
-		std::cerr << color::yellow << "  --retries-max" << color::reset << " <1-5>            Maximum retries per port, reached at full congestion; must be >= --retries-min (default: 5)\n\n";
+		std::cerr << color::yellow << "  --cong-alpha-down" << color::reset << " <0-1>       EMA smoothing weight when congestion is falling (default: 0.1, lower = recovers slower/more cautiously)\n\n";
 
 		std::cerr << color::yellow << "  --rto-mult" << color::reset << " <n>                RTT-variance multiplier in the RTO formula base_rtt + n*rttvar (default: 4, Jacobson/Karels)\n";
 		std::cerr << color::yellow << "  --rto-pad1" << color::reset << " <ms>               Extra timeout padding added on 1st retry (default: 40ms)\n";
@@ -4238,7 +4239,7 @@ void print_full_help(const std::string &arg) {
 		          << "     Detect WSN (Window Size Negotiation) inconsistent anomalies\n";
 		          
 		std::cerr << "         "
-		          << color::yellow << "tll" << color::reset
+		          << color::yellow << "ttl" << color::reset
 		          << "     Display TTL (Time To Live) and target hop distance\n";
 
 		std::cerr << "         "
