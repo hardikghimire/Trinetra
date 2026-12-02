@@ -814,7 +814,7 @@ bool parse_chain_option(const std::string& arg, Ipv6ExtHeaderOptions& out) {
 
     if (name == "rand")    { out.chain_mode = ChainMode::RAND;    return true; }
     if (name == "reverse") { out.chain_mode = ChainMode::REVERSE; return true; }
-    if (name == "split")   { out.chain_mode = ChainMode::SPLIT;   return true; }
+    if (name == "split")   { std::cerr << "--chain split is not implemented (needs extension-header-aware IPv6 fragmentation).\n"; return false; }
 
     if (name == "custom") {
         if (val.empty()) {
@@ -1464,14 +1464,8 @@ bool parse_command_line(int argc, char* argv[], ShivConfig& config, std::vector<
                     config.tfo_cookie_random = true;
                     
                     if (config.tfo_cookie_length % 2 == 0) {
-                        std::cout << "[INFO] TFO cookie length " << config.tfo_cookie_length 
-                                  << " is EVEN. Auto-correcting to " 
-                                  << (config.tfo_cookie_length + 1) << " (ODD)\n";
-                        config.tfo_cookie_length++;
-                    }
-                    if (config.tfo_cookie_length < 5) {
-                        config.tfo_cookie_length = 5;
-                        std::cout << "[INFO] Minimum TFO cookie is 5 bytes\n";
+                        std::cout << "[WARNING] TFO cookie length " << config.tfo_cookie_length
+                                  << " is EVEN: wire cookie will be odd-length (invalid TFO). Sent as-is.\n";
                     }
                     std::cout << "TFO: Random cookie length: " << config.tfo_cookie_length << " bytes\n";
                 } catch (const std::exception& e) {
@@ -1483,8 +1477,8 @@ bool parse_command_line(int argc, char* argv[], ShivConfig& config, std::vector<
                 config.tfo_cookie_str = tfo_arg.substr(4);
                 size_t byte_count = config.tfo_cookie_str.length();
                 if (byte_count % 2 == 0) {
-                    std::cout << "[WARNING] String cookie will be " << byte_count 
-                              << " bytes (EVEN). Auto-padding to make ODD.\n";
+                    std::cout << "[WARNING] String cookie is " << byte_count
+                              << " bytes (EVEN): wire cookie will be odd-length (invalid TFO). Sent as-is.\n";
                 }
                 std::cout << "TFO: String cookie: \"" << config.tfo_cookie_str 
                           << "\" (" << byte_count << " bytes)\n";
@@ -1496,8 +1490,8 @@ bool parse_command_line(int argc, char* argv[], ShivConfig& config, std::vector<
                 size_t byte_count = hex_str.length() / 2;
                 if (hex_str.length() % 2 != 0) byte_count++;
                 if (byte_count % 2 == 0) {
-                    std::cout << "[WARNING] Hex cookie will be " << byte_count 
-                              << " bytes (EVEN). Auto-padding to make ODD.\n";
+                    std::cout << "[WARNING] Hex cookie is " << byte_count
+                              << " bytes (EVEN): wire cookie will be odd-length (invalid TFO). Sent as-is.\n";
                 }
                 std::cout << "TFO: Hex cookie: 0x" << hex_str 
                           << " (" << byte_count << " bytes)\n";
@@ -1756,7 +1750,7 @@ bool parse_command_line(int argc, char* argv[], ShivConfig& config, std::vector<
 	    if (size_str.empty()) {
 		std::cerr << "-f: no size specified.\n"
 		          << "    Usage: -f <size>  (default: 8)\n"
-		          << "    Standard range : 8-65528, multiple of 8 (RFC 791)\n"
+		          << "    Standard range : even 8-65528 (multiples of 8 are RFC 791 valid)\n"
 		          << "    Experimental   : 2, 4, 6 (intentionally malformed, for evasion testing)\n";
 		exit(1);
 	    }
@@ -1771,19 +1765,22 @@ bool parse_command_line(int argc, char* argv[], ShivConfig& config, std::vector<
 		int val = std::stoi(size_str);
 		if (val < 2 || val > 65528) {
 		    std::cerr << "-f: size " << val << " is out of range.\n"
-		              << "    Standard range : 8-65528, multiple of 8 (RFC 791)\n"
+		              << "    Standard range : even 8-65528 (multiples of 8 are RFC 791 valid)\n"
 		              << "    Experimental   : 2, 4, 6 (intentionally malformed, for evasion testing)\n";
 		    exit(1);
 		}
 		if (val % 2 != 0) {
 		    std::cerr << "-f: size " << val << " is not a multiple of 2.\n"
-		              << "    Standard range : 8-65528, multiple of 8 (RFC 791)\n"
+		              << "    Standard range : even 8-65528 (multiples of 8 are RFC 791 valid)\n"
 		              << "    Experimental   : 2, 4, 6 (intentionally malformed, for evasion testing)\n";
 		    exit(1);
 		}
 		if (val < 8) {
 		    std::cerr << "[WARN] -f " << val << ": experimental fragment size — produces intentionally\n"
 		              << "       malformed fragments that violate RFC 791. Use only for evasion testing.\n";
+		}
+		if (val >= 8 && val % 8 != 0) {
+		    std::cerr << "[WARN] -f " << val << ": not a multiple of 8, so IPv4 fragments will be malformed (IPv6 rounds down to a multiple of 8).\n";
 		}
 		config.frag_offset_size = static_cast<uint16_t>(val);
 	    } catch (const std::exception&) {
@@ -2312,6 +2309,18 @@ bool parse_command_line(int argc, char* argv[], ShivConfig& config, std::vector<
                 config.sv_timeout_sec = std::stoi(get_next_arg(idx, "--sv-timeout"));
             } catch (const std::exception&) {
                 std::cerr << "--sv-timeout: invalid numeric value\n";
+                exit(1);
+            }
+        }},
+        {"--sv-connect-timeout", [&](int& idx) {
+            try {
+                config.sv_connect_timeout_sec = std::stoi(get_next_arg(idx, "--sv-connect-timeout"));
+            } catch (const std::exception&) {
+                std::cerr << "--sv-connect-timeout: invalid numeric value\n";
+                exit(1);
+            }
+            if (config.sv_connect_timeout_sec < 0) {
+                std::cerr << "--sv-connect-timeout: must be >= 0\n";
                 exit(1);
             }
         }},
