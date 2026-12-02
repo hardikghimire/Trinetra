@@ -1295,37 +1295,164 @@ static std::string udp_bytes(std::initializer_list<unsigned> v) {
 }
 
 static const std::unordered_map<uint16_t, std::string>& udp_probe_table() {
-    static const std::unordered_map<uint16_t, std::string> table = {
-        {53,   udp_bytes({0x5A,0x17, 0x10,0x00, 0,0, 0,0, 0,0, 0,0})},
-        {69,   udp_bytes({0,1}) + "shiv-probe" + std::string(1, '\0') + "octet" + std::string(1, '\0')},
-        {111,  udp_bytes({0x53,0x48,0x49,0x56, 0,0,0,0, 0,0,0,2, 0,1,0x86,0xA0, 0,0,0,2,
-                          0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0})},
-        {123,  []{ std::string s(48, '\0'); s[0] = 0x1B;
-                   const unsigned x[8] = {0xE7,0x7A,0x31,0x5B, 0x53,0x48,0x49,0x56};
-                   for (int i = 0; i < 8; ++i) s[40 + i] = static_cast<char>(x[i]);
-                   return s; }()},
-        {137,  std::string("\x82\x28\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x20", 13) + "CK" +
-               std::string(30, 'A') + std::string("\x00\x00\x21\x00\x01", 5)},
-        {161,  std::string("\x30\x29\x02\x01\x00\x04\x06public\xa0\x1c\x02\x04\x00\x00\x00\x01"
-                           "\x02\x01\x00\x02\x01\x00\x30\x0e\x30\x0c\x06\x08\x2b\x06\x01\x02"
-                           "\x01\x01\x01\x00\x05\x00", 43)},
-        {520,  []{ std::string s(24, '\0'); s[0] = 1; s[1] = 1; s[23] = 16; return s; }()},
-        {623,  udp_bytes({0x06,0x00,0xFF,0x06, 0x00,0x00,0x11,0xBE, 0x80,0x00,0x00,0x00})},
-        {1194, udp_bytes({0x38, 1,2,3,4,5,6,7,8, 0, 0,0,0,0})},
-        {1434, udp_bytes({0x02})},
-        {1900, std::string("M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\n"
-                           "MAN: \"ssdp:discover\"\r\nMX: 1\r\nST: ssdp:all\r\n\r\n")},
-        {3478, udp_bytes({0x00,0x01,0x00,0x00, 0x21,0x12,0xA4,0x42,
-                          0x53,0x48,0x49,0x56,0x50,0x52,0x4F,0x42,0x45,0x30,0x31,0x32})},
-        {5060, std::string("OPTIONS sip:nm SIP/2.0\r\nVia: SIP/2.0/UDP nm;branch=foo\r\n"
-                           "From: <sip:nm@nm>;tag=root\r\nTo: <sip:nm2@nm2>\r\nCall-ID: 50000\r\n"
-                           "CSeq: 42 OPTIONS\r\nMax-Forwards: 70\r\nContent-Length: 0\r\n"
-                           "Contact: <sip:nm@nm>\r\nAccept: application/sdp\r\n\r\n")},
-        {5353, udp_bytes({0,0, 0,0, 0,1, 0,0, 0,0, 0,0}) + udp_bytes({9}) + "_services" + udp_bytes({7}) +
-               "_dns-sd" + udp_bytes({4}) + "_udp" + udp_bytes({5}) + "local" + udp_bytes({0, 0,12, 0x80,1})},
-        {5683, udp_bytes({0x40,0x01,0x00,0x01,0xBB}) + ".well-known" + udp_bytes({0x04}) + "core"},
-        {11211, udp_bytes({0,0,0,0,0,1,0,0}) + "stats\r\n"},
-    };
+    static const std::unordered_map<uint16_t, std::string> table = [] {
+        std::unordered_map<uint16_t, std::string> t;
+        t.reserve(512);
+        auto put = [&t](std::initializer_list<uint16_t> ports, const std::string& payload) {
+            for (uint16_t p : ports) t[p] = payload;
+        };
+        auto be32 = [](std::string& s, uint32_t v) {
+            s.push_back(static_cast<char>(v >> 24)); s.push_back(static_cast<char>(v >> 16));
+            s.push_back(static_cast<char>(v >> 8));  s.push_back(static_cast<char>(v));
+        };
+        auto rpc_null = [&](uint32_t prog, uint32_t vers) {
+            std::string s = udp_bytes({0x53,0x48,0x49,0x56});        
+            be32(s, 0); be32(s, 2); be32(s, prog); be32(s, vers); be32(s, 0);
+            for (int i = 0; i < 4; ++i) be32(s, 0);                   
+            return s;
+        };
+        put({53},   udp_bytes({0x5A,0x17, 0x10,0x00, 0,0, 0,0, 0,0, 0,0}));
+        put({69},   udp_bytes({0,1}) + "shiv-probe" + std::string(1, '\0') + "octet" + std::string(1, '\0'));
+        put({123},  [] { std::string s(48, '\0'); s[0] = 0x1B;
+                         const unsigned x[8] = {0xE7,0x7A,0x31,0x5B, 0x53,0x48,0x49,0x56};
+                         for (int i = 0; i < 8; ++i) s[40 + i] = static_cast<char>(x[i]);
+                         return s; }());
+        put({137},  std::string("\x82\x28\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x20", 13) + "CK" +
+                    std::string(30, 'A') + std::string("\x00\x00\x21\x00\x01", 5));
+        put({161, 3401},
+                    std::string("\x30\x29\x02\x01\x00\x04\x06public\xa0\x1c\x02\x04\x00\x00\x00\x01"
+                                "\x02\x01\x00\x02\x01\x00\x30\x0e\x30\x0c\x06\x08\x2b\x06\x01\x02"
+                                "\x01\x01\x01\x00\x05\x00", 43));
+        put({520},  [] { std::string s(24, '\0'); s[0] = 1; s[1] = 1; s[23] = 16; return s; }());
+        put({623},  udp_bytes({0x06,0x00,0xFF,0x06, 0x00,0x00,0x11,0xBE, 0x80,0x00,0x00,0x00}));
+        put({1194}, udp_bytes({0x38, 1,2,3,4,5,6,7,8, 0, 0,0,0,0}));
+        put({1434}, udp_bytes({0x02}));
+        put({1900}, std::string("M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\n"
+                                "MAN: \"ssdp:discover\"\r\nMX: 1\r\nST: ssdp:all\r\n\r\n"));
+        put({5060}, std::string("OPTIONS sip:nm SIP/2.0\r\nVia: SIP/2.0/UDP nm;branch=foo\r\n"
+                                "From: <sip:nm@nm>;tag=root\r\nTo: <sip:nm2@nm2>\r\nCall-ID: 50000\r\n"
+                                "CSeq: 42 OPTIONS\r\nMax-Forwards: 70\r\nContent-Length: 0\r\n"
+                                "Contact: <sip:nm@nm>\r\nAccept: application/sdp\r\n\r\n"));
+        put({5353}, udp_bytes({0,0, 0,0, 0,1, 0,0, 0,0, 0,0}) + udp_bytes({9}) + "_services" + udp_bytes({7}) +
+                    "_dns-sd" + udp_bytes({4}) + "_udp" + udp_bytes({5}) + "local" + udp_bytes({0, 0,12, 0x80,1}));
+        put({7},     udp_bytes({0x0D,0x0A,0x0D,0x0A}));                            
+        put({80},    std::string("GET / HTTP/1.0\r\n\r\n"));
+        put({177},   udp_bytes({0,1, 0,2, 0,1, 0}));                                
+        put({626},   std::string("SNQUERY: 127.0.0.1:AAAAAA:xsvr"));                
+        put({3283},  udp_bytes({0x00,0x14,0x00,0x01,0x03}));                         
+        put({5351},  udp_bytes({0,0}));                                             
+        put({5632},  std::string("NQ"));                                             
+        put({10080}, std::string("Amanda 2.6 REQ HANDLE 000-65637373 SEQ 954568800\nSERVICE noop\n"));
+        put({27015}, udp_bytes({0xFF,0xFF,0xFF,0xFF,0x54}) + "Source Engine Query" + udp_bytes({0}));   
+        put({27444, 34555}, std::string("png l44adsl"));                             
+        put({31337}, udp_bytes({0xCE,0x63,0xD1,0xD2,0x16,0xE7,0x13,0xCF,0x39,0xA5,0xA5,0x86,
+                                0xB2,0x75,0x4B,0x99,0xAA,0x32,0x58}));               
+        put({4666, 4672}, udp_bytes({0xE3,0x96,0x01,0x00,0xAA,0x55}));               
+        put({67}, [] {
+            std::string s(236, '\0');
+            s[0] = 1; s[1] = 1; s[2] = 6; s[3] = 0;                                 
+            s[4] = 0x53; s[5] = 0x48; s[6] = 0x49; s[7] = 0x56;                     
+            s[10] = static_cast<char>(0x80);                                         
+            const unsigned mac[6] = {0x00,0x11,0x22,0x33,0x44,0x55};
+            for (int i = 0; i < 6; ++i) s[28 + i] = static_cast<char>(mac[i]);      
+            s += udp_bytes({0x63,0x82,0x53,0x63,                                    
+                            53,1,1,                                                  
+                            55,4,1,3,6,15,                                         
+                            255});
+            return s;
+        }());
+        put({389}, udp_bytes({0x30,0x84,0,0,0,0x2D, 0x02,0x01,0x07,
+                              0x63,0x84,0,0,0,0x24, 0x04,0x00, 0x0A,0x01,0x00, 0x0A,0x01,0x00,
+                              0x02,0x01,0x00, 0x02,0x01,0x64, 0x01,0x01,0x00, 0x87,0x0B}) +
+                   "objectClass" + udp_bytes({0x30,0x84,0,0,0,0}));
+        put({427}, udp_bytes({0x02,0x01, 0x00,0x00,0x36, 0x20,0x00, 0x00,0x00,0x00, 0x00,0x01,
+                              0x00,0x02}) + "en" +
+                   udp_bytes({0x00,0x00, 0x00,0x15}) + "service:service-agent" +
+                   udp_bytes({0x00,0x07}) + "default" + udp_bytes({0x00,0x00, 0x00,0x00}));
+        put({443}, [] {
+            std::string s = udp_bytes({0x16, 0xFE,0xFF, 0x00,0x00, 0,0,0,0,0,0, 0x00,0x38,      
+                                       0x01, 0x00,0x00,0x2C, 0x00,0x00, 0,0,0, 0x00,0x00,0x2C,  
+                                       0xFE,0xFD});                                              
+            s += udp_bytes({0x53,0x48,0x49,0x56});                                              
+            s += std::string(28, '\x5A');                                                        
+            s += udp_bytes({0x00,                                                                
+                            0x00,                                                              
+                            0x00,0x04, 0xC0,0x2F, 0x00,0x2F,                                    
+                            0x01, 0x00});                                                      
+            return s;
+        }());
+        const std::string ike = udp_bytes({
+            1,2,3,4,5,6,7,8,  0,0,0,0,0,0,0,0,  0x01, 0x10, 0x02, 0x00,  0,0,0,0,  0,0,0,0x50,
+            0x00,0x00,0x00,0x34, 0,0,0,1, 0,0,0,1,
+            0x00,0x00,0x00,0x28, 0x01,0x01,0x00,0x01,
+            0x00,0x00,0x00,0x20, 0x01,0x01,0x00,0x00,
+            0x80,0x01,0x00,0x05, 0x80,0x02,0x00,0x02, 0x80,0x03,0x00,0x01,
+            0x80,0x04,0x00,0x02, 0x80,0x0B,0x00,0x01, 0x80,0x0C,0x0E,0x10});
+        put({500},  ike);
+        put({4500}, udp_bytes({0,0,0,0}) + ike);
+        const std::string radius = udp_bytes({0x01, 0x53, 0x00,0x1A,
+                                              0x53,0x48,0x49,0x56,0x52,0x41,0x44,0x49,
+                                              0x55,0x53,0x50,0x52,0x4F,0x42,0x45,0x31,
+                                              0x01,0x06, 0x73,0x68,0x69,0x76});
+        put({1645, 1812}, radius);
+        put({1701}, udp_bytes({0xC8,0x02, 0x00,0x38, 0,0, 0,0, 0,0, 0,0,
+                               0x80,0x08, 0,0, 0,0, 0,1,
+                               0x80,0x08, 0,0, 0,2, 1,0,
+                               0x80,0x0A, 0,0, 0,3, 0,0,0,3,
+                               0x80,0x0A, 0,0, 0,7, 0x73,0x68,0x69,0x76,
+                               0x80,0x08, 0,0, 0,9, 0,1}));
+
+        put({111},   rpc_null(100000, 2));                    
+        put({2049},  rpc_null(100003, 3));                      
+        put({4045},  rpc_null(100021, 4));                      
+        put({17185}, rpc_null(0x55555555u, 1));                 
+        const std::string msrpc = udp_bytes({
+            0x04, 0x07, 0x00, 0x00, 0x10,0x00,0x00, 0x00,                               
+            0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0,                                           
+            0x08,0x83,0xAF,0xE1, 0x1F,0x5D, 0xC9,0x11, 0x91,0xA4, 0x08,0x00,0x2B,0x14,0xA0,0xFA,
+            0x53,0x48,0x49,0x56, 0x50,0x52, 0x4F,0x42, 0x45,0x30, 0x01,0x02,0x03,0x04,0x05,0x06, 
+            0,0,0,0,                                                                       
+            0x03,0x00,0x00,0x00,                                                           
+            0,0,0,0,                                                                      
+            0x00,0x00,                                                                    
+            0xFF,0xFF, 0xFF,0xFF,                                                          
+            0x00,0x00,                                                                    
+            0x00,0x00,                                                                      
+            0x00, 0x00});                                                                  
+        static const uint16_t kMsRpcPorts[] = {
+            135,1025,1026,1027,1028,1029,1030,1031,1032,1033,1034,1035,1036,1037,1038,1039,
+            1040,1041,1042,1043,1044,1045,1046,1047,1048,1049,1050,1051,1053,1054,1055,1056,
+            1057,1058,1059,1060,1064,1065,1066,1067,1068,1069,1070,1072,1080,1081,1087,1088,
+            1090,1100,1101,1105,1124,1194
+        };
+        for (uint16_t p : kMsRpcPorts) t[p] = msrpc;
+        const std::string rpc_dyn = rpc_null(100000, 2);
+        static const uint16_t kRpcDynPorts[] = {
+            32768,32769,32770,32771,32772,32773,32774,32775,32776,32777,32778,32779,32780,32798,32815,32818,
+            32931,33030,33249,33281,33354,33355,33459,33717,33744,33866,33872,34038,34079,34125,34358,34422,
+            34433,34555,34570,34577,34578,34579,34580,34758,34796,34855,34861,34862,34892,35438,35702,35777,
+            35794,36108,36206,36384,36458,36489,36669,36778,36893,36945,37144,37212,37393,37444,37602,37761,
+            37783,37813,37843,38037,38063,38293,38412,38498,38615,39213,39217,39632,39683,39714,39723,39888,
+            40019,40116,40441,40539,40622,40708,40711,40724,40732,40805,40847,40866,40915,41058,41081,41308,
+            41370,41446,41524,41638,41702,41774,41896,41967,41971,42056,42172,42313,42431,42434,42508,42557,
+            42577,42627,42639,43094,43195,43370,43514,43686,43824,43967,44101,44160,44179,44185,44190,44253,
+            44334,44508,44923,44946,44968,45247,45380,45441,45685,45722,45818,45928,46093,46532,46836,47624,
+            47765,47772,47808,47915,47981,48078,48189,48255,48455,48489,48761,49152,49153,49154,49155,49156,
+            49157,49158,49159,49160,49161,49162,49163,49165,49166,49167,49168,49169,49170,49171,49172,49173,
+            49174,49175,49176,49177,49178,49179,49180,49181,49182,49184,49185,49186,49187,49188,49189,49190,
+            49191,49192,49193,49194,49195,49196,49197,49198,49199,49200,49201,49202,49204,49205,49207,49208,
+            49209,49210,49211,49212,49213,49214,49215,49216,49220,49222,49226,49259,49262,49306,49350,49360,
+            49393,49396,49503,49640,49968,50099,50164,50497,50612,50708,50919,51255,51456,51554,51586,51690,
+            51717,51905,51972,52144,52225,52503,53006,53037,53571,53589,53838,54094,54114,54281,54321,54711,
+            54807,54925,55043,55544,55587,56141,57172,57409,57410,57813,57843,57958,57977,58002,58075,58178,
+            58419,58631,58640,58797,59193,59207,59765,59846,60172,60381,60423,61024,61142,61319,61322,61370,
+            61412,61481,61550,61685,61961,62154,62287,62575,62677,62699,62958,63420,63555,64080,64481,64513,
+            64590,64727,65024
+        };
+        for (uint16_t p : kRpcDynPorts) t[p] = rpc_dyn;
+
+        return t;
+    }();
     return table;
 }
 
