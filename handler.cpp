@@ -3926,9 +3926,9 @@ void print_full_help(const std::string &arg) {
         	help_section("Version Detection Options");
         	std::cerr << color::green << "Version Detection (-sV) Options:\n" << color::reset;
 		std::cerr << color::yellow << " -sV" << color::reset << " enable service/version detection on open ports\n";
-		std::cerr << color::yellow << " --sv-timeout" << color::reset << " <sec> response/read timeout once connected (default 3)\n";
-		std::cerr << color::yellow << " --sv-connect-timeout" << color::reset << " <sec> connect timeout in seconds (default 0 = use --sv-timeout)\n";
-		std::cerr << color::yellow << " --intensity" << color::reset << " <n> probe intensity (default 7)\n";
+		std::cerr << color::yellow << " --sv-read-timeout" << color::reset << " <sec> how long to wait for a banner/response after connecting (default 3, min 1; raised automatically if the matching probe needs longer\n";
+		std::cerr << color::yellow << " --sv-connect-timeout" << color::reset << " <sec> TCP connect and TLS handshake timeout (default 0 = min(3, --sv-read-timeout); not used for UDP)\n";
+		std::cerr << color::yellow << " --intensity" << color::reset << " <0-9> probe intensity: only probes with rarity <= n are tried (default 4)\n";
 		std::cerr << color::yellow << " --udp" << color::reset << " probe UDP instead of TCP\n";
 		std::cerr << color::yellow << " --force-raw" << color::reset << " banner-grab only, skip HTTP/TLS probes\n";
 		std::cerr << color::yellow << " --force-http" << color::reset << " force an HTTP GET probe\n";
