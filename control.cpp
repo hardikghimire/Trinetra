@@ -29,6 +29,7 @@
 #include <errno.h>
 #include <sys/select.h>
 #include <poll.h>
+#include <linux/errqueue.h>
 #include <mutex>
 #include <atomic>
 #include "async_io.hpp"
@@ -2702,7 +2703,121 @@ static const MetaFieldSpec kMetaIdentityFields[] = {
     { &HttpFingerprint::meta_developer,        "Developer",        false },
 };
 
-static void print_result(const ScanResult                  &result,
+static constexpr size_t kUnmatchedDumpBytes = 1024;
+
+static bool is_tftp_reply(const u8 *d, size_t n)
+{
+    if (n < 4 || d[0] != 0) return false;
+    if (d[1] == 3) return d[2] == 0 && d[3] == 1 && n <= 4 + 65464;
+    if (d[1] == 5) return d[2] == 0 && d[3] <= 8 && d[n - 1] == 0;
+    if (d[1] == 6) return d[n - 1] == 0;
+    return false;
+}
+
+static std::string escape_response(const std::vector<u8> &data, size_t limit)
+{
+    std::string out;
+    const size_t n = std::min(data.size(), limit);
+    for (size_t i = 0; i < n; ++i) {
+        const u8 c = data[i];
+        if      (c == '\r') out += "\\r";
+        else if (c == '\n') out += "\\n";
+        else if (c == '\t') out += "\\t";
+        else if (c == '\0') {
+            out += (i + 1 < n && isdigit(data[i + 1])) ? "\\x00" : "\\0";
+        } else if (c == ' ') out += "\\x20";
+        else if (c < 0x21 || c >= 0x7f) {
+            char b[5]; snprintf(b, sizeof(b), "\\x%02x", c); out += b;
+        } else {
+            if (strchr("\\?\"[]().*+$^|{}", c)) out += '\\';
+            out += (char)c;
+        }
+    }
+    return out;
+}
+
+static std::string decode_tftp_reply(const std::vector<u8> &d)
+{
+    if (!is_tftp_reply(d.data(), d.size())) return "";
+    if (d[1] == 3) return "TFTP DATA, block 1, " + std::to_string(d.size() - 4) + " data bytes";
+    if (d[1] == 6) return "TFTP OACK (option acknowledgement)";
+    std::string msg(d.begin() + 4, d.end() - 1);
+    return "TFTP ERROR, code " + std::to_string((int)d[3]) + ", message \"" + vlog::clean(msg) + "\"";
+}
+
+static void print_unmatched_response(std::ostream &out, const std::vector<u8> &data,
+                                     int port, int proto, bool is_ssl,
+                                     const std::string &probe_name, int reply_port)
+{
+    if (data.empty()) return;
+    const size_t shown = std::min(data.size(), kUnmatchedDumpBytes);
+    const char  *pname = proto == IPPROTO_UDP ? "UDP" : "TCP";
+    const std::string probe = probe_name.empty() ? std::string("unnamed") : vlog::clean(probe_name);
+
+    out << "\n1 service unrecognized despite returning data. Use the data below to identify it\n"
+        << "or to write a new match line.\n";
+    out << "  Port       : " << port << "/" << (proto == IPPROTO_UDP ? "udp" : "tcp")
+        << (is_ssl ? " (TLS)" : "") << "\n";
+    out << "  Probe      : " << probe << "\n";
+    if (proto == IPPROTO_UDP && reply_port > 0)
+        out << "  Reply port : " << reply_port << "\n";
+    out << "  Length     : " << data.size() << " bytes";
+    if (shown < data.size()) out << " (first " << shown << " shown, use the save option for all)";
+    out << "\n";
+
+    const std::string tftp = (proto == IPPROTO_UDP) ? decode_tftp_reply(data) : std::string();
+    if (!tftp.empty()) out << "  Decoded    : " << tftp << "\n";
+
+    char head[32];
+    std::string sf = "SF-Port" + std::to_string(port) + "-" + pname + ":" +
+                     (is_ssl ? "T=SSL" : "") + "%r(" + probe + ",";
+    snprintf(head, sizeof(head), "%zX", data.size());
+    sf += head;
+    sf += ",\"" + escape_response(data, shown) + "\");";
+
+    out << "\n  Fingerprint:\n";
+    static constexpr size_t kWrap = 74;
+    for (size_t i = 0; i < sf.size(); ) {
+        const size_t room = i == 0 ? kWrap : kWrap - 3;
+        out << "  " << (i == 0 ? "" : "SF:") << sf.substr(i, room) << "\n";
+        i += room;
+    }
+
+    out << "\n  Hex dump:\n";
+    for (size_t off = 0; off < shown; off += 16) {
+        char b[16];
+        snprintf(b, sizeof(b), "  %04zx  ", off);
+        std::string line = b, text;
+        for (size_t k = 0; k < 16; ++k) {
+            if (off + k < shown) {
+                const u8 c = data[off + k];
+                snprintf(b, sizeof(b), "%02x ", c);
+                line += b;
+                text += (c >= 32 && c < 127) ? (char)c : '.';
+            } else {
+                line += "   ";
+            }
+            if (k == 7) line += ' ';
+        }
+        out << line << " |" << text << "|\n";
+    }
+
+    std::vector<std::string> strings;
+    std::string run;
+    for (size_t i = 0; i <= shown && strings.size() < 20; ++i) {
+        const u8 c = i < shown ? data[i] : 0;
+        if (c >= 32 && c < 127) { run += (char)c; continue; }
+        if (run.size() >= 4) strings.push_back(run);
+        run.clear();
+    }
+    if (!strings.empty()) {
+        out << "\n  Readable strings:\n";
+        for (const auto &s : strings) out << "    " << s << "\n";
+    }
+    out << "\n";
+}
+
+static bool print_result(const ScanResult                  &result,
                          const std::string                 &method_label,
                          const std::vector<HttpFingerprint> &http_fps,
                          bool                                confirmed_websocket)
@@ -2794,7 +2909,6 @@ static void print_result(const ScanResult                  &result,
     std::string clean_version = clean_field(display_version);
     std::string clean_extra   = clean_field(display_extra);
     std::string clean_service = clean_field(result.service);
-    (void)clean_service;
 
     auto alnum_lc = [](const std::string &s) -> std::string {
         std::string r;
@@ -3273,9 +3387,15 @@ static void print_result(const ScanResult                  &result,
         if (redirect_followed || multi_hop)
             std::cout << "  (need attention)";
         std::cout << "\n";
+    } else if (!clean_service.empty()) {
+        std::cout << clean_service << "\n";
     } else {
         std::cout << "?\n";
     }
+    const bool identified = confirmed_websocket || !out_parts.empty() ||
+                            result.state == ProbeState::FINISHED_HARDMATCHED ||
+                            result.state == ProbeState::FINISHED_EXCLUDED ||
+                            result.state == ProbeState::FINISHED_TCPWRAPPED;
 
     {
         bool has_version = !clean_version.empty();
@@ -3337,14 +3457,7 @@ static void print_result(const ScanResult                  &result,
         }
     }
 
-    if (result.service.empty() && result.product.empty() && effective_fps.empty())
-        std::cout << "(no match found)\n";
-
-    if (!result.fingerprint.empty() && effective_fps.empty()) {
-        std::cout << "\n+- Raw Fingerprint (first 200 chars) ----------------------\n";
-        std::cout << ts::sanitized(result.fingerprint.substr(0, 200)) << "\n";
-        std::cout << "+-----------------------------------------------------------\n";
-    }
+    return identified;
 }
 
 static std::map<std::string, std::string> g_dns_cache;
@@ -4301,74 +4414,6 @@ static TlsNegotiation negotiate_tls(const std::string &ip, int port,
     return n;
 }
 
-static std::vector<u8> capture_udp(const std::string &ip, int port,
-                                   int timeout_sec,
-                                   const std::vector<u8> *payload,
-                                   bool verbose)
-{
-
-    int family = AF_INET;
-    struct sockaddr_storage addr_storage{};
-    socklen_t addr_len = 0;
-
-    {
-        struct sockaddr_in *a4 = reinterpret_cast<struct sockaddr_in *>(&addr_storage);
-        if (inet_pton(AF_INET, ip.c_str(), &a4->sin_addr) == 1) {
-            a4->sin_family = AF_INET;
-            a4->sin_port   = htons((uint16_t)port);
-            addr_len = sizeof(struct sockaddr_in);
-            family   = AF_INET;
-        }
-    }
-    if (addr_len == 0) {
-        struct sockaddr_in6 *a6 = reinterpret_cast<struct sockaddr_in6 *>(&addr_storage);
-        if (inet_pton(AF_INET6, ip.c_str(), &a6->sin6_addr) == 1) {
-            a6->sin6_family = AF_INET6;
-            a6->sin6_port   = htons((uint16_t)port);
-            addr_len = sizeof(struct sockaddr_in6);
-            family   = AF_INET6;
-        }
-    }
-    if (addr_len == 0) return {}; 
-
-    static const u8 WAKE = '\n';
-    const u8 *pbuf = payload && !payload->empty() ? payload->data() : &WAKE;
-    size_t    plen = payload && !payload->empty() ? payload->size()  : 1;
-
-    for (int attempt = 1; attempt <= 2; attempt++) {
-        vlog::line(verbose, "udp attempt " + std::to_string(attempt) + ": sending " +
-                   std::to_string(plen) + "-byte probe", 2);
-        int fd = ::socket(family, SOCK_DGRAM, 0);
-        if (fd < 0) return {};
-        struct timeval tv{ timeout_sec, 0 };
-        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-        if (::connect(fd, reinterpret_cast<struct sockaddr *>(&addr_storage), addr_len) != 0) {
-            vlog::fail(verbose, "udp attempt " + std::to_string(attempt) + ": connect failed (" +
-                       strerror(errno) + ")", 2);
-            ::close(fd);
-            continue;
-        }
-        ::send(fd, pbuf, plen, MSG_NOSIGNAL);
-        if (attempt == 2)
-            ::send(fd, "", 0, MSG_NOSIGNAL);
-        std::vector<u8> data(CHUNK);
-        ssize_t n = ::recv(fd, data.data(), data.size(), 0);
-        const int recv_errno = errno;
-        ::close(fd);
-        errno = recv_errno;
-        if (n > 0) {
-            vlog::ok(verbose, "udp attempt " + std::to_string(attempt) + " got " +
-                      std::to_string(n) + " bytes", 2);
-            data.resize((size_t)n);
-            return data;
-        }
-        vlog::fail(verbose, "udp attempt " + std::to_string(attempt) + ": no response (" +
-                   strerror(errno) + ")", 2);
-    }
-    vlog::fail(verbose, "udp: no response after 2 attempts", 2);
-    return {};
-}
-
 static std::vector<u8> capture_mqtt(const std::string &ip, int port,
                                     int timeout_sec, bool verbose,
                                     int connect_timeout_sec = 0)
@@ -4485,6 +4530,263 @@ static void substitute_probe_vars(std::vector<u8> &payload,
     replace_all("%H", host);
     replace_all("%P", std::to_string(port));
     payload.assign(s.begin(), s.end());
+}
+
+struct UdpProbe {
+    std::string     name;
+    std::vector<u8> payload;
+    bool            builtin = false;
+};
+
+struct UdpCapture {
+    std::vector<u8> data;
+    std::string     probe_name;
+    int             reply_port       = 0;
+    bool            port_unreachable = false;
+    bool            icmp_filtered    = false;
+};
+
+static constexpr size_t kMaxUdpProbes    = 8;
+static constexpr int    kUdpStaggerMs    = 150;
+static constexpr size_t kUdpMaxDatagram  = 65535;
+static const char      *kBuiltinTftpName = "builtin-tftp-rrq";
+
+static bool is_tftp_request(const std::vector<u8> &p)
+{
+    if (p.size() < 6 || p[0] != 0 || (p[1] != 1 && p[1] != 2) || p.back() != 0) return false;
+    std::string s(p.begin() + 2, p.end());
+    for (char &c : s) c = (char)tolower((unsigned char)c);
+    return s.find(std::string("\0octet\0", 7)) != std::string::npos ||
+           s.find(std::string("\0netascii\0", 10)) != std::string::npos;
+}
+
+static int sockaddr_port(const struct sockaddr_storage &a)
+{
+    if (a.ss_family == AF_INET)
+        return ntohs(reinterpret_cast<const struct sockaddr_in &>(a).sin_port);
+    return ntohs(reinterpret_cast<const struct sockaddr_in6 &>(a).sin6_port);
+}
+
+static bool same_host_addr(const struct sockaddr_storage &a, const struct sockaddr_storage &b)
+{
+    if (a.ss_family != b.ss_family) return false;
+    if (a.ss_family == AF_INET)
+        return reinterpret_cast<const struct sockaddr_in &>(a).sin_addr.s_addr ==
+               reinterpret_cast<const struct sockaddr_in &>(b).sin_addr.s_addr;
+    return std::memcmp(&reinterpret_cast<const struct sockaddr_in6 &>(a).sin6_addr,
+                       &reinterpret_cast<const struct sockaddr_in6 &>(b).sin6_addr,
+                       sizeof(struct in6_addr)) == 0;
+}
+
+static void drain_udp_errors(int fd, UdpCapture &out)
+{
+    for (;;) {
+        char data[512];
+        alignas(struct cmsghdr) char ctrl[512];
+        struct sockaddr_storage name{};
+        struct iovec  iov{ data, sizeof(data) };
+        struct msghdr msg{};
+        msg.msg_name       = &name;
+        msg.msg_namelen    = sizeof(name);
+        msg.msg_iov        = &iov;
+        msg.msg_iovlen     = 1;
+        msg.msg_control    = ctrl;
+        msg.msg_controllen = sizeof(ctrl);
+        if (::recvmsg(fd, &msg, MSG_ERRQUEUE | MSG_DONTWAIT) < 0) break;
+
+        for (struct cmsghdr *c = CMSG_FIRSTHDR(&msg); c; c = CMSG_NXTHDR(&msg, c)) {
+            const bool v4 = c->cmsg_level == IPPROTO_IP   && c->cmsg_type == IP_RECVERR;
+            const bool v6 = c->cmsg_level == IPPROTO_IPV6 && c->cmsg_type == IPV6_RECVERR;
+            if (!v4 && !v6) continue;
+            struct sock_extended_err ee;
+            std::memcpy(&ee, CMSG_DATA(c), sizeof(ee));
+            if (ee.ee_origin != SO_EE_ORIGIN_ICMP && ee.ee_origin != SO_EE_ORIGIN_ICMP6) continue;
+            const bool unreachable =
+                (ee.ee_origin == SO_EE_ORIGIN_ICMP  && ee.ee_type == 3 && ee.ee_code == 3) ||
+                (ee.ee_origin == SO_EE_ORIGIN_ICMP6 && ee.ee_type == 1 && ee.ee_code == 4);
+            if (unreachable) out.port_unreachable = true;
+            else             out.icmp_filtered    = true;
+        }
+    }
+    int       so_err = 0;
+    socklen_t len    = sizeof(so_err);
+    getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &len);
+}
+
+static std::vector<UdpProbe> build_udp_probes(const AllProbes &probes, int port, int intensity,
+                                              const std::string &host)
+{
+    std::vector<UdpProbe> list;
+    auto add = [&](const std::string &name, std::vector<u8> payload, bool builtin) {
+        if (list.size() >= kMaxUdpProbes) return;
+        if (!builtin) substitute_probe_vars(payload, host, port);
+        for (const auto &e : list) if (e.payload == payload) return;
+        list.push_back({ name, std::move(payload), builtin });
+    };
+
+    if (port == 69) {
+        static const char rrq[] = "\0\1shiv-probe\0octet";
+        add(kBuiltinTftpName, std::vector<u8>(rrq, rrq + sizeof(rrq)), true);
+    }
+
+    std::vector<ServiceProbe *> listed, others;
+    for (ServiceProbe *sp : probes.probes) {
+        if (sp->getProtocol() != IPPROTO_UDP) continue;
+        if (sp->portIsProbable(ServiceTunnel::NONE, (u16)port) ||
+            sp->portIsProbable(ServiceTunnel::SSL,  (u16)port))
+            listed.push_back(sp);
+        else if (sp->getRarity() <= intensity)
+            others.push_back(sp);
+    }
+    auto by_rarity = [](ServiceProbe *a, ServiceProbe *b) { return a->getRarity() < b->getRarity(); };
+    std::stable_sort(listed.begin(), listed.end(), by_rarity);
+    std::stable_sort(others.begin(), others.end(), by_rarity);
+
+    for (const auto *group : { &listed, &others }) {
+        for (ServiceProbe *sp : *group) {
+            int len = 0;
+            const u8 *ps = sp->getProbeString(&len);
+            if (!ps || len <= 0 || len > 65000) continue;
+            add(sp->getName(), std::vector<u8>(ps, ps + len), false);
+        }
+    }
+
+    if (list.empty()) list.push_back({ "builtin-wake", std::vector<u8>{ '\n' }, true });
+    return list;
+}
+
+static UdpCapture capture_udp(const std::string &ip, int port, int timeout_sec,
+                              const std::vector<UdpProbe> &probes, bool verbose)
+{
+    UdpCapture out;
+    struct sockaddr_storage dst{};
+    socklen_t dst_len = 0;
+    const int family = make_sockaddr_from_ip(ip, (uint16_t)port, dst, dst_len);
+    if (dst_len == 0 || probes.empty()) return out;
+
+    struct Sock {
+        int fd   = -1;
+        int sent = 0;
+        ~Sock() { if (fd >= 0) ::close(fd); }
+    };
+    const size_t count = std::min(probes.size(), kMaxUdpProbes);
+    std::vector<Sock>          socks(count);
+    std::vector<struct pollfd> pfds(count, pollfd{ -1, POLLIN, 0 });
+    std::vector<u8>            buf(kUdpMaxDatagram);
+
+    using clock = std::chrono::steady_clock;
+    const auto start    = clock::now();
+    const int  total_ms = std::max(std::max(1, timeout_sec) * 1000,
+                                   (int)count * kUdpStaggerMs * 2 + 2000);
+    const auto deadline = start + std::chrono::milliseconds(total_ms);
+    const auto resend   = start + std::chrono::milliseconds(total_ms / 2);
+
+    auto send_probe = [&](size_t i) {
+        Sock &s = socks[i];
+        ++s.sent;
+        if (s.fd < 0) {
+            s.fd = ::socket(family, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+            if (s.fd < 0) {
+                vlog::fail(verbose, std::string("udp socket failed: ") + strerror(errno), 2);
+                return;
+            }
+            const int one = 1;
+            if (family == AF_INET6) setsockopt(s.fd, IPPROTO_IPV6, IPV6_RECVERR, &one, sizeof(one));
+            else                    setsockopt(s.fd, IPPROTO_IP,   IP_RECVERR,   &one, sizeof(one));
+            pfds[i].fd = s.fd;
+        }
+        const UdpProbe &p = probes[i];
+        vlog::line(verbose, "udp probe '" + p.name + "' attempt " + std::to_string(s.sent) +
+                   ": sending " + std::to_string(p.payload.size()) + " bytes", 2);
+        ssize_t w;
+        do {
+            w = ::sendto(s.fd, p.payload.data(), p.payload.size(), MSG_NOSIGNAL,
+                         reinterpret_cast<const struct sockaddr *>(&dst), dst_len);
+        } while (w < 0 && errno == EINTR);
+        if (w < 0) {
+            const int e = errno;
+            drain_udp_errors(s.fd, out);
+            if (e == ECONNREFUSED) out.port_unreachable = true;
+            vlog::fail(verbose, "udp send failed: " + std::string(strerror(e)), 2);
+        }
+    };
+
+    size_t next_first = 0, next_again = 0;
+
+    while (!terminate_flag) {
+        auto now = clock::now();
+        if (now >= deadline) break;
+
+        if (next_first < count &&
+            now >= start + std::chrono::milliseconds((int)next_first * kUdpStaggerMs)) {
+            send_probe(next_first++);
+            continue;
+        }
+        if (next_first == count && next_again < count &&
+            now >= resend + std::chrono::milliseconds((int)next_again * kUdpStaggerMs)) {
+            send_probe(next_again++);
+            continue;
+        }
+
+        auto wake = deadline;
+        if (next_first < count)
+            wake = std::min(wake, start + std::chrono::milliseconds((int)next_first * kUdpStaggerMs));
+        else if (next_again < count)
+            wake = std::min(wake, resend + std::chrono::milliseconds((int)next_again * kUdpStaggerMs));
+
+        const long long wait_ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(wake - now).count() + 1;
+        const int pr = ::poll(pfds.data(), pfds.size(), (int)std::clamp<long long>(wait_ms, 1, 100));
+        if (pr < 0 && errno != EINTR) break;
+        if (pr <= 0) continue;
+
+        for (size_t i = 0; i < count; ++i) {
+            const short ev = pfds[i].revents;
+            if (!ev) continue;
+            if (ev & POLLERR) drain_udp_errors(socks[i].fd, out);
+            if (!(ev & POLLIN)) continue;
+
+            for (int burst = 0; burst < 16; ++burst) {
+                struct sockaddr_storage from{};
+                socklen_t from_len = sizeof(from);
+                const ssize_t n = ::recvfrom(socks[i].fd, buf.data(), buf.size(), MSG_DONTWAIT,
+                                             reinterpret_cast<struct sockaddr *>(&from), &from_len);
+                if (n < 0) break;
+                if (n == 0 || !same_host_addr(from, dst)) continue;
+
+                const int  from_port = sockaddr_port(from);
+                const bool tftp = is_tftp_request(probes[i].payload) &&
+                                  is_tftp_reply(buf.data(), (size_t)n);
+                if (from_port != port && !tftp) {
+                    vlog::line(verbose, "udp: ignored " + std::to_string(n) +
+                               " bytes from unexpected source port " + std::to_string(from_port), 2);
+                    continue;
+                }
+
+                if (tftp && (buf[1] == 3 || buf[1] == 6)) {
+                    static const char abort_pkt[] = "\0\5\0\0abort";
+                    ::sendto(socks[i].fd, abort_pkt, sizeof(abort_pkt), MSG_NOSIGNAL,
+                             reinterpret_cast<const struct sockaddr *>(&from), from_len);
+                }
+
+                out.data.assign(buf.begin(), buf.begin() + n);
+                out.probe_name       = probes[i].builtin ? std::string() : probes[i].name;
+                out.reply_port       = from_port;
+                out.port_unreachable = false;
+                out.icmp_filtered    = false;
+                vlog::ok(verbose, "udp probe '" + probes[i].name + "' got " + std::to_string(n) +
+                         " bytes from source port " + std::to_string(from_port), 2);
+                return out;
+            }
+        }
+
+        if (out.port_unreachable) break;
+    }
+
+    if (out.port_unreachable)   vlog::fail(verbose, "udp: ICMP port unreachable", 2);
+    else if (out.icmp_filtered) vlog::fail(verbose, "udp: ICMP unreachable (filtered)", 2);
+    else                        vlog::fail(verbose, "udp: no accepted response", 2);
+    return out;
 }
 
 static std::optional<int> safe_stoi(const std::string &s) {
@@ -5532,6 +5834,8 @@ int run_version_probe(AllProbes &probes, const std::string &target_ip,
 
     std::vector<u8>              response;
     std::string                  response_probe;
+    int                          udp_reply_port = 0;
+    bool                         udp_unreachable = false;
     long                         null_close_ms = -1;
     std::string                  method_label;
     int                          proto_int = IPPROTO_TCP;
@@ -5558,22 +5862,27 @@ int run_version_probe(AllProbes &probes, const std::string &target_ip,
 
     vlog::phase(g_verbose, "Capture");
 
+    auto run_udp = [&]() {
+        const std::string &probe_host = g_hostname.empty() ? ip : g_hostname;
+        const auto list = build_udp_probes(probes, args.port, args.intensity, probe_host);
+        UdpCapture cap  = capture_udp(ip, args.port, read_to, list, args.verbose);
+        response        = std::move(cap.data);
+        response_probe  = cap.probe_name;
+        udp_reply_port  = cap.reply_port;
+        udp_unreachable = cap.port_unreachable;
+        if (response.empty() && cap.icmp_filtered)
+            add_version_note(ip, args.port, NoteKind::ISSUE, "ICMP unreachable received | port filtered");
+    };
+
     if (args.udp) {
         vlog::line(g_verbose, "capturing UDP response from " + ip + ":" + std::to_string(args.port), 1);
-        auto dec = decide_method(args.port, pfi, true);
-
-        std::vector<u8> udp_payload;
-        const std::vector<u8> *pl = dec.payload;
-        if (pl && !pl->empty()) {
-            udp_payload = *pl;
-            const std::string &probe_host = g_hostname.empty() ? ip : g_hostname;
-            substitute_probe_vars(udp_payload, probe_host, args.port);
-            pl = &udp_payload;
-        }
-        response = capture_udp(ip, args.port, read_to, pl, args.verbose);
+        run_udp();
         method_label = "udp";
-        if (response.empty())
+        if (response.empty()) {
             vlog::fail(g_verbose, "udp: no response from " + ip + ":" + std::to_string(args.port), 1);
+            if (udp_unreachable)
+                add_version_note(ip, args.port, NoteKind::ISSUE, "ICMP port unreachable | port closed");
+        }
 
     } else if (args.force_raw) {
         vlog::line(g_verbose, "capturing raw TCP banner from " + ip + ":" + std::to_string(args.port), 1);
@@ -5649,14 +5958,7 @@ int run_version_probe(AllProbes &probes, const std::string &target_ip,
             proto_int = IPPROTO_UDP;
             vlog::line(g_verbose, "auto-detected UDP for port " + std::to_string(args.port) +
                        " (probe file has no TCP entry)", 1);
-            std::vector<u8> udp_payload;
-            const std::vector<u8> *pl = dec.payload;
-            if (pl && !pl->empty()) {
-                udp_payload = *pl;
-                substitute_probe_vars(udp_payload, ip, args.port);
-                pl = &udp_payload;
-            }
-            response = capture_udp(ip, args.port, read_to, pl, args.verbose);
+            run_udp();
             if (!response.empty()) {
                 method_label = "udp";
                 goto capture_done;            
@@ -6256,13 +6558,15 @@ int run_version_probe(AllProbes &probes, const std::string &target_ip,
         (u16)args.port, proto_int, tunnel,
         response.data(), (int)response.size(), match_ctx);
 
-    if (http_fps.empty() && !response.empty()) {
+    const bool is_udp = proto_int == IPPROTO_UDP;
+    const bool is_http_bytes = response.size() >= 5 && memcmp(response.data(), "HTTP/", 5) == 0;
+    if (http_fps.empty() && !response.empty() && (!is_udp || is_http_bytes)) {
         HttpFingerprint fp = make_http_fingerprint(response, "final-response", final_ssl);
         if (!fp.title.empty())
             vlog::line(args.verbose, "fallback fingerprint title: " + fp.title, 1);
         http_fps.push_back(fp);
     }
-    if (!args.udp && !response.empty()) {
+    if (!is_udp && !response.empty()) {
         auto asset_candidates = extract_asset_paths(response);
         size_t followed = 0;
         for (const auto &cand : asset_candidates) {
@@ -6278,18 +6582,18 @@ int run_version_probe(AllProbes &probes, const std::string &target_ip,
         }
     }
 
-    if (!args.udp && !response.empty() && !terminate_flag)
+    if (!is_udp && !response.empty() && !terminate_flag)
         follow_spa_location(ip, args.port, final_ssl, read_to, args.verbose, http_fps);
 
         bool confirmed_websocket = false;
     for (const auto &fp : http_fps) {
-        if (fp.status_code == 101 || fp.status_code == 501) {
+        if (!is_udp && (fp.status_code == 101 || fp.status_code == 501)) {
             confirmed_websocket =
                 confirm_websocket_upgrade(ip, args.port, final_ssl, read_to, args.verbose);
             break;
         }
     }
-    if (!confirmed_websocket && !args.udp && !terminate_flag &&
+    if (!confirmed_websocket && !is_udp && !terminate_flag &&
         response.size() >= 5 && memcmp(response.data(), "HTTP/", 5) == 0 &&
         result.product.empty() && result.version.empty())
     {
@@ -6302,7 +6606,12 @@ int run_version_probe(AllProbes &probes, const std::string &target_ip,
     {
         std::lock_guard<std::mutex> lk(g_stdout_mu);
         std::cout << std::left << std::setw(7) << target_port << ": ";
-        print_result(result, method_label, http_fps, confirmed_websocket);
+        const bool identified = print_result(result, method_label, http_fps, confirmed_websocket);
+        if (!identified)
+            print_unmatched_response(std::cout, response, args.port, proto_int, final_ssl,
+                                     response_probe.empty() ? method_label : response_probe,
+                                     udp_reply_port);
+        std::cout.flush();
         record_tls_fault(ip, args.port);
         record_http_issue(ip, args.port, extract_status_code(response));
         record_tls_info(ip, args.port, http_fps);
