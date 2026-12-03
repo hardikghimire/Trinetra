@@ -1763,7 +1763,7 @@ int main(int argc, char *argv[]) {
             opts.ip_security_classification = config.ip_security_classification;
             opts.ipv6_ext_opts = config.ipv6_ext_opts;
             VersionDetectOptions sv_opts_from_config;
-            sv_opts_from_config.timeout_sec         = config.sv_timeout_sec;
+            sv_opts_from_config.timeout_sec         = config.sv_read_timeout_sec;
             sv_opts_from_config.connect_timeout_sec = config.sv_connect_timeout_sec;
             sv_opts_from_config.intensity           = config.sv_intensity;
             sv_opts_from_config.udp                 = config.sv_udp;
