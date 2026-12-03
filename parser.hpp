@@ -162,9 +162,9 @@ struct ShivConfig {
    std::string fw_sport;                           
    bool print_grepable  = false;
    bool enable_version_detection = false;
-   int  sv_timeout_sec         = 3;
+   int  sv_read_timeout_sec    = 3;
    int  sv_connect_timeout_sec = 0;
-   int  sv_intensity           = 7;
+   int  sv_intensity           = 4;
    bool sv_udp                 = false;
    bool sv_force_raw           = false;
    bool sv_force_http          = false;
