@@ -2304,15 +2304,32 @@ bool parse_command_line(int argc, char* argv[], ShivConfig& config, std::vector<
             config.enable_version_detection = true;
         }},
         
+        {"--sv-read-timeout", [&](int& idx) {
+             try {
+                 config.sv_read_timeout_sec = std::stoi(get_next_arg(idx, "--sv-read-timeout"));
+             } catch (const std::exception&) {
+                 std::cerr << "--sv-read-timeout: invalid numeric value\n";
+                 exit(1);
+             }
+             if (config.sv_read_timeout_sec < 1) {
+                 std::cerr << "--sv-read-timeout: must be >= 1\n";
+                 exit(1);
+             }
+         }},
          {"--sv-timeout", [&](int& idx) {
-            try {
-                config.sv_timeout_sec = std::stoi(get_next_arg(idx, "--sv-timeout"));
-            } catch (const std::exception&) {
-                std::cerr << "--sv-timeout: invalid numeric value\n";
-                exit(1);
-            }
-        }},
-        {"--sv-connect-timeout", [&](int& idx) {
+             std::cerr << "[deprecated] --sv-timeout; use --sv-read-timeout instead\n";
+             try {
+                 config.sv_read_timeout_sec = std::stoi(get_next_arg(idx, "--sv-timeout"));
+             } catch (const std::exception&) {
+                 std::cerr << "--sv-timeout: invalid numeric value\n";
+                 exit(1);
+             }
+             if (config.sv_read_timeout_sec < 1) {
+                 std::cerr << "--sv-timeout: must be >= 1\n";
+                 exit(1);
+             }
+         }},
+         {"--sv-connect-timeout", [&](int& idx) {
             try {
                 config.sv_connect_timeout_sec = std::stoi(get_next_arg(idx, "--sv-connect-timeout"));
             } catch (const std::exception&) {
@@ -2325,11 +2342,15 @@ bool parse_command_line(int argc, char* argv[], ShivConfig& config, std::vector<
             }
         }},
         
-         {"--intensity", [&](int& idx) {
+        {"--intensity", [&](int& idx) {
             try {
                 config.sv_intensity = std::stoi(get_next_arg(idx, "--intensity"));
             } catch (const std::exception&) {
                 std::cerr << "--intensity: invalid numeric value\n";
+                exit(1);
+            }
+            if (config.sv_intensity < 0 || config.sv_intensity > 9) {
+                std::cerr << "--intensity: must be 0-9\n";
                 exit(1);
             }
         }},
